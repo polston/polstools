@@ -202,6 +202,56 @@ class SourceTests(unittest.TestCase):
                 os.close(sources._open_checked(path))
         self.assertEqual(caught.exception.errno, errno.ELOOP)
 
+    def test_checked_open_refuses_a_file_whose_own_location_is_elsewhere(self):
+        self.checked_only()
+        root = self.checked_root()
+        path = root / 'real' / 'f.jsonl'
+        elsewhere = str(root / 'elsewhere' / 'f.jsonl')
+        with patch.object(sources, '_handle_path', return_value=elsewhere):
+            with self.assertRaises(OSError) as caught:
+                os.close(sources._open_checked(path))
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+
+    @unittest.skipUnless(os.name == 'nt', 'junctions exist only on Windows')
+    def test_handle_path_reports_where_a_file_reached_through_a_junction_really_is(self):
+        import _winapi
+        root = self.checked_root()
+        _winapi.CreateJunction(str(root / 'real'), str(root / 'via'))
+        descriptor = os.open(root / 'via' / 'f.jsonl', os.O_RDONLY)
+        try:
+            self.assertEqual(os.path.normcase(sources._handle_path(descriptor)),
+                             os.path.normcase(str(root / 'real' / 'f.jsonl')))
+        finally:
+            os.close(descriptor)
+
+    @unittest.skipUnless(os.name == 'nt', 'junctions exist only on Windows')
+    def test_checked_open_refuses_a_directory_swapped_for_a_junction_before_the_file_is_checked(self):
+        import _winapi
+        self.checked_only()
+        root = self.checked_root()
+        path = root / 'real' / 'f.jsonl'
+        outside = root / 'outside'
+        outside.mkdir()
+        (outside / 'f.jsonl').write_bytes(b'outside')
+        real_lstat = os.lstat
+        swapped = []
+
+        def racing_lstat(name, *args, **kwargs):
+            # The swap lands after the directory was checked and before the
+            # file is: the file check and the identity check both then see
+            # the outside file, so only the opened file's own location tells.
+            if not swapped and Path(os.fspath(name)) == path:
+                (root / 'real').rename(root / 'retained')
+                _winapi.CreateJunction(str(outside), str(root / 'real'))
+                swapped.append(True)
+            return real_lstat(name, *args, **kwargs)
+
+        with patch.object(sources.os, 'lstat', side_effect=racing_lstat):
+            with self.assertRaises(OSError) as caught:
+                os.close(sources._open_checked(path))
+        self.assertTrue(swapped)
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+
     def test_checked_open_refuses_a_directory(self):
         self.checked_only()
         root = self.checked_root()
