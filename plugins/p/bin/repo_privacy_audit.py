@@ -29,8 +29,10 @@ Places, one column each:
 Plus: sensitive filenames ever present, and the largest blobs.
 
 Accepted, not findings: author, committer and tagger addresses, and email in a
-well-formed Co-authored-by trailer (key, name, one <address>, in the message's
-last paragraph). Both are counted on their own line.
+well-formed Co-authored-by trailer (key, name, one <address>, in a paragraph
+after the subject that holds nothing but such trailers; a squash merge leaves
+those paragraphs in the middle of its message). Both are counted on their own
+line.
 
 Not looked at, and said so when present: commits reachable only from a reflog,
 submodule content, embedded repositories. Ignored files are never read. A
@@ -475,7 +477,8 @@ def main(argv):
             where[name].add(label)
 
     # 1. commit messages (and, from the same read, identities for place 5);
-    # a well-formed trailer is accepted for email only
+    # a well-formed trailer is accepted for email only, and only in a
+    # paragraph after the subject whose every line is such a trailer
     accepted_trailers = 0
     commits = 0
     idents = []
@@ -488,18 +491,22 @@ def main(argv):
         body = log[k + 2].rstrip(b"\n")
         found = scan(body, categories)
         if "email" in found:
-            # A subject line is never a trailer, so a body with no blank line
-            # has no trailer paragraph at all.
-            last_para = (body.rfind(b"\n\n") + 2 if b"\n\n" in body
-                         else len(body) + 1)
-            for offset in sorted(found["email"]):
-                end = body.find(b"\n", offset)
-                line = body[offset:end if end >= 0 else len(body)]
-                text = line.decode("utf-8", "replace")
-                if (offset >= last_para and TRAILER.match(text)
-                        and len(email_re.findall(text)) == 1):
-                    accepted_trailers += 1
-                    found["email"].discard(offset)
+            # A subject line is never a trailer, so the first paragraph is
+            # never a trailer paragraph. A squash merge keeps each squashed
+            # commit's trailer paragraph in the middle of its message, so a
+            # trailer paragraph need not be the last one.
+            start = body.find(b"\n\n")
+            while start >= 0:
+                start += 2
+                stop = body.find(b"\n\n", start)
+                end = stop if stop >= 0 else len(body)
+                lines = body[start:end].decode("utf-8", "replace").split("\n")
+                if all(TRAILER.match(text) and len(email_re.findall(text)) == 1
+                       for text in lines):
+                    for offset in [o for o in found["email"] if start <= o < end]:
+                        accepted_trailers += 1
+                        found["email"].discard(offset)
+                start = stop
             if not found["email"]:
                 del found["email"]
         add("msgs", found, "commit " + short.decode())
