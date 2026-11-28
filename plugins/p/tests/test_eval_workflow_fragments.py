@@ -152,6 +152,8 @@ class FragmentTests(unittest.TestCase):
                         self.file.unlink()
                 return original_fstat(fd)
             with self.subTest(mode=mode), patch('retro_eval.workflow.fragments.os.fstat', side_effect=observe):
+                if os.name == 'nt' and mode in ('replace', 'remove'):
+                    self.skipTest('Windows refuses to rename over or delete a file that is open')
                 data, receipt = self.capture(offset=0, max_bytes=len(self.original))
                 self.assertEqual(data, self.original)
                 self.assertFalse(receipt['source_metadata_unchanged'])
