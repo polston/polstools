@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.23.1]
+
+- fix: the evaluation layer and its tests work on Windows (#20)
+
 ## [1.23.0]
 
 - feat: one updater source and an adapter per harness (#19)
