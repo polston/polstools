@@ -65,7 +65,7 @@ jobs:
   windows-smoke:
     name: windows smoke (windows-latest, python 3.14)
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Check out repository with full history
@@ -86,6 +86,10 @@ jobs:
       - name: Cross-platform CLI and skill smoke tests
         shell: bash
         run: PYTHONPATH=plugins/p/tests sh plugins/p/bin/python-launcher -B -m unittest test_validator test_universal_plugin test_plugin_root_convention test_readme test_ci_contract test_release_bump test_python_launcher test_repo_safety_skills test_skill_activation test_native_activation_scope test_statusline test_statusline_renderer test_antigravity_statusline test_antigravity_install_health test_antigravity_session_ids test_adequacy_review_portability test_sparring_skills test_writing_goals
+
+      - name: Full unit tests
+        shell: bash
+        run: sh plugins/p/bin/python-launcher -B -m unittest discover -s plugins/p/tests -t plugins/p/tests
 
   optional-analytics:
     name: optional analytics (ubuntu-latest, python 3.14)

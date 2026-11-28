@@ -154,6 +154,10 @@ class ContinuousIntegrationContractTests(unittest.TestCase):
         self.assertIn("test_release_bump", win_runs)
         self.assertIn("test_sparring_skills", win_runs)
 
+    def test_windows_job_runs_the_full_test_suite(self):
+        win_runs = "\n".join(self.commands("windows-smoke"))
+        self.assertIn("unittest discover -s plugins/p/tests -t plugins/p/tests", win_runs)
+
     def test_workflow_token_is_read_only(self):
         permissions = top_level_permissions(self.text)
         self.assertTrue(permissions)
