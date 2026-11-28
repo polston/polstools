@@ -1,6 +1,6 @@
 ---
 name: update
-description: Use only when the operator asks to update p across installed harnesses (Claude Code, Codex, Antigravity); it keeps versioned cache snapshots that active sessions still reference.
+description: Use only when the operator asks to update p across installed harnesses (Claude Code, Codex, Antigravity); it obtains p once and keeps versioned snapshots that active sessions still reference.
 ---
 
 # Update p safely
@@ -23,26 +23,32 @@ Run the plugin-owned updater exactly once:
 <python> <plugin-root>/bin/p-update
 ```
 
-It reads every available harness before changing anything: a harness without
-p is skipped, and one that cannot be read stops the update with nothing
-changed. It preserves prior Codex cache snapshots across the remove/add
-operation, reinstalls Antigravity from the copy Claude or Codex now loads,
-refreshes p's Claude status indicator, runs `codex plugin marketplace upgrade
-polstools` first when Codex's marketplace is a remote repository, regenerates
-Codex skill-activation entries with `skill-profile-ctl sync-native` when p owns
-a region of the Codex config, and runs the newly installed doctor.
-Antigravity does not record where p came from, so when it is the only harness
-with p the updater stops and asks for `--agy-source <plugin directory>`; ask
-the operator for that directory rather than guessing it. Use `--dry-run` when
-the operator wants the plan without changes.
+The updater obtains p once from the remote repository into a directory it
+owns and prints `SOURCE`. Every installed harness that has p is then pointed at
+that copy and updated through its own adapter. A harness that is missing or has
+no p is skipped; one that cannot be read or fails gets a FAIL line and the
+others still update. Each harness is then verified by file content against the
+obtained copy, not only by version number. Adapters also refresh p's Claude
+status indicator, regenerate Codex skill-activation entries when p owns a
+region of the Codex config, and the updater runs the doctor from the obtained
+copy. Antigravity alone needs nothing extra; `--agy-source` no longer exists.
+Options: `--dry-run` prints the commit it would obtain and the planned commands
+without changing anything; `--source <url-or-path>` and `--ref <branch-or-tag>`
+obtain a development build instead of the published `main`.
 
-Report every PASS, SKIP, FAIL, and PLAN line, the doctor result, and the exit code.
-Exit 0 means installed harnesses agree and existing sessions retain their
-original skill paths; exit 1 means the update landed but the doctor or the
-status indicator flagged drift; exit 2 means it could not complete safely.
-Start new sessions to load the new version.
+Limitation: adapters are loaded from the copy of p that is running, so an
+adapter newly published to the remote takes effect on the run after the
+updater itself was updated.
+
+Report every SOURCE, PASS, SKIP, FAIL, and PLAN line, the doctor result, and
+the exit code. Exit 0 means every harness matches the obtained copy and existing
+sessions retain their original skill paths; exit 1 means a harness failed or the
+doctor or a follow-up flagged something; exit 2 means the source could not be
+obtained, another update is running, or no harness has p. Start new sessions to
+load the new version.
 
 Do not replay individual update steps after an ambiguous interruption. Rerun
 the updater: its operations are cache-preserving and final doctor verification
-reconciles the installed state. If the Codex re-add fails, the updater exits 2
-and prints `codex plugin add p@polstools`; run that once the cause is fixed.
+reconciles the installed state. If the Codex re-add fails, the updater prints a
+FAIL line naming `codex plugin add p@polstools`; run that once the cause is
+fixed.

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Read-only cross-harness health check for the p plugin.
 
-Checks package metadata, installed versions, enabled state, obsolete polstools
-plugin IDs in each harness's plugin list and Codex's config, installed file
-content, the skill-activation policy, the statusline bundle, and Python
-discovery. Output never includes installation paths or raw command stderr.
+Checks package metadata, installed versions, enabled state, each harness's own
+checks (obsolete polstools plugin IDs and any harness configuration), installed
+file content, the skill-activation policy, the statusline bundle, and Python
+discovery. Harnesses are reached only through the adapters in lib/p_harness.
+Output never includes installation paths or raw command stderr.
 
 Exit: 0 ran clean and flagged nothing, 1 ran clean and flagged drift, 2 could
 not complete an available harness check.
@@ -13,15 +14,18 @@ not complete an available harness check.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 from pathlib import Path
-import re
-import shutil
 import subprocess
 import sys
-from typing import NamedTuple
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(PLUGIN_ROOT / "lib") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
+
+from p_harness import registry  # noqa: E402
+from p_harness.base import Check, Context, marketplace_version  # noqa: E402
+from p_harness.common import run_utf8, tree_digest  # noqa: E402
 
 
 for _stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -29,49 +33,9 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8")
 
 
-def run_utf8(argv, **kwargs):
-    """Run like subprocess.run, decoding text as strict UTF-8 in this thread.
-
-    On Windows, text-mode capture decodes inside communicate()'s reader
-    threads, where a decode error is printed and dropped and the output comes
-    back as None. Capturing bytes and decoding here raises UnicodeDecodeError
-    to the caller on every platform.
-    """
-    encoding = kwargs.pop("encoding", None)
-    text = kwargs.pop("text", False) or encoding is not None
-    if not text:
-        return subprocess.run(argv, **kwargs)
-    encoding = encoding or "utf-8"
-    if isinstance(kwargs.get("input"), str):
-        kwargs["input"] = kwargs["input"].encode(encoding)
-    completed = subprocess.run(argv, **kwargs)
-    for name in ("stdout", "stderr"):
-        value = getattr(completed, name)
-        if isinstance(value, bytes):
-            value = value.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
-            setattr(completed, name, value)
-    return completed
-
-
-PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 RUN = run_utf8  # harness CLI runner; tests substitute a fake harness
+DISCOVER = registry.discover  # adapter finder; tests substitute fixtures
 PLUGIN_ID = "p@polstools"
-# Antigravity imports with these names, or whose source is this repository,
-# are earlier polstools plugins; every other import belongs to someone else.
-FORMER_PLUGIN_NAMES = frozenset({"statusline"})
-POLSTOOLS_SOURCE_RE = re.compile(r"polston/polstools|/polstools/")
-HARNESS_LABELS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
-CONTENT_IGNORED_PARTS = {"__pycache__", ".in_use", ".git", ".DS_Store"}
-CODEX_CONFIG_TABLE_RE = re.compile(
-    r"""^\s*\[\s*(plugins|hooks\s*\.\s*state)\s*\.\s*(?:"([^"]+)"|'([^']+)')\s*\]"""
-)
-
-
-class Check(NamedTuple):
-    key: str
-    status: str
-    summary: str
-    fix: str = ""
 
 
 def _manifest_version(plugin_root=PLUGIN_ROOT):
@@ -165,194 +129,29 @@ def package_metadata_checks(plugin_root=PLUGIN_ROOT):
     return checks
 
 
-def marketplace_version(root):
-    try:
-        path = Path(root) / ".claude-plugin" / "marketplace.json"
-        with path.open(encoding="utf-8") as handle:
-            value = json.load(handle)
-        entries = value.get("plugins") if isinstance(value, dict) else None
-        entry = next(
-            item for item in entries or []
-            if isinstance(item, dict) and item.get("name") == "p"
-        )
-        version = entry.get("version")
-        return version if isinstance(version, str) and version else None
-    except (OSError, ValueError, StopIteration, TypeError, json.JSONDecodeError):
-        return None
-
-
-def normalize_claude_plugins(payload):
-    if not isinstance(payload, list):
-        raise ValueError("Claude plugin list JSON must be an array")
-    result = []
-    for item in payload:
-        if not isinstance(item, dict):
-            continue
-        result.append({
-            "id": item.get("id") or item.get("pluginId") or "",
-            "version": item.get("version") or "",
-            "enabled": bool(item.get("enabled")),
-            "root": item.get("installPath") or "",
-            "scope": item.get("scope") or "user",
-        })
-    return result
-
-
-def codex_installed_root(item):
-    """The directory Codex loads an installed plugin from.
-
-    An explicit installed-path field wins. Otherwise it is the versioned cache
-    copy, <CODEX_HOME or ~/.codex>/plugins/cache/<marketplace>/<name>/<version>,
-    the same layout p-update's codex_cache_root() builds (a unit test keeps the
-    two in step). `source.path` is where the plugin came from, never what is
-    installed, so it is not used.
-    """
-    explicit = item.get("installedPath")
-    if explicit:
-        return str(explicit)
-    version = item.get("version")
-    if not version:
-        return ""
-    name = item.get("name") or str(item.get("pluginId") or "").split("@", 1)[0] or "p"
-    marketplace = item.get("marketplaceName") or PLUGIN_ID.split("@", 1)[1]
-    home = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
-    return str(Path(home) / "plugins" / "cache" / marketplace / name / str(version))
-
-
-def normalize_codex_plugins(payload):
-    if not isinstance(payload, dict) or not isinstance(payload.get("installed"), list):
-        raise ValueError("Codex plugin list JSON must contain installed[]")
-    result = []
-    for item in payload["installed"]:
-        if not isinstance(item, dict):
-            continue
-        result.append({
-            "id": item.get("pluginId") or item.get("id") or "",
-            "version": item.get("version") or "",
-            "enabled": bool(item.get("enabled")),
-            "root": codex_installed_root(item),
-            "scope": "user",
-        })
-    return result
-
-
-def agy_config_root():
-    """Antigravity keeps imported plugins and its config under this directory."""
-    return Path.home() / ".gemini" / "config"
-
-
-def normalize_agy_plugins(payload):
-    """Normalize `agy plugin list [--json]` across legacy and current CLI shapes.
-
-    Legacy Antigravity returns `{"imports": [{name, source, components, ...}]}`
-    and current Antigravity `--json` returns a JSON array of plugin objects
-    `[{name, enabled, version, source, path, skills, ...}]`. Version is always
-    verified from the installed copy's `plugin.json` when present.
-    """
-    if isinstance(payload, list):
-        items = payload
-    elif isinstance(payload, dict) and isinstance(payload.get("imports"), list):
-        items = payload["imports"]
-    else:
-        raise ValueError("Antigravity plugin list JSON must be a list or contain imports[]")
-    result = []
-    config_path = agy_config_root() / "config.json"
-    enabled_map = {}
-    if config_path.is_file():
-        try:
-            with config_path.open(encoding="utf-8") as handle:
-                cfg = json.load(handle)
-            if not isinstance(cfg, dict):
-                raise ValueError("config.json is not an object")
-            enabled_map = cfg.get("plugins") or {}
-            if not isinstance(enabled_map, dict):
-                enabled_map = {}
-        except (OSError, ValueError):
-            pass
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        name = item.get("name") or ""
-        raw_path = item.get("path")
-        root = Path(raw_path) if isinstance(raw_path, str) and raw_path else (
-            agy_config_root() / "plugins" / name
-        )
-        version = ""
-        manifest_path = root / "plugin.json"
-        if manifest_path.is_file():
-            try:
-                with manifest_path.open(encoding="utf-8") as handle:
-                    mdata = json.load(handle)
-                if not isinstance(mdata, dict):
-                    raise ValueError("plugin.json is not an object")
-                version = mdata.get("version") or ""
-                if not isinstance(version, str):
-                    version = ""
-            except (OSError, ValueError):
-                pass
-        if isinstance(item.get("enabled"), bool):
-            enabled = item["enabled"]
-        else:
-            enabled = True
-            if name in enabled_map and isinstance(enabled_map[name], dict):
-                enabled = enabled_map[name].get("enabled", True)
-        source = item.get("source")
-        ours = name in FORMER_PLUGIN_NAMES or (
-            isinstance(source, str) and bool(POLSTOOLS_SOURCE_RE.search(source)))
-        if name == "p":
-            plugin_id = PLUGIN_ID
-        elif ours:
-            plugin_id = name + "@polstools"
-        else:
-            plugin_id = "agy:" + name
-        components = item.get("components")
-        if components is None and isinstance(item.get("skills"), list):
-            components = ["skills"]
-        result.append({
-            "id": plugin_id,
-            "version": version,
-            "enabled": enabled,
-            "root": str(root) if root.is_dir() else "",
-            "scope": "user",
-            "components": components,
-        })
-    return result
-
-
-def _scope(value):
-    return value if value in {"user", "project", "local", "managed"} else "user"
-
-
 def _version_fix(harness, scope="user"):
     return "Run p's `p-update` guard, then start new sessions."
 
 
-def _remove_fix(harness, plugin_ids, scope="user"):
-    if harness == "claude":
-        commands = [
-            "`claude plugin uninstall %s --scope %s`" % (item, _scope(scope))
-            for item in plugin_ids
-        ]
-    elif harness == "codex":
-        commands = ["`codex plugin remove %s`" % item for item in plugin_ids]
-    else:
-        commands = [
-            "`agy plugin uninstall %s`" % item.replace("@polstools", "")
-            for item in plugin_ids
-        ]
-    return "Run " + ", then ".join(commands) + "."
+def _label(adapter):
+    """The name doctor messages use for a harness."""
+    return adapter.doctor_label or adapter.label
 
 
-def evaluate_harness(harness, plugins, expected_version):
-    label = HARNESS_LABELS.get(harness, harness.capitalize())
+def _or_list(names):
+    names = list(names)
+    if len(names) < 3:
+        return " or ".join(names)
+    return ", ".join(names[:-1]) + ", or " + names[-1]
+
+
+def evaluate_harness(adapter, ctx, exe, plugins, expected_version):
+    """The generic checks for one harness from its plugin listing, then the
+    adapter's own checks. A check key is <adapter name>.<check>."""
+    harness = adapter.name
+    label = _label(adapter)
     checks = []
     installed = [item for item in plugins if item.get("id") == PLUGIN_ID]
-    obsolete = sorted({
-        item.get("id") for item in plugins
-        if isinstance(item.get("id"), str)
-        and item.get("id").endswith("@polstools")
-        and item.get("id") != PLUGIN_ID
-    })
     default_scope = installed[0].get("scope", "user") if installed else "user"
 
     if not installed:
@@ -393,107 +192,8 @@ def evaluate_harness(harness, plugins, expected_version):
                 _version_fix(harness, default_scope),
             ))
 
-    if obsolete:
-        checks.append(Check(
-            harness + ".obsolete", "FAIL",
-            "%s still registers obsolete IDs: %s"
-            % (label, ", ".join(obsolete)),
-            _remove_fix(harness, obsolete, default_scope),
-        ))
-    else:
-        checks.append(Check(
-            harness + ".obsolete", "PASS",
-            "%s has no obsolete polstools plugin IDs" % label,
-        ))
+    checks.extend(adapter.doctor_checks(ctx, exe, plugins))
     return checks
-
-
-QUERY_TIMEOUT = 60   # seconds for a harness CLI query
-
-
-def _find_executable(name, prefix="P_DOCTOR_"):
-    override = os.environ.get(prefix + name.upper())
-    if override:
-        candidate = Path(override)
-        return str(candidate) if candidate.is_file() else None
-    found = shutil.which(name)
-    if found:
-        return found
-    if os.name != "nt":
-        candidate = Path.home() / ".local" / "bin" / name
-        return str(candidate) if candidate.is_file() else None
-    if name == "claude":
-        candidates = [Path.home() / ".local" / "bin" / "claude.exe"]
-    else:
-        local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-        candidates = [
-            local / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe",
-        ]
-    return next((str(path) for path in candidates if path.is_file()), None)
-
-
-def _run_json(executable, args):
-    try:
-        completed = _run_json_once(executable, args)
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError("command did not finish within %d seconds" % QUERY_TIMEOUT) from error
-    except UnicodeError as error:
-        raise RuntimeError("command output is not valid UTF-8") from error
-    return completed
-
-
-def _run_json_once(executable, args):
-    completed = RUN(
-        [executable, *args], text=True, encoding="utf-8",
-        capture_output=True, check=False, timeout=QUERY_TIMEOUT,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError("command exited %d" % completed.returncode)
-    try:
-        return json.loads(completed.stdout)
-    except json.JSONDecodeError as error:
-        raise ValueError("command returned invalid JSON") from error
-
-
-def _local_expected_version(harness, marketplaces):
-    if harness == "claude":
-        if not isinstance(marketplaces, list):
-            raise ValueError("Claude marketplace JSON must be an array")
-        item = next((row for row in marketplaces
-                     if isinstance(row, dict) and row.get("name") == "polstools"), None)
-        if item and item.get("source") in {"directory", "local"}:
-            return marketplace_version(item.get("path") or item.get("installLocation") or "")
-        return None
-    if not isinstance(marketplaces, dict) or not isinstance(
-        marketplaces.get("marketplaces"), list
-    ):
-        raise ValueError("Codex marketplace JSON must contain marketplaces[]")
-    item = next((row for row in marketplaces["marketplaces"]
-                 if isinstance(row, dict) and row.get("name") == "polstools"), None)
-    source = item.get("marketplaceSource") if isinstance(item, dict) else None
-    if item and isinstance(source, dict) and source.get("sourceType") == "local":
-        return marketplace_version(item.get("root") or "")
-    return None
-
-
-def tree_digest(root):
-    """Map each file under root (POSIX relative path) to its SHA-256.
-
-    Harness bookkeeping (in-use markers, bytecode caches, VCS metadata) is not
-    plugin content and is ignored.
-    """
-    root = Path(root)
-    digest = {}
-    for path in root.rglob("*"):
-        relative = path.relative_to(root)
-        if (
-            any(part in CONTENT_IGNORED_PARTS for part in relative.parts)
-            or path.suffix == ".pyc"
-            or not path.is_file()
-        ):
-            continue
-        digest[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return digest
 
 
 def _differing(left, right):
@@ -505,7 +205,11 @@ def _sample(paths, limit=3):
     return shown + (", ..." if len(paths) > limit else "")
 
 
-def content_checks(roots, repo_root=None):
+def _name(labels, harness):
+    return (labels or {}).get(harness) or harness.capitalize()
+
+
+def content_checks(roots, repo_root=None, labels=None):
     """Compare installed file content, not just version strings.
 
     roots maps harness -> (version, installed root). With repo_root each copy is
@@ -523,7 +227,7 @@ def content_checks(roots, repo_root=None):
             return [Check("content", "ERROR", "the --repo-root plugin files could not be read")]
         checks = []
         for harness, (_, digest) in sorted(digests.items()):
-            label = HARNESS_LABELS[harness]
+            label = _name(labels, harness)
             diff = _differing(digest, reference)
             checks.append(Check(
                 harness + ".content", "FAIL" if diff else "PASS",
@@ -549,7 +253,7 @@ def content_checks(roots, repo_root=None):
                 checks.append(Check(
                     "cross_harness.content", "FAIL",
                     "%s and %s both report p %s but differ in %d files: %s"
-                    % (HARNESS_LABELS[first], HARNESS_LABELS[second], v1, len(diff), _sample(diff)),
+                    % (_name(labels, first), _name(labels, second), v1, len(diff), _sample(diff)),
                     "Bump the plugin version for any content change, then run p's `p-update` guard.",
                 ))
     if not compared:
@@ -561,51 +265,9 @@ def content_checks(roots, repo_root=None):
         checks.append(Check(
             "cross_harness.content", "PASS",
             "installed copies that report the same version have identical files (%s)"
-            % ", ".join(HARNESS_LABELS[h] for h in sorted(compared)),
+            % ", ".join(_name(labels, h) for h in sorted(compared)),
         ))
     return checks
-
-
-def codex_config_path():
-    home = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
-    return Path(home) / "config.toml"
-
-
-def codex_config_ids(path):
-    """Plugin IDs Codex config.toml still holds plugin or hook-state tables for."""
-    ids = set()
-    with Path(path).open(encoding="utf-8-sig") as handle:
-        for line in handle:
-            match = CODEX_CONFIG_TABLE_RE.match(line)
-            if match:
-                key = match.group(2) or match.group(3)
-                ids.add(key.split(":", 1)[0] if "state" in match.group(1) else key)
-    return ids
-
-
-def codex_config_checks(path=None):
-    path = Path(path) if path else codex_config_path()
-    if not path.is_file():
-        return [Check("codex.config_state", "PASS", "Codex has no config file to hold stale p state")]
-    try:
-        ids = codex_config_ids(path)
-    except (OSError, UnicodeError):
-        return [Check("codex.config_state", "ERROR", "Codex config cannot be read")]
-    obsolete = sorted(
-        item for item in ids if item.endswith("@polstools") and item != PLUGIN_ID
-    )
-    if not obsolete:
-        return [Check(
-            "codex.config_state", "PASS",
-            "Codex config holds no plugin or hook state for obsolete polstools IDs",
-        )]
-    return [Check(
-        "codex.config_state", "FAIL",
-        "Codex config still holds plugin or hook-state tables for obsolete IDs: %s"
-        % ", ".join(obsolete),
-        "With Codex closed, delete the [plugins.\"<id>\"] and [hooks.state.\"<id>:...\"] "
-        "tables for those IDs from Codex config.toml.",
-    )]
 
 
 def _run_plugin_tool(argv, runner):
@@ -630,7 +292,7 @@ def statusline_checks(plugin_root=PLUGIN_ROOT, runner=run_utf8):
     return [Check("statusline", "ERROR", "the statusline bundle could not be checked")]
 
 
-def python_checks(roots, runner=run_utf8):
+def python_checks(roots, runner=run_utf8, labels=None):
     """Ask each installed copy's launcher whether it finds an adequate Python.
 
     The launcher exits 0 when an interpreter at or above its floor is found and
@@ -639,7 +301,7 @@ def python_checks(roots, runner=run_utf8):
     """
     checks = []
     for harness, (_, root) in sorted(roots.items()):
-        label = HARNESS_LABELS[harness]
+        label = _name(labels, harness)
         code = _run_plugin_tool(
             ["sh", str(Path(root) / "bin" / "python-launcher"), "-c", "pass"], runner
         )
@@ -699,32 +361,6 @@ def render(checks, expected_version):
     return "\n".join(lines) + "\n"
 
 
-def _run_agy_list(executable, args, runner):
-    try:
-        return (runner or RUN)(
-            [executable, *args],
-            text=True, encoding="utf-8", capture_output=True, check=False,
-            timeout=QUERY_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError("agy plugin list did not finish within %d seconds"
-                           % QUERY_TIMEOUT) from error
-    except UnicodeError as error:
-        raise RuntimeError("agy plugin list output is not valid UTF-8") from error
-
-
-def query_agy(executable, runner=None):
-    completed = _run_agy_list(executable, ["plugin", "list", "--json"], runner)
-    if completed.returncode != 0 or not (completed.stdout or "").strip():
-        completed = _run_agy_list(executable, ["plugin", "list"], runner)
-    if completed.returncode != 0:
-        raise RuntimeError("agy plugin list exited %d" % completed.returncode)
-    out = (completed.stdout or "").strip()
-    if out in {"No imported plugins.", "No installed plugins."}:
-        return {"imports": []}
-    return json.loads(out)
-
-
 def collect(repo_root=None):
     self_version = _manifest_version()
     override_version = marketplace_version(repo_root) if repo_root else None
@@ -734,12 +370,16 @@ def collect(repo_root=None):
             "the requested repository marketplace manifest is unreadable",
         )]
     checks = package_metadata_checks()
+    adapters = sorted(DISCOVER(), key=lambda adapter: (adapter.doctor_order, adapter.name))
+    labels = {adapter.name: _label(adapter) for adapter in adapters}
+    ctx = Context(RUN, prefix="P_DOCTOR_")
     installed_by_harness = {}
     queried = []
 
-    for harness in ("claude", "codex", "agy"):
-        executable = _find_executable(harness)
-        harness_label = HARNESS_LABELS[harness]
+    for adapter in adapters:
+        harness = adapter.name
+        harness_label = labels[harness]
+        executable = adapter.locate(ctx)
         if not executable:
             checks.append(Check(
                 harness + ".cli", "SKIP",
@@ -748,35 +388,21 @@ def collect(repo_root=None):
             installed_by_harness[harness] = []
             continue
         try:
-            if harness == "agy":
-                plugins = normalize_agy_plugins(query_agy(executable))
-                local_version = None
-            else:
-                plugin_payload = _run_json(executable, ["plugin", "list", "--json"])
-                market_payload = _run_json(
-                    executable, ["plugin", "marketplace", "list", "--json"]
-                )
-                plugins = (
-                    normalize_claude_plugins(plugin_payload)
-                    if harness == "claude" else normalize_codex_plugins(plugin_payload)
-                )
-                local_version = _local_expected_version(harness, market_payload)
+            plugins = adapter.plugins(ctx, executable)
+            local_version = adapter.expected_version(ctx, executable)
         except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
-            flag = "" if harness == "agy" else " --json"
             checks.append(Check(
                 harness + ".query", "ERROR",
                 "%s plugin state could not be queried" % harness_label,
-                "Run `%s plugin list%s` directly, repair that error, then rerun p doctor."
-                % (harness, flag),
+                "Run `%s %s` directly, repair that error, then rerun p doctor."
+                % (harness, adapter.list_command),
             ))
             installed_by_harness[harness] = []
             continue
 
         queried.append(harness)
         expected = override_version or local_version or self_version
-        checks.extend(evaluate_harness(harness, plugins, expected))
-        if harness == "codex":
-            checks.extend(codex_config_checks())
+        checks.extend(evaluate_harness(adapter, ctx, executable, plugins, expected))
         installed = [item for item in plugins if item.get("id") == PLUGIN_ID]
         installed_by_harness[harness] = installed
         if len(installed) == 1 and installed[0].get("enabled"):
@@ -805,7 +431,7 @@ def collect(repo_root=None):
         checks.append(Check(
             "install.any", "FAIL",
             "no supported harness CLI is available, so no installation was checked",
-            "Put claude, codex, or agy on PATH, then rerun p doctor.",
+            "Put %s on PATH, then rerun p doctor." % _or_list([adapter.name for adapter in adapters]),
         ))
 
     versions = {
@@ -829,8 +455,8 @@ def collect(repo_root=None):
         if len(items) == 1 and items[0].get("root") and Path(items[0]["root"]).is_dir()
     }
     if roots:
-        checks.extend(content_checks(roots, repo_root))
-        checks.extend(python_checks(roots))
+        checks.extend(content_checks(roots, repo_root, labels))
+        checks.extend(python_checks(roots, labels=labels))
     checks.extend(activation_checks())
     checks.extend(statusline_checks())
     return override_version or self_version, checks

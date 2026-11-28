@@ -8,11 +8,14 @@ import tempfile
 import unittest
 from unittest import mock
 
-from fake_harness import garbled_cli
-from home_env import home_vars
-
-
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
+
+from fake_harness import garbled_cli  # noqa: E402
+from home_env import home_vars  # noqa: E402
+from p_harness import base, registry  # noqa: E402
+from p_harness.adapters import antigravity, claude  # noqa: E402
+
 VALIDATOR_PATH = PLUGIN_ROOT / "bin" / "p_validate.py"
 DOCTOR_PATH = PLUGIN_ROOT / "bin" / "p-doctor"
 AGY_LOADED = "skills: 25 processed\nhooks: skipped (not found)\n"
@@ -56,47 +59,53 @@ class AntigravityInstallHealthTests(unittest.TestCase):
         def hangs(argv, **kwargs):
             raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
 
-        with mock.patch.object(self.doctor, "RUN", hangs):
-            with self.assertRaisesRegex(RuntimeError, "did not finish"):
-                self.doctor._run_json("claude", ["plugin", "list", "--json"])
+        ctx = base.Context(hangs, prefix="P_DOCTOR_")
         with self.assertRaisesRegex(RuntimeError, "did not finish"):
-            self.doctor.query_agy("agy", runner=hangs)
+            claude.ADAPTER.plugins(ctx, "claude")
+        with self.assertRaisesRegex(RuntimeError, "did not finish"):
+            antigravity.query_agy(ctx, "agy")
 
     def _garbled_cli(self):
         return garbled_cli(self.tmp.name)
 
     def test_non_utf8_harness_output_is_a_query_failure_not_a_traceback(self):
         cli = self._garbled_cli()
+        ctx = base.Context(self.doctor.RUN, prefix="P_DOCTOR_")
         with self.assertRaisesRegex(RuntimeError, "UTF-8"):
-            self.doctor._run_json(cli, ["plugin", "list", "--json"])
+            claude.ADAPTER.plugins(ctx, cli)
         with self.assertRaisesRegex(RuntimeError, "UTF-8"):
-            self.doctor.query_agy(cli)
-        with mock.patch.object(self.doctor, "_find_executable", lambda name: cli), \
-                mock.patch.object(self.doctor, "package_metadata_checks", lambda: []):
+            antigravity.query_agy(ctx, cli)
+        overrides = {"P_DOCTOR_" + name.upper(): cli for name in ("claude", "codex", "agy")}
+        with mock.patch.dict(os.environ, overrides),                 mock.patch.object(self.doctor, "package_metadata_checks", lambda: []):
             _, checks = self.doctor.collect()
         queries = [c for c in checks if c.key.endswith(".query")]
         self.assertEqual(3, len(queries))
         self.assertTrue(all(c.status == "ERROR" for c in queries))
 
+    def _evaluate(self, name, plugins, expected):
+        adapter = next(a for a in registry.discover() if a.name == name)
+        ctx = base.Context(None, prefix="P_DOCTOR_")
+        return self.doctor.evaluate_harness(adapter, ctx, "exe", plugins, expected)
+
     def _agy_payload(self, *imports):
         return {"imports": list(imports)}
 
     def test_unrelated_antigravity_import_is_not_a_polstools_id(self):
-        plugins = self.doctor.normalize_agy_plugins(self._agy_payload(
+        plugins = antigravity.normalize_agy_plugins(self._agy_payload(
             {"name": "p", "source": "https://github.com/polston/polstools/tree/main/plugins/p"},
             {"name": "someone-elses-plugin", "source": "https://example.invalid/other/repo"},
         ))
-        checks = self.doctor.evaluate_harness("agy", plugins, "1.0.0")
+        checks = self._evaluate("agy", plugins, "1.0.0")
         obsolete = [c for c in checks if c.key == "agy.obsolete"]
         self.assertEqual(["PASS"], [c.status for c in obsolete])
         self.assertNotIn("someone-elses-plugin", "".join(c.summary + c.fix for c in checks))
 
     def test_former_and_polstools_sourced_imports_are_obsolete_with_bare_names(self):
-        plugins = self.doctor.normalize_agy_plugins(self._agy_payload(
+        plugins = antigravity.normalize_agy_plugins(self._agy_payload(
             {"name": "statusline", "source": "x"},
             {"name": "extra", "source": "https://github.com/polston/polstools/tree/main/plugins/extra"},
         ))
-        checks = self.doctor.evaluate_harness("agy", plugins, "1.0.0")
+        checks = self._evaluate("agy", plugins, "1.0.0")
         fail = [c for c in checks if c.key == "agy.obsolete"][0]
         self.assertEqual("FAIL", fail.status)
         self.assertIn("`agy plugin uninstall statusline`", fail.fix)
@@ -108,7 +117,7 @@ class AntigravityInstallHealthTests(unittest.TestCase):
         (config / "plugins" / "p").mkdir(parents=True)
         (config / "config.json").write_text("[]", encoding="utf-8")
         (config / "plugins" / "p" / "plugin.json").write_text("[]", encoding="utf-8")
-        plugins = self.doctor.normalize_agy_plugins(self._agy_payload({"name": "p"}))
+        plugins = antigravity.normalize_agy_plugins(self._agy_payload({"name": "p"}))
         self.assertEqual("", plugins[0]["version"])
         self.assertTrue(plugins[0]["enabled"])
 
@@ -126,9 +135,9 @@ class AntigravityInstallHealthTests(unittest.TestCase):
                 stderr="",
             )
 
-        raw = self.doctor.query_agy("agy", runner=fake_run)
+        raw = antigravity.query_agy(base.Context(fake_run), "agy")
         self.assertEqual([["agy", "plugin", "list", "--json"]], seen_argv)
-        plugins = self.doctor.normalize_agy_plugins(raw)
+        plugins = antigravity.normalize_agy_plugins(raw)
         self.assertEqual(1, len(plugins))
         self.assertEqual("p@polstools", plugins[0]["id"])
         self.assertEqual("1.21.3", plugins[0]["version"])
