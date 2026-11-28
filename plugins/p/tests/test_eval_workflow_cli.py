@@ -12,6 +12,7 @@ from unittest.mock import patch
 from contextlib import closing
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from retro_eval.workflow import sources
 from retro_eval.workflow.service import run_automatic
 from retro_eval.workflow.registry import Registry
 from retro_eval.workflow.runner import Limits, Runner
@@ -124,7 +125,12 @@ class CliTests(unittest.TestCase):
         original_open = os.open
         swapped = []
         def racing_open(path, flags, *args, **kwargs):
-            if path == 'sample' and kwargs.get('dir_fd') is not None and not swapped:
+            posix_call = path == 'sample' and kwargs.get('dir_fd') is not None
+            # Where directory-relative opens are missing, the checked open
+            # makes one os.open of the full path of the file under nested.
+            checked_call = (not sources.ANCHORED_OPEN_SUPPORTED and kwargs.get('dir_fd') is None
+                            and Path(os.fspath(path)).parent == nested)
+            if not swapped and (posix_call or checked_call):
                 nested.rename(source / 'retained')
                 nested.symlink_to(outside, target_is_directory=True)
                 swapped.append(True)
