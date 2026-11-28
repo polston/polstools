@@ -44,7 +44,7 @@ Counts are failing tests whose innermost product frame is the named line.
    | 1 | `test_eval_workflow_planning`, link loop: our code reports errno 22 (what Windows returns for a loop) and the test expects `errno.ELOOP` |
    | 1 | A test asserts output file mode `0o600`; Windows reports `0o666` |
    | 1 | `test_eval_workflow_fragments` append and replace: Windows refuses to rename over or delete a file that another handle holds open |
-   | 2 | Tests that swap a parent directory mid-capture: their hook keys on the POSIX call shape (`dir_fd` given), so it never fires on Windows |
+   | 2 | Directory-swap tests; one of them (the CLI header-capture test) keys its hook on the POSIX call shape (`dir_fd` given), so it never fires on Windows |
 
    With causes 1 to 3 fixed on a throwaway copy, the `WinError 32` count grows
    to 16, because tests that failed earlier now reach their cleanup.
@@ -61,11 +61,17 @@ Counts are failing tests whose innermost product frame is the named line.
    refusal with its existing message. The checked open:
    1. Walk the already-resolved absolute path one component at a time with
       `os.lstat`. If any component is a symbolic link or a junction
-      (`stat.S_ISLNK`, or `st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT`),
+      (`stat.S_ISLNK`, or
+      `getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT`),
       raise `OSError(errno.ELOOP, ...)`. That is what the anchored walk raises
       for a link (`O_NOFOLLOW`), and what callers and
       `test_capture_links_preserve_containment_and_loop_errors` expect. Windows
       never reports `ELOOP` itself, so it is raised explicitly.
+      The `lstat` of the final component must be a regular file
+      (`stat.S_ISREG`); otherwise raise
+      `PolicyDenied('source capture requires a regular file')` before any
+      `os.open`. Windows refuses to open a directory with a permission error,
+      so without this the caller would never see the regular-file refusal.
    2. Open the final file with
       `os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0))`.
    3. Compare `os.fstat` of the opened descriptor with the `os.lstat` taken in
@@ -79,8 +85,9 @@ Counts are failing tests whose innermost product frame is the named line.
    assertions, so the refusal stays covered on every system. New tests cover
    the checked open by patching `ANCHORED_OPEN_SUPPORTED` false and
    `CHECKED_OPEN_SUPPORTED` true: a plain file is read; a link component is
-   refused with `ELOOP`; an identity mismatch is refused. They run on every
-   system, which is why the open flag uses `getattr`.
+   refused with `ELOOP`; an identity mismatch is refused; a directory is
+   refused with `PolicyDenied`. They run on every system, which is why the
+   open flag and the attribute read use `getattr`.
    The POSIX path is not changed. `open_source` keeps its existing checks
    (inside the authorized root, regular file). The standard library is the
    only dependency; no `ctypes`.
@@ -98,14 +105,20 @@ Counts are failing tests whose innermost product frame is the named line.
       runs before the directory is removed (cleanups run last-in first-out, so
       the directory cleanup is registered before the store's close; a test
       using `with TemporaryDirectory()` closes the store inside the block).
-   3. Where our code reports a link loop found while planning, it reports
-      `errno.ELOOP` on every system: the Windows value for a loop (`EINVAL`
-      from the resolve step) is mapped to `ELOOP` at the one place the planning
-      code catches it, so reports read the same everywhere.
+   3. Where planning reports a link loop, it reports `errno.ELOOP` on every
+      system. On Windows the loop surfaces as errno 22 with `winerror` 1921
+      from the `stat` after resolving, at two catch sites in
+      `workflow/planning.py` (per file and for the source root); both feed
+      `_error_sample`. `_error_sample` maps exactly that case
+      (`getattr(exc, 'winerror', None) == 1921`) to `errno.ELOOP`. Other
+      errno 22 errors are left alone.
    4. The test that asserts mode `0o600` keeps every other assertion on
       Windows and makes only the mode assertion under `os.name != 'nt'`.
-   5. The two tests that swap a parent directory mid-capture get a hook that
-      also fires on the checked open's call shape.
+   5. One test keys its directory-swap hook on the POSIX call shape:
+      `test_eval_workflow_cli` `test_header_capture_rejects_directory_swap_without_retaining_outside_bytes`.
+      Its hook also fires on the checked open's single full-path `os.open` of
+      the file. The swap tests in the sources and fragments modules fire on
+      any `os.open` and need no change.
    6. A test is skipped on Windows only when what it sets up cannot exist
       there (for example renaming over a file that another handle holds open,
       or a FIFO). Each skip uses
@@ -115,7 +128,15 @@ Counts are failing tests whose innermost product frame is the named line.
       in product code or test code by the same rule: product code that cannot
       run on Windows is made to run; a test that assumes POSIX is made
       portable or skipped under rule 3.6.
-4. **CI.** `.github/workflows/validate.yml` gains the full `unittest discover`
+4. **Fragment capture compares like with like.** `workflow/fragments.py`
+   decides whether a source changed by comparing metadata taken before, after,
+   and from the path afterwards. On Windows the path query (`path.stat()`)
+   lags the open-handle query (`os.fstat`) in `ctime_ns` by about half a
+   millisecond for a file written just before, so a just-written file is
+   reported as changed in roughly one run in four. On Windows the path-after
+   metadata is taken from a handle (open the path read-only, `os.fstat`,
+   close) so all three come from the same kind of query. POSIX is unchanged.
+5. **CI.** `.github/workflows/validate.yml` gains the full `unittest discover`
    run on `windows-latest` with Python 3.14, in the existing `windows-smoke`
    job, after its current steps. The named-subset step stays. The
    `test_ci_contract` test is updated if it pins the job's steps.
@@ -123,7 +144,9 @@ Counts are failing tests whose innermost product frame is the named line.
 ## Done when
 
 1. `sh plugins/p/bin/python-launcher -B -m unittest discover -s plugins/p/tests -t plugins/p/tests`
-   exits 0 on Windows with Python 3.12, with zero failures and zero errors.
+   exits 0 on Windows with Python 3.12, with zero failures and zero errors,
+   three runs in a row. `test_eval_workflow_fragments` alone passes 20 runs in
+   a row.
 2. The same command exits 0 on Ubuntu in CI on Python 3.12 and 3.14, and the
    number of tests run there does not go down.
 3. The count of tests skipped on Windows is reported, each with its reason.
