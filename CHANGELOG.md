@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.22.7]
+
+- chore(writing-plans): tighten prerequisite write-site audit against read-only boundaries (#17)
+
 ## [1.22.6]
 
 - fix(skills): harden writing-goals durability/checks and writing-plans defaults (#18)
