@@ -48,7 +48,7 @@ Include only fields that control the run:
 | Objective | One coherent outcome, larger than a normal prompt and smaller than an open backlog |
 | Baseline | *(Optional)* Verified starting measurements or observed defects already established, so the run does not repeat completed discovery |
 | Read first | Durable files, plans, logs, or context that must ground the work |
-| Evidence | Existing or plan-authorized commands, artifacts, or observations that prove the outcome |
+| Evidence | Use existing or plan-authorized checks. When compressing a plan into a standalone goal, keep the test case that distinguishes success from a plausible wrong result, and name its expected result. |
 | Protected scope | Invariants, explicit reconciliation with repo standing rules, and boundaries on git or live host-machine mutations |
 | Execution loop | Checkpoints, validation after meaningful changes, and a short progress record |
 | Other exits | Exact review gate, blocker evidence and resume check, and a primary bound |

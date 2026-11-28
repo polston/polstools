@@ -63,6 +63,13 @@ def table_keys(text):
 
 
 class CrossHarnessGoalGuidanceTests(unittest.TestCase):
+    def test_standalone_goal_keeps_the_discriminating_plan_case_and_expected_result(self):
+        contract = section(SKILL.read_text(encoding="utf-8"), "## Shared contract")
+        evidence = next(line.lower() for line in contract.splitlines() if line.startswith("| Evidence |"))
+        for obligation in ("plan", "standalone goal", "test case", "plausible wrong result", "expected result"):
+            with self.subTest(obligation=obligation):
+                self.assertIn(obligation, evidence)
+
     def test_entrypoint_routes_to_every_adapter_before_the_shared_method(self):
         text = SKILL.read_text(encoding="utf-8")
         route = text.index("## Route before drafting")
