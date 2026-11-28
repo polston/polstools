@@ -163,7 +163,8 @@ class CliTests(unittest.TestCase):
         snapshot = json.loads(output.read_bytes())
         self.assertTrue(snapshot['population_complete'])
         self.assertTrue(all('selection_hint' not in row for row in snapshot['files']))
-        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
         self.assertEqual(before, {p.relative_to(self.store): p.read_bytes()
                                  for p in self.store.rglob('*') if p.is_file()})
 
