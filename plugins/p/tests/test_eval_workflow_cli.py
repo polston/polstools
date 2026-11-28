@@ -123,13 +123,16 @@ class CliTests(unittest.TestCase):
         marker = b'outside-source-marker'
         (outside / 'rollout-sample.jsonl').write_bytes(marker)
         original_open = os.open
+        # The checked open receives the resolved path, which can differ from
+        # the temporary directory's own spelling (a short name on Windows).
+        resolved_nested = nested.resolve()
         swapped = []
         def racing_open(path, flags, *args, **kwargs):
             posix_call = path == 'sample' and kwargs.get('dir_fd') is not None
             # Where directory-relative opens are missing, the checked open
             # makes one os.open of the full path of the file under nested.
             checked_call = (not sources.ANCHORED_OPEN_SUPPORTED and kwargs.get('dir_fd') is None
-                            and Path(os.fspath(path)).parent == nested)
+                            and Path(os.fspath(path)).parent == resolved_nested)
             if not swapped and (posix_call or checked_call):
                 nested.rename(source / 'retained')
                 nested.symlink_to(outside, target_is_directory=True)
