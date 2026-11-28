@@ -122,7 +122,7 @@ class FragmentTests(unittest.TestCase):
         self.assertTrue(swapped)
 
     def test_unsupported_anchored_open_fails_closed(self):
-        with patch('retro_eval.workflow.sources.ANCHORED_OPEN_SUPPORTED', False),                 patch('retro_eval.workflow.sources.CHECKED_OPEN_SUPPORTED', False, create=True):
+        with patch('retro_eval.workflow.sources.ANCHORED_OPEN_SUPPORTED', False), patch('retro_eval.workflow.sources.CHECKED_OPEN_SUPPORTED', False, create=True):
             with patch('retro_eval.workflow.fragments.os.open') as opened:
                 with self.assertRaises(PolicyDenied):
                     self.capture(offset=0, max_bytes=1)

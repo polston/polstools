@@ -279,7 +279,7 @@ class SourceTests(unittest.TestCase):
         with self.assertRaises(BudgetExhausted):
             capture(path, root, 3, on_read=lambda *args: observed.append(args))
         self.assertEqual(observed, [(b'1234', False)])
-        with patch('retro_eval.workflow.sources.ANCHORED_OPEN_SUPPORTED', False),                 patch('retro_eval.workflow.sources.CHECKED_OPEN_SUPPORTED', False, create=True):
+        with patch('retro_eval.workflow.sources.ANCHORED_OPEN_SUPPORTED', False), patch('retro_eval.workflow.sources.CHECKED_OPEN_SUPPORTED', False, create=True):
             with patch('retro_eval.workflow.sources.os.open') as opened:
                 with self.assertRaisesRegex(PolicyDenied, 'directory-relative'):
                     capture(path, root, 100)

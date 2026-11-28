@@ -27,7 +27,7 @@ MAPPING_VERSION = '5'
 ANCHORED_OPEN_SUPPORTED = (os.open in os.supports_dir_fd
                            and hasattr(os, 'O_DIRECTORY')
                            and hasattr(os, 'O_NOFOLLOW'))
-CHECKED_OPEN_SUPPORTED = (os.name == 'nt')
+CHECKED_OPEN_SUPPORTED = os.name == 'nt'
 
 
 def _loop_error(path):
