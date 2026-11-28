@@ -23,7 +23,7 @@ with `P_SKILL_HARNESS` set to this session's harness (`claude`, `codex`, or
 ## Overview
 
 Draft a bounded `/goal` contract or tighten one that churns, stalls, or stops
-early. Route to the active harness adapter first, then apply the contract below.
+early.
 
 ## Route before drafting
 
@@ -57,8 +57,10 @@ Include only fields that control the run:
 ## Shared rules
 
 1. Derive evidence and artifacts from the repo or a durable authoritative plan.
-   Verify the plan exists and read its checks. Never cite ephemeral temp/scratch
-   paths in `Read first`; if the plan is not durable, inline its non-inferable
+   Verify the plan exists and read its checks. Copy each required check and the
+   plan's step order as written: never a weaker command or a reordered step (a
+   rule that asks what each service holds is not met by a total). Never cite
+   ephemeral temp/scratch paths in `Read first`; if the plan is not durable, inline its non-inferable
    contracts (schemas, allowlists, build order) inside the goal instead. When a
    durable plan is in `Read first`, cite its sections rather than re-pasting.
 2. Never invent wrapper commands or success phrases; establish greenfield checks
@@ -77,10 +79,14 @@ Include only fields that control the run:
    clean rollback of uncommitted failed edits. Ask for missing scope-changing
    thresholds rather than inventing them. Keep pre-launch notes outside the
    fenced `/goal` block while copying every operational default inside so the
-   pasted block stays self-contained.
+   pasted block stays self-contained. A pre-launch note never hands the
+   operator a step the run can take itself.
 5. Keep terminal states (`Completed`, `Review needed`, `Blocked`, reached bound)
    mutually exclusive; a reached bound pauses an incomplete run rather than
-   completing it.
+   completing it. A finding the plan already repairs continues under that
+   repair; `Review needed` is for a difference no plan section covers. Every
+   re-check the goal names states what each result does: continue, apply a
+   named repair, or stop.
 6. A blocked exit names the exact failure, relevant attempted remedies, missing
    authority or external state, and the check that resumes work.
 7. Preserve completed work across pauses, compaction, and handoffs. Hide

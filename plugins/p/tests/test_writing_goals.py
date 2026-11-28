@@ -131,6 +131,21 @@ class CrossHarnessGoalGuidanceTests(unittest.TestCase):
         self.assertIn("exit code", rules.lower())
         self.assertIn("compile/lint", rules.lower())
 
+    def test_shared_rules_keep_a_plans_checks_order_and_repairs(self):
+        text = SKILL.read_text(encoding="utf-8")
+        rules = " ".join(section(text, "## Shared rules").lower().split())
+
+        for obligation in (
+            "as written",
+            "never a weaker command or a reordered step",
+            "never hands the operator a step the run can take itself",
+            "a finding the plan already repairs continues under that repair",
+            "`review needed` is for a difference no plan section covers",
+            "states what each result does",
+        ):
+            with self.subTest(obligation=obligation):
+                self.assertIn(obligation, rules)
+
 
 if __name__ == "__main__":
     unittest.main()
