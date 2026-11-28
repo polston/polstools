@@ -287,12 +287,23 @@ class PlacesTests(AuditCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(self.rows(result.stdout)["email"][0], 1)
 
-    def test_trailer_shape_outside_the_last_paragraph_is_a_finding(self):
-        self.commit("subject\n\nCo-Authored-By: A <" + self.email("leak")
-                    + ">\n\nbody after it")
+    def test_trailer_paragraphs_inside_a_squash_message_are_accepted(self):
+        trailer = "Co-Authored-By: Automation <" + self.email("automation") + ">"
+        self.commit("subject (#1)\n\n* first change\n\n" + trailer
+                    + "\n\n* second change\n\nmore words\n\n" + trailer)
 
         result = self.audit()
 
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("2 co-author trailer(s).", result.stdout)
+
+    def test_trailer_shape_sharing_a_paragraph_with_other_text_is_a_finding(self):
+        self.commit("subject\n\nsome words\nCo-Authored-By: A <"
+                    + self.email("leak") + ">\n\nbody after it")
+
+        result = self.audit()
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(self.rows(result.stdout)["email"][0], 1)
 
     def test_trailer_shaped_subject_line_is_a_finding(self):
