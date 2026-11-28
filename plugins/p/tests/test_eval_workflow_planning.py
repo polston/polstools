@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from retro_eval.workflow import planning
 from retro_eval.workflow.planning import plan_run, cadence, inventory_sources
 from retro_eval.workflow.records import canonical
 from retro_eval.adapters.registry import AdapterRegistry, default_registry
@@ -296,6 +297,16 @@ class PlanningTests(unittest.TestCase):
         self.assertIsNone(cadence(recommendation, new_evidence=3)['cadence_days'])
         self.assertIsNone(cadence(recommendation, useful_confirmed=2,
                                  new_evidence=3, false_alerts=3)['cadence_days'])
+
+    def test_error_sample_maps_the_windows_loop_error_to_eloop(self):
+        exc = OSError(22, 'cannot resolve')
+        exc.winerror = 1921
+        self.assertEqual(planning._error_sample(exc, Path(tempfile.gettempdir()))['errno'], errno.ELOOP)
+
+    def test_error_sample_leaves_other_invalid_argument_errors_alone(self):
+        exc = OSError(22, 'invalid name')
+        exc.winerror = 123
+        self.assertEqual(planning._error_sample(exc, Path(tempfile.gettempdir()))['errno'], 22)
 
 
 if __name__ == '__main__':

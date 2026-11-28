@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import timedelta
 import itertools
 import inspect
+import errno
 from os import fsdecode
 from pathlib import Path
 import stat
@@ -32,8 +33,11 @@ def _error_sample(exc, root):
                 relative = value
         except (TypeError, ValueError, UnicodeError):
             pass
+    number = exc.errno if type(exc.errno) is int else None
+    if getattr(exc, 'winerror', None) == 1921:
+        number = errno.ELOOP
     return {'exception_type': type(exc).__name__[:64],
-            'errno': exc.errno if type(exc.errno) is int else None,
+            'errno': number,
             'relative_path': relative}
 
 
