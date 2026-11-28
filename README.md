@@ -80,56 +80,71 @@ Use the plugin-owned updater from a checkout or installed plugin root:
 sh plugins/p/bin/python-launcher plugins/p/bin/p-update
 ```
 
-It reads every harness (Claude Code, Codex, Antigravity) first, skips one that
-has no p, and stops before changing anything if one cannot be read. It then updates each harness that has
-p, preserves prior Codex cache snapshots so already-running sessions keep valid
-skill paths, and finishes by running the newly installed doctor. For a remote
-Codex marketplace it first runs `codex plugin marketplace upgrade polstools`,
-and it regenerates Codex skill-activation entries with `skill-profile-ctl
-sync-native` when p owns a region of the Codex config. If the Codex re-add
-fails, the updater exits 2 and prints `codex plugin add p@polstools`; run it
-once the cause is fixed. Start new sessions to load the new version.
+The updater obtains p once from the public repository into a directory it
+owns, and prints what it got as a `SOURCE` line (version and commit). It then
+points every harness that has p (Claude Code, Codex, Antigravity) at that copy
+and updates each through its own adapter. A harness that is not installed or
+has no p is skipped. A harness that cannot be read or fails gets a `FAIL` line
+and the others still update. Afterwards each harness is checked by file
+content against the obtained copy, not only by version number, and the doctor
+runs from that copy. The Codex adapter preserves prior Codex cache snapshots so
+already-running sessions keep valid skill paths, and regenerates Codex
+skill-activation entries with `skill-profile-ctl sync-native` when p owns a
+region of the Codex config. If the Codex re-add fails, the updater prints a
+`FAIL` line naming `codex plugin add p@polstools`; run it once the cause is
+fixed. Start new sessions to load the new version.
 
-Antigravity records no install source, so the updater reinstalls it from the
-copy another harness now loads. With Antigravity alone, name the plugin
-directory. `--dry-run` reads every harness and prints the planned commands
-without running them:
+Exit 0 means every harness matches the obtained copy. Exit 1 means a harness
+failed, or the doctor or a follow-up step flagged something. Exit 2 means the
+source could not be obtained, another update is running, or no harness has p.
+Antigravity needs nothing extra, also when it is the only harness with p.
+
+`--dry-run` prints the commit it would obtain and each harness's planned
+commands without changing anything:
 
 ```sh
 sh plugins/p/bin/python-launcher plugins/p/bin/p-update --dry-run
-sh plugins/p/bin/python-launcher plugins/p/bin/p-update --agy-source <repo-root>/plugins/p
 ```
+
+Adapters are loaded from the copy of p that is running, so an adapter newly
+published to the remote takes effect on the run after the updater itself was
+updated.
 
 ## Local development
 
-Replace the configured remote marketplace with the checkout root. These
-commands change only the harness's local plugin registration; they do not push
-or publish the repository.
-
-### Claude Code
-
-```sh
-claude plugin marketplace remove polstools --scope user
-claude plugin marketplace add <repo-root> --scope user
-claude plugin update p@polstools --scope user
-```
-
-### Codex
+To install a branch of a checkout instead of the published `main`, name it.
+Only commits are obtained, so commit the work first. This changes only the
+harnesses' local plugin registrations; it does not push or publish anything.
+One command covers every harness that has p (Claude Code, Codex, Antigravity).
 
 ```sh
-codex plugin remove p@polstools
-codex plugin marketplace remove polstools
-codex plugin marketplace add <repo-root>
-codex plugin add p@polstools
+sh plugins/p/bin/python-launcher plugins/p/bin/p-update --source <path-to-checkout> --ref <branch>
 ```
 
-### Antigravity
+`--source` takes a repository URL or a local path and `--ref` a branch or tag.
+Start a new session, then run the doctor against `<path-to-checkout>`.
 
-```sh
-agy plugin install <repo-root>/plugins/p
-```
+### Adding a harness
 
-Start a new session, then run the doctor against `<repo-root>`.
+One adapter module under `plugins/p/lib/p_harness/adapters/` is all a new
+harness needs, plus that adapter's own tests. The updater and the doctor find
+adapters by listing that package, so nothing else is edited. The module defines
+a `HarnessAdapter` subclass (`plugins/p/lib/p_harness/base.py`) and exports an
+instance as `ADAPTER`; a module without `ADAPTER` is rejected. The subclass
+provides:
+
+1. `name` (lowercase; also the `P_UPDATE_<NAME>` and `P_DOCTOR_<NAME>`
+   override for the executable) and `label` (the name printed).
+2. `locate(ctx)`: the executable, or `None` when the harness is not installed.
+3. `copies(ctx, exe)`: the `Copy(version, root, scope)` list of p it holds; an
+   empty list means no p, and `AdapterError` means it could not be read.
+4. `install(ctx, exe, source, copies)`: install p from the obtained copy
+   (`source.plugin_dir`, or `source.marketplace_root` for a marketplace),
+   running every command through `ctx.run` and passing `mutates=True` for one
+   that changes anything, so `--dry-run` can print it. Raise `AdapterError` on
+   failure.
+5. Optionally `finish(ctx, exe, source, copies)` for follow-up lines and
+   `doctor_checks(ctx, exe, plugins)` for harness-specific doctor checks.
 
 ## Uninstall
 

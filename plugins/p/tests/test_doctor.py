@@ -9,12 +9,14 @@ import sys
 import tempfile
 import unittest
 
-from fake_harness import FakeHarness, patched_env, write_plugin
-
-from home_env import home_vars
-
-
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
+
+from fake_harness import FakeHarness, patched_env, write_plugin  # noqa: E402
+from home_env import home_vars  # noqa: E402
+from p_harness import base, registry  # noqa: E402
+from p_harness.adapters import claude, codex  # noqa: E402
+
 REPO_ROOT = PLUGIN_ROOT.parents[1]
 DOCTOR_PATH = PLUGIN_ROOT / "bin" / "p-doctor"
 SKILL_PATH = PLUGIN_ROOT / "skills" / "doctor" / "SKILL.md"
@@ -33,12 +35,21 @@ class HarnessEvaluationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.doctor = load_doctor()
 
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.ctx = base.Context(None, env={"CODEX_HOME": self._tmp.name}, prefix="P_DOCTOR_")
+
+    def _evaluate(self, name, plugins, expected):
+        adapter = next(a for a in registry.discover() if a.name == name)
+        return self.doctor.evaluate_harness(adapter, self.ctx, "exe", plugins, expected)
+
     @staticmethod
     def _by_key(checks):
         return {check.key: check for check in checks}
 
     def test_healthy_install_matches_expected_version(self):
-        checks = self.doctor.evaluate_harness(
+        checks = self._evaluate(
             "claude",
             [{
                 "id": "p@polstools",
@@ -56,7 +67,7 @@ class HarnessEvaluationTests(unittest.TestCase):
         self.assertEqual(0, self.doctor.exit_code(checks))
 
     def test_stale_install_is_flagged_with_guarded_cross_harness_repair(self):
-        checks = self.doctor.evaluate_harness(
+        checks = self._evaluate(
             "codex",
             [{
                 "id": "p@polstools",
@@ -74,7 +85,7 @@ class HarnessEvaluationTests(unittest.TestCase):
         self.assertEqual(1, self.doctor.exit_code(checks))
 
     def test_obsolete_polstools_ids_are_flagged(self):
-        checks = self.doctor.evaluate_harness(
+        checks = self._evaluate(
             "claude",
             [
                 {
@@ -100,7 +111,7 @@ class HarnessEvaluationTests(unittest.TestCase):
         self.assertIn("claude plugin uninstall statusline@polstools", obsolete.fix)
 
     def test_missing_install_is_skipped_not_failed(self):
-        checks = self.doctor.evaluate_harness("codex", [], "1.5.14")
+        checks = self._evaluate("codex", [], "1.5.14")
         found = self._by_key(checks)
         self.assertEqual("SKIP", found["codex.install"].status)
         self.assertEqual(0, self.doctor.exit_code(checks))
@@ -112,23 +123,23 @@ class SchemaAndPackagingTests(unittest.TestCase):
         cls.doctor = load_doctor()
 
     def test_normalizes_current_claude_and_codex_json_shapes(self):
-        claude = self.doctor.normalize_claude_plugins([{
+        claude_plugins = claude.normalize_plugins([{
             "id": "p@polstools",
             "version": "1.5.14",
             "scope": "user",
             "enabled": True,
             "installPath": "fixture-claude-root",
         }])
-        codex = self.doctor.normalize_codex_plugins({"installed": [{
+        codex_plugins = codex.normalize_plugins({"installed": [{
             "pluginId": "p@polstools",
             "version": "1.5.14",
             "enabled": True,
             "source": {"source": "local", "path": "fixture-codex-root"},
         }]})
-        self.assertEqual("fixture-claude-root", claude[0]["root"])
-        self.assertNotIn("fixture-codex-root", codex[0]["root"])
-        self.assertTrue(codex[0]["root"].endswith("1.5.14"))
-        explicit = self.doctor.normalize_codex_plugins({"installed": [{
+        self.assertEqual("fixture-claude-root", claude_plugins[0]["root"])
+        self.assertNotIn("fixture-codex-root", codex_plugins[0]["root"])
+        self.assertTrue(codex_plugins[0]["root"].endswith("1.5.14"))
+        explicit = codex.normalize_plugins({"installed": [{
             "pluginId": "p@polstools", "version": "1.5.14", "installedPath": "fixture-explicit",
         }]})
         self.assertEqual("fixture-explicit", explicit[0]["root"])
@@ -317,20 +328,132 @@ class CodexInstalledRootTests(unittest.TestCase):
         found = self._collect(self._repo())
         self.assertEqual("PASS", found["codex.content"].status)
 
-    def test_cache_layout_matches_the_updaters(self):
-        loader = importlib.machinery.SourceFileLoader(
-            "p_update_layout", str(PLUGIN_ROOT / "bin" / "p-update")
-        )
-        update = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-        loader.exec_module(update)
+    def test_doctor_and_codex_adapter_resolve_the_same_root_for_a_listing_entry(self):
         with patched_env(self.fake.env("P_DOCTOR_", ["codex"])):
-            expected = update.codex_cache_root() / self.version
-            item = self.doctor.normalize_codex_plugins({"installed": [{
-                "pluginId": "p@polstools", "name": "p", "version": self.version,
-                "marketplaceName": "polstools", "enabled": True,
-                "source": {"path": str(self.source), "source": "local"},
-            }]})[0]
-        self.assertEqual(expected, Path(item["root"]))
+            adapter = codex.ADAPTER
+            ctx = base.Context(self.fake, prefix="P_DOCTOR_")
+            adapter_root = Path(adapter.copies(ctx, self.fake.cli("codex"))[0].root)
+            listed_root = Path(adapter.plugins(ctx, self.fake.cli("codex"))[0]["root"])
+        self.assertEqual(adapter_root, listed_root)
+        self.assertEqual(self.cache, adapter_root)
+        # The doctor reads exactly that directory: a copy there that matches the
+        # checkout passes, and nothing else exists for it to have read.
+        self._tree(self.cache, self.CONTENT_SOURCE)
+        found = self._collect(self._repo())
+        self.assertEqual("PASS", found["codex.content"].status)
+
+
+class FourthHarnessTests(unittest.TestCase):
+    """A harness added as one adapter module shows up in the doctor unchanged."""
+
+    ADAPTER_BODY = """
+import json
+from pathlib import Path
+
+from p_harness import common
+from p_harness.base import Check, HarnessAdapter
+
+
+class Fourth(HarnessAdapter):
+    name = "zed"
+    label = "Zed Editor"
+    list_command = "plugin list --everything"
+
+    def locate(self, ctx):
+        return common.find_executable(self.name, ctx.prefix, ())
+
+    def plugins(self, ctx, exe):
+        state = json.loads(Path(exe).read_text(encoding="utf-8"))
+        return [{"id": "p@polstools", "version": state["version"], "enabled": True,
+                 "root": state["root"], "scope": "user"}]
+
+    def doctor_checks(self, ctx, exe, plugins):
+        return [Check("zed.own", "PASS", "Zed has its own check")]
+
+
+ADAPTER = Fourth()
+"""
+
+    def setUp(self):
+        self.doctor = load_doctor()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.fake = FakeHarness(self.root / "fake")
+        self.doctor.RUN = self.fake
+        self.doctor.statusline_checks = lambda *a, **k: []
+        self.doctor.activation_checks = lambda *a, **k: []
+        self.doctor.python_checks = lambda *a, **k: []
+        self.version = self.doctor._manifest_version()
+        package = "fourth_adapters_fixture"
+        self.package_dir = self.root / "pkg" / package
+        self.package_dir.mkdir(parents=True)
+        (self.package_dir / "__init__.py").write_text("", encoding="utf-8")
+        (self.package_dir / "zed.py").write_text(self.ADAPTER_BODY, encoding="utf-8")
+        sys.path.insert(0, str(self.root / "pkg"))
+        self.addCleanup(sys.path.remove, str(self.root / "pkg"))
+        self.addCleanup(lambda: [sys.modules.pop(k) for k in list(sys.modules)
+                                 if k == package or k.startswith(package + ".")])
+        real = registry.discover
+        self.doctor.DISCOVER = lambda: real() + real(package)
+        self.plugin = write_plugin(self.root / "zed-copy", self.version, {"bin/tool": "a"})
+        self.fake.on("agy", ["plugin", "list"], (0, "No imported plugins."))
+
+    def _repo(self, content):
+        repo = self.root / "checkout"
+        (repo / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+        (repo / ".claude-plugin" / "marketplace.json").write_text(
+            json.dumps({"plugins": [{"name": "p", "version": self.version}]}), encoding="utf-8")
+        write_plugin(repo / "plugins" / "p", self.version, {"bin/tool": content})
+        return repo
+
+    def _collect(self, version, repo_root=None, others=("agy",)):
+        exe = self.root / "zed-cli"
+        exe.write_text(json.dumps({"version": version, "root": str(self.plugin)}), encoding="utf-8")
+        env = self.fake.env("P_DOCTOR_", list(others))
+        env["P_DOCTOR_ZED"] = str(exe)
+        with patched_env(env):
+            _, checks = self.doctor.collect(repo_root)
+        return {check.key: check for check in checks}, checks
+
+    def test_fourth_adapter_appears_in_every_generic_check_and_after_the_others(self):
+        found, checks = self._collect(self.version, self._repo("a"))
+        self.assertEqual("PASS", found["zed.install"].status)
+        self.assertEqual("PASS", found["zed.version"].status)
+        self.assertIn("Zed Editor", found["zed.version"].summary)
+        self.assertEqual("PASS", found["zed.content"].status)
+        self.assertEqual("PASS", found["zed.own"].status)
+        self.assertEqual("PASS", found["cross_harness.version"].status)
+        keys = [c.key for c in checks]
+        self.assertLess(keys.index("claude.cli"), keys.index("zed.install"))
+        self.assertLess(keys.index("agy.install"), keys.index("zed.install"))
+
+    def test_fourth_adapter_content_drift_and_version_disagreement_are_flagged(self):
+        found, _ = self._collect(self.version, self._repo("changed"))
+        self.assertEqual("FAIL", found["zed.content"].status)
+        found, _ = self._collect("0.0.1")
+        self.assertEqual("FAIL", found["zed.version"].status)
+
+    def test_cross_harness_version_check_covers_the_fourth_adapter(self):
+        write_plugin(
+            self.fake.home / ".gemini" / "config" / "plugins" / "p", self.version)
+        self.fake.on("agy", ["plugin", "list"], (0, {"imports": [{
+            "name": "p", "source": "antigravity", "components": ["skills"]}]}))
+        found, _ = self._collect("0.0.1")
+        self.assertEqual("FAIL", found["cross_harness.version"].status)
+        found, _ = self._collect(self.version)
+        self.assertEqual("PASS", found["cross_harness.version"].status)
+
+    def test_query_failure_names_the_adapters_list_command(self):
+        exe = self.root / "zed-cli"
+        exe.write_text("not json", encoding="utf-8")
+        env = self.fake.env("P_DOCTOR_", [])
+        env["P_DOCTOR_ZED"] = str(exe)
+        with patched_env(env):
+            _, checks = self.doctor.collect()
+        found = {c.key: c for c in checks}
+        self.assertEqual("ERROR", found["zed.query"].status)
+        self.assertIn("`zed plugin list --everything`", found["zed.query"].fix)
 
 
 class ContentAndConfigTests(unittest.TestCase):
@@ -366,7 +489,7 @@ class ContentAndConfigTests(unittest.TestCase):
                 "enabled = true\n",
                 encoding="utf-8",
             )
-            self.assertEqual({"statusline@polstools"}, self.doctor.codex_config_ids(config))
+            self.assertEqual({"statusline@polstools"}, codex.codex_config_ids(config))
 
     def test_codex_config_state_for_an_obsolete_plugin_id_is_flagged(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -378,14 +501,14 @@ class ContentAndConfigTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(
-                ["PASS"], [c.status for c in self.doctor.codex_config_checks(config)]
+                ["PASS"], [c.status for c in codex.codex_config_checks(config)]
             )
             with config.open("a", encoding="utf-8") as handle:
                 handle.write(
                     '\n[hooks.state."statusline@polstools:hooks/hooks.json:session_start:0:0"]\n'
                     'enabled = true\n'
                 )
-            checks = self.doctor.codex_config_checks(config)
+            checks = codex.codex_config_checks(config)
         self.assertEqual(["FAIL"], [check.status for check in checks])
         self.assertIn("statusline@polstools", checks[0].summary)
 

@@ -45,11 +45,13 @@ class ReadmeContractTests(unittest.TestCase):
         for harness in HARNESSES:
             with self.subTest(section="introduction", harness=harness):
                 self.assertIn(harness, intro)
-            for heading in ("Install", "Local development"):
+            with self.subTest(section="Install", harness=harness):
+                self.assertIn("### " + harness, self.sections["Install"])
+            # One updater command serves every harness, so these sections
+            # name each harness instead of giving each a subsection.
+            for heading in ("Local development", "Update"):
                 with self.subTest(section=heading, harness=harness):
-                    self.assertIn("### " + harness, self.sections[heading])
-            with self.subTest(section="Update", harness=harness):
-                self.assertIn(harness, self.sections["Update"])
+                    self.assertIn(harness, self.sections[heading])
         uninstall = " ".join(code_lines(self.sections["Uninstall"]))
         for command in ("claude plugin uninstall", "codex plugin remove", "agy plugin uninstall"):
             with self.subTest(uninstall=command):

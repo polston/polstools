@@ -1,612 +1,261 @@
 #!/usr/bin/env python3
-"""Update p across available harnesses without breaking live Codex sessions.
+"""Update p in every harness that has it, from one copy obtained once.
 
-Every harness is queried before anything changes; a harness without p is
-skipped, and an unreadable harness stops the update before any mutation.
-Codex reinstalls replace its versioned plugin cache, so every existing p
-snapshot is first copied to a durable recovery directory and removed versions
-are restored afterward. Antigravity records no install source, so it is
-reinstalled from the copy another harness now loads, or from --agy-source.
+p is obtained from a remote repository into a directory the updater owns, and
+every harness that has p is updated from that copy through its own adapter. A
+harness that is missing, has no p, cannot be read, or fails is reported and the
+others still update. Afterwards each harness's files are compared with the
+obtained copy, and the doctor runs from that copy.
 
-Exit: 0 updated and verified, 1 updated but doctor or the statusline sync
-flagged drift, 2 could not complete safely.
+Exit: 0 updated and verified, 1 a harness failed or the doctor or a follow-up
+step flagged something, 2 could not run (source not obtained, another update
+running, or no harness has p).
 """
 
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-import importlib.machinery
-import importlib.util
-import json
+from contextlib import nullcontext
 import os
 from pathlib import Path
-import shutil
-import subprocess
 import sys
-import time
 
-
-PLUGIN_ID = "p@polstools"
-MARKETPLACE = "polstools"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-LABELS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
-PARTIAL_SUFFIX = ".p-update-partial"
-COMMAND_TIMEOUT = 600  # seconds for one harness CLI command
-SNAPSHOT_RETENTION_SECONDS = 30 * 24 * 3600
+sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
+
+from p_harness import base, common, registry  # noqa: E402
+from p_harness import source as SOURCE  # noqa: E402  (tests substitute a fixture)
+
+RUN = common.run_utf8  # command runner; tests substitute a fake
+DISCOVER = registry.discover  # adapter finder; tests substitute fixtures
+FLAGGED_PREFIXES = ("FAIL", "FLAG")
 
 
-def run_utf8(argv, **kwargs):
-    """Run like subprocess.run, decoding text as strict UTF-8 in this thread.
-
-    On Windows, text-mode capture decodes inside communicate()'s reader
-    threads, where a decode error is printed and dropped and the output comes
-    back as None. Capturing bytes and decoding here raises UnicodeDecodeError
-    to the caller on every platform.
-    """
-    encoding = kwargs.pop("encoding", None)
-    text = kwargs.pop("text", False) or encoding is not None
-    if not text:
-        return subprocess.run(argv, **kwargs)
-    encoding = encoding or "utf-8"
-    if isinstance(kwargs.get("input"), str):
-        kwargs["input"] = kwargs["input"].encode(encoding)
-    completed = subprocess.run(argv, **kwargs)
-    for name in ("stdout", "stderr"):
-        value = getattr(completed, name)
-        if isinstance(value, bytes):
-            value = value.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
-            setattr(completed, name, value)
-    return completed
+def would_be_source(root, commit):
+    """The paths a source would have under root, without creating any of them."""
+    marketplace = Path(root) / "marketplace"
+    repo = marketplace / "snapshots" / commit
+    return base.Source(str(repo), str(repo / "plugins" / "p"), str(marketplace), "", commit)
 
 
-RUN = run_utf8  # harness CLI runner; tests substitute a fake harness
-
-
-class UpdateError(RuntimeError):
-    """A safe update precondition or command failed."""
-
-
-def _command_label(argv):
-    executable = Path(str(argv[0])).stem
-    return " ".join([executable, *[str(item) for item in argv[1:]]])
-
-
-def run_checked(argv):
-    try:
-        return _run_checked(argv)
-    except subprocess.TimeoutExpired as error:
-        raise UpdateError(
-            "%s did not finish within %d seconds" % (_command_label(argv), COMMAND_TIMEOUT)
-        ) from error
-    except UnicodeError as error:
-        raise UpdateError("%s output is not valid UTF-8" % _command_label(argv)) from error
-
-
-def _run_checked(argv):
-    completed = RUN(
-        argv,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-        timeout=COMMAND_TIMEOUT,
-    )
-    if completed.returncode != 0:
-        raise UpdateError(
-            "%s exited %d" % (_command_label(argv), completed.returncode)
-        )
-    return completed
-
-
-def run_json(executable, args):
-    completed = run_checked([executable, *args])
-    try:
-        return json.loads(completed.stdout)
-    except json.JSONDecodeError as error:
-        raise UpdateError("%s returned invalid JSON" % _command_label([executable, *args])) from error
-
-
-def load_doctor():
-    """Load the sibling p-doctor so both tools read harness state one way."""
-    path = Path(__file__).resolve().parent / "p-doctor"
-    loader = importlib.machinery.SourceFileLoader("p_doctor_for_update", str(path))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
-
-
-def _load_activation():
-    """Load lib/skill_activation.py, the rule skill-profile-ctl resolves paths by."""
-    path = PLUGIN_ROOT / "lib" / "skill_activation.py"
-    spec = importlib.util.spec_from_file_location("skill_activation_for_update", str(path))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _installed(payload, harness):
-    """Return every p installation a Claude or Codex plugin list reports."""
-    items = payload if harness == "claude" else (
-        payload.get("installed") if isinstance(payload, dict) else None
-    )
-    if not isinstance(items, list):
-        raise UpdateError("%s plugin list has an unsupported shape" % harness.capitalize())
-    key = "id" if harness == "claude" else "pluginId"
-    return [item for item in items if isinstance(item, dict) and item.get(key) == PLUGIN_ID]
-
-
-def _codex_marketplace_is_git(payload):
-    rows = payload.get("marketplaces") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
-        raise UpdateError("Codex marketplace list has an unsupported shape")
-    item = next(
-        (row for row in rows if isinstance(row, dict) and row.get("name") == MARKETPLACE),
-        None,
-    )
-    if item is None:
-        raise UpdateError("Codex has no polstools marketplace")
-    source = item.get("marketplaceSource")
-    return isinstance(source, dict) and source.get("sourceType") == "git"
-
-
-def codex_cache_root(env=None):
-    env = os.environ if env is None else env
-    home = Path(env.get("CODEX_HOME") or (Path.home() / ".codex"))
-    return home / "plugins" / "cache" / MARKETPLACE / "p"
-
-
-def codex_readd_marker():
-    """Present while Codex has had p removed and not yet had it added back."""
-    return update_state_root() / "codex-readd-pending"
-
-
-def recover_codex(runner, executable="codex"):
-    """Add p back to Codex after an update stopped between remove and add."""
-    marker = codex_readd_marker()
-    try:
-        runner([executable, "plugin", "add", PLUGIN_ID])
-    except UpdateError as error:
-        raise UpdateError(
-            "%s; Codex has no p installed, run `codex plugin add %s` once the "
-            "cause is fixed" % (error, PLUGIN_ID)
-        ) from error
-    marker.unlink(missing_ok=True)
-
-
-def update_state_root(env=None):
-    env = os.environ if env is None else env
-    override = env.get("P_UPDATE_STATE_DIR")
-    if override:
-        return Path(override)
-    home = Path(env.get("CODEX_HOME") or (Path.home() / ".codex"))
-    return home / "p-update"
-
-
-def _snapshots(root):
-    """Complete version directories; staging copies are never snapshots."""
-    root = Path(root)
-    if not root.is_dir():
-        return []
-    for stale in root.glob("*" + PARTIAL_SUFFIX):
-        shutil.rmtree(stale, ignore_errors=True)
-    return sorted(path for path in root.iterdir() if path.is_dir())
-
-
-def _atomic_copytree(source, target):
-    """Copy source to target so target is either absent or complete."""
-    staging = target.with_name(target.name + PARTIAL_SUFFIX)
-    if staging.exists():
-        shutil.rmtree(staging)
-    shutil.copytree(source, staging, symlinks=True)
-    os.replace(staging, target)
-
-
-def reconcile_cache_versions(cache_root, backup_root):
-    cache_root = Path(cache_root)
-    backup_root = Path(backup_root)
-    restored = []
-    if not backup_root.is_dir():
-        return restored
-    cache_root.mkdir(parents=True, exist_ok=True)
-    _snapshots(cache_root)
-    for source in _snapshots(backup_root):
-        target = cache_root / source.name
-        if not target.exists():
-            _atomic_copytree(source, target)
-            restored.append(source.name)
-    return restored
-
-
-@contextmanager
-def preserve_cache_versions(cache_root, backup_root):
-    cache_root = Path(cache_root)
-    backup_root = Path(backup_root)
-    reconcile_cache_versions(cache_root, backup_root)
-    backup_root.mkdir(parents=True, exist_ok=True)
-    for source in _snapshots(cache_root):
-        target = backup_root / source.name
-        if not target.exists():
-            _atomic_copytree(source, target)
-    try:
-        yield
-    finally:
-        reconcile_cache_versions(cache_root, backup_root)
-
-
-def prune_superseded_snapshots(cache_root, backup_root, keep, now=None):
-    """Delete snapshots superseded longer ago than the retention window.
-
-    A version is first recorded as superseded when an update finds it is no
-    longer installed; it is removed from the cache and the recovery directory
-    once that record is older than SNAPSHOT_RETENTION_SECONDS. Versions in
-    keep are never removed. Returns the pruned version names.
-    """
-    now = time.time() if now is None else now
-    cache_root, backup_root = Path(cache_root), Path(backup_root)
-    ledger_path = backup_root / "superseded.json"
-    try:
-        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        ledger = {}
-    if not isinstance(ledger, dict):
-        ledger = {}
-    present = {path.name for root in (cache_root, backup_root) for path in _snapshots(root)}
-    ledger = {name: when for name, when in ledger.items() if name in present and name not in keep}
-    pruned = []
-    for name in sorted(present - set(keep)):
-        first_seen = ledger.setdefault(name, now)
-        if now - first_seen >= SNAPSHOT_RETENTION_SECONDS:
-            for root in (cache_root, backup_root):
-                shutil.rmtree(root / name, ignore_errors=True)
-            ledger.pop(name)
-            pruned.append(name)
-    backup_root.mkdir(parents=True, exist_ok=True)
-    ledger_path.write_text(json.dumps(ledger, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return pruned
-
-
-def update_codex(
-    runner,
-    cache_root,
-    installed_version,
-    refresh_marketplace,
-    executable="codex",
-    backup_root=None,
-):
-    cache_root = Path(cache_root)
-    backup_root = Path(backup_root or (update_state_root() / "cache-snapshots"))
-    reconcile_cache_versions(cache_root, backup_root)
-    if not installed_version:
-        raise UpdateError("Codex does not report p's installed version; refusing removal")
-    snapshot = cache_root / installed_version
-    if not snapshot.is_dir():
-        raise UpdateError(
-            "Codex cache snapshot for installed p %s is missing; refusing removal"
-            % installed_version
-        )
-    with preserve_cache_versions(cache_root, backup_root):
-        if refresh_marketplace:
-            runner([executable, "plugin", "marketplace", "upgrade", MARKETPLACE])
-        marker = codex_readd_marker()
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text("pending\n", encoding="utf-8")
-        runner([executable, "plugin", "remove", PLUGIN_ID])
-        try:
-            runner([executable, "plugin", "add", PLUGIN_ID])
-            marker.unlink(missing_ok=True)
-        except UpdateError as error:
-            raise UpdateError(
-                "%s after p was removed, so Codex has no p installed now; "
-                "run `codex plugin add %s` once the cause is fixed" % (error, PLUGIN_ID)
-            ) from error
-
-
-def update_claude(runner, scope, executable="claude"):
-    safe_scope = scope if scope in {"user", "project", "local", "managed"} else "user"
-    runner([executable, "plugin", "update", PLUGIN_ID, "--scope", safe_scope])
-
-
-def update_agy(runner, source, executable="agy"):
-    runner([executable, "plugin", "install", str(source)])
-
-
-def _plugin_root_of(harness, item, doctor):
-    """The directory a harness loads p from; the doctor's rule for Codex's cache."""
-    if harness == "claude":
-        root = item.get("installPath")
-    elif harness == "codex":
-        root = doctor.codex_installed_root(item)
-    else:
-        root = item.get("root")
-    return Path(root) if root and (Path(root) / "bin" / "p-doctor").is_file() else None
-
-
-def _agy_installed(doctor, executable):
-    plugins = doctor.normalize_agy_plugins(doctor.query_agy(executable, RUN))
-    return [item for item in plugins if item.get("id") == PLUGIN_ID]
-
-
-def survey(doctor, executables):
-    """Read every available harness; return (state, errors) without mutating."""
-    state, errors = {}, []
-    for harness, executable in executables.items():
-        if not executable:
-            continue
-        try:
-            if harness == "agy":
-                items = _agy_installed(doctor, executable)
-                extra = None
-            else:
-                items = _installed(run_json(executable, ["plugin", "list", "--json"]), harness)
-                extra = None
-                if harness == "codex" and items:
-                    extra = _codex_marketplace_is_git(
-                        run_json(executable, ["plugin", "marketplace", "list", "--json"])
-                    )
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            errors.append("%s could not be read: %s" % (LABELS[harness], error))
-            continue
-        if harness != "claude" and len(items) > 1:
-            errors.append("%s reports %d p installations" % (LABELS[harness], len(items)))
-            continue
-        state[harness] = {"executable": executable, "items": items, "extra": extra}
-    return state, errors
-
-
-def _versions(doctor, state):
-    """Return {harness: version} for every harness that has p after the update."""
-    versions = {}
-    for harness, entry in state.items():
-        executable = entry["executable"]
-        if harness == "agy":
-            items = _agy_installed(doctor, executable)
-        else:
-            items = _installed(run_json(executable, ["plugin", "list", "--json"]), harness)
-        entry["items"] = items
-        for item in items:
-            versions.setdefault(harness, set()).add(str(item.get("version") or ""))
-    return versions
-
-
-def run_doctor(plugin_root, runner=run_utf8, stream=None):
+def run_doctor(source, runner=None, stream=None):
+    """Run the doctor from the obtained copy; return its exit code."""
+    runner = RUN if runner is None else runner
     stream = sys.stdout if stream is None else stream
+    argv = [
+        sys.executable, "-B", str(Path(source.plugin_dir) / "bin" / "p-doctor"),
+        "--repo-root", str(source.repo_root),
+    ]
     try:
         completed = runner(
-            [sys.executable, str(Path(plugin_root) / "bin" / "p-doctor")],
-            text=True,
-            encoding="utf-8",
-            capture_output=True,
-            check=False,
+            argv, text=True, encoding="utf-8", capture_output=True, check=False
         )
-    except UnicodeError:
+    except (OSError, UnicodeError):
+        print("FAIL p doctor could not be run", file=stream)
         return 2
     if completed.stdout:
         stream.write(completed.stdout)
-    return completed.returncode if completed.returncode in {0, 1, 2} else 2
-
-
-def sync_status_indicator(plugin_root, runner=run_utf8):
-    """Refresh p's Claude status indicator from the updated copy.
-
-    Returns 0 synchronized, 1 not managed by p (nothing to refresh), 2 failed.
-    """
-    try:
-        completed = runner(
-            [sys.executable, "-B", str(Path(plugin_root) / "bin" / "statusline-ctl"), "profile-sync"],
-            text=True, encoding="utf-8", capture_output=True, check=False,
-        )
-    except (OSError, UnicodeError):
-        return 2
-    return completed.returncode if completed.returncode in {0, 1} else 2
-
-
-NATIVE_REGION_BEGIN = "# p-skill-activation begin"
-
-
-def native_region_present(env=None):
-    """True when Codex config holds p's skill-activation region.
-
-    That region lists exact skill paths inside one cached p version, so it must
-    be regenerated from the updated copy. The path rule matches the one
-    skill-profile-ctl uses.
-    """
-    env = os.environ if env is None else env
-    path = _load_activation().codex_config_path(env)
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeError):
-        return False
-    return any(line.rstrip() == NATIVE_REGION_BEGIN for line in text.splitlines())
-
-
-def resync_native(plugin_root, runner=run_utf8):
-    """Run skill-profile-ctl sync-native from plugin_root; return its exit code."""
-    try:
-        completed = runner(
-            [sys.executable, "-B", str(Path(plugin_root) / "bin" / "skill-profile-ctl"), "sync-native"],
-            text=True, encoding="utf-8", capture_output=True, check=False,
-        )
-    except (OSError, UnicodeError):
-        return 2
     return completed.returncode
 
 
-def main(argv=None):
+def files_differing(copy_root, expected):
+    """Count paths whose content differs from expected or exist on one side only."""
+    actual = common.tree_digest(copy_root)
+    return sum(1 for path in set(actual) | set(expected) if actual.get(path) != expected.get(path))
+
+
+def read_copies(adapter, ctx, exe):
+    """The adapter's copies, or (None, reason) when it cannot be read."""
+    try:
+        return adapter.copies(ctx, exe), None
+    except base.AdapterError as error:
+        return None, str(error)
+
+
+def survey(adapters, make_context):
+    """Locate and read every adapter. Returns (with_p, failed_read).
+
+    with_p holds (adapter, ctx, exe, copies) tuples. Prints a line for every
+    adapter that is absent, has no p, or cannot be read.
+    """
+    with_p, failed_read = [], False
+    for adapter in adapters:
+        ctx = make_context()
+        exe = adapter.locate(ctx)
+        if exe is None:
+            print("SKIP %s is not installed" % adapter.label)
+            continue
+        copies, reason = read_copies(adapter, ctx, exe)
+        if copies is None:
+            print("FAIL %s could not be read: %s" % (adapter.label, reason))
+            failed_read = True
+            continue
+        needs_recovery = getattr(adapter, "needs_recovery", None)
+        if not copies and not (needs_recovery is not None and needs_recovery(ctx, exe)):
+            print("SKIP %s does not have p" % adapter.label)
+            continue
+        with_p.append((adapter, ctx, exe, copies))
+    return with_p, failed_read
+
+
+def verify(adapter, copies, reason, source, expected):
+    """Judge the copies read after install; print the verdict.
+
+    Returns the copies when every one matches the obtained copy, else None.
+    """
+    if copies is None:
+        print("FAIL %s could not be read: %s" % (adapter.label, reason))
+        return None
+    if not copies:
+        print("FAIL %s: p is no longer installed" % adapter.label)
+        return None
+    for copy in copies:
+        try:
+            differing = files_differing(copy.root, expected)
+        except OSError:
+            print("FAIL %s could not be read: its files are not readable" % adapter.label)
+            return None
+        if differing or str(copy.version) != str(source.version):
+            print(
+                "FAIL %s ended on %s, %d files differ from the obtained copy"
+                % (adapter.label, copy.version, differing)
+            )
+            return None
+    print("PASS %s on p %s (%s)" % (adapter.label, source.version, source.commit[:7]))
+    return copies
+
+
+def install_all(with_p, source, dry_run):
+    """Install into each adapter and verify.
+
+    Returns (passed, failed, held, complete). held is every directory a
+    harness may load p from, before or after install, for every harness
+    including those whose install failed; complete is False when some harness
+    could not be read afterwards, so held may be missing roots.
+    """
+    expected = {} if dry_run else common.tree_digest(source.plugin_dir)
+    passed, failed, complete = [], False, True
+    held = {str(copy.root) for _, _, _, copies in with_p for copy in copies}
+    for adapter, ctx, exe, copies in with_p:
+        error = None
+        try:
+            adapter.install(ctx, exe, source, copies)
+        except base.AdapterError as caught:
+            error = caught
+            print("FAIL %s: %s" % (adapter.label, error))
+            failed = True
+        if dry_run:
+            continue
+        after, reason = read_copies(adapter, ctx, exe)
+        if after is None:
+            complete = False
+        else:
+            held.update(str(copy.root) for copy in after)
+        if error is not None:
+            continue
+        if verify(adapter, after, reason, source, expected) is None:
+            failed = True
+        else:
+            passed.append((adapter, ctx, exe, after))
+    return passed, failed, held, complete
+
+
+def finish_all(passed, source):
+    """Run each passed adapter's follow-up; return True when anything flagged."""
+    flagged = False
+    for adapter, ctx, exe, copies in passed:
+        try:
+            lines = adapter.finish(ctx, exe, source, copies) or []
+        except base.AdapterError as error:
+            print("FAIL %s: %s" % (adapter.label, error))
+            flagged = True
+            continue
+        for line in lines:
+            print(line)
+            if str(line).startswith(FLAGGED_PREFIXES):
+                flagged = True
+    return flagged
+
+
+def prune_source(root, source, held):
+    """Prune old snapshots, keeping the obtained one and every directory a
+    harness may load from."""
+    keep = {str(source.repo_root)} | set(held)
+    try:
+        SOURCE.prune(root, keep)
+    except SOURCE.SourceError as error:
+        print("FAIL p source store could not be pruned: %s" % error)
+        return True
+    return False
+
+
+def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--dry-run", action="store_true",
-        help="read every harness and print the planned commands without running them",
+        help="obtain nothing, read every harness, and print the planned commands",
     )
-    parser.add_argument(
-        "--agy-source", type=Path,
-        help="plugin directory to reinstall Antigravity from when no other harness has p",
-    )
-    args = parser.parse_args(argv)
-    try:
-        doctor = load_doctor()
-        executables = {
-            name: doctor._find_executable(name, "P_UPDATE_") for name in ("claude", "codex", "agy")
-        }
-    except (OSError, ImportError, SyntaxError) as error:
-        print("p update: p doctor could not be loaded: %s" % type(error).__name__, file=sys.stderr)
-        return 2
-    if not any(executables.values()):
-        print("p update: no supported harness CLI is available", file=sys.stderr)
-        return 2
-    try:
-        state, errors = survey(doctor, executables)
-    except (OSError, ImportError, SyntaxError) as error:
-        print("p update: p doctor could not be loaded: %s" % type(error).__name__, file=sys.stderr)
-        return 2
-    pending_readd = (
-        "codex" in state and not state["codex"]["items"] and codex_readd_marker().is_file()
-    )
-    if pending_readd and not errors and not args.dry_run:
-        try:
-            recover_codex(run_checked, state["codex"]["executable"])
-        except (OSError, ValueError, RuntimeError) as error:
-            print("p update: %s" % error, file=sys.stderr)
-            return 2
-        print("PASS Codex p added back after an interrupted update")
-        del state["codex"]
-    elif "codex" in state and state["codex"]["items"]:
-        codex_readd_marker().unlink(missing_ok=True)
-    if args.agy_source and not (args.agy_source / "plugin.json").is_file():
-        errors.append("--agy-source is not a p plugin directory")
-    with_p = [harness for harness, entry in state.items() if entry["items"]]
-    if "agy" in with_p and not args.agy_source and not {"claude", "codex"} & set(with_p):
-        errors.append(
-            "Antigravity does not record where p was installed from; "
-            "rerun with --agy-source <plugin directory>"
-        )
-    if not with_p and not errors and not pending_readd:
-        errors.append("no available harness has p installed")
-    if errors:
-        for error in errors:
-            print("p update: " + error, file=sys.stderr)
-        print("p update: nothing was changed", file=sys.stderr)
-        return 2
+    parser.add_argument("--source", help="repository URL or path to obtain p from")
+    parser.add_argument("--ref", help="branch or tag to obtain")
+    return parser.parse_args(argv)
 
-    if pending_readd and not args.dry_run and not with_p:
-        print("PASS p added back to Codex; run `p-doctor` and start new sessions")
-        return 0
-    if args.dry_run and pending_readd:
-        print("PLAN codex plugin add %s, because an earlier update removed it" % PLUGIN_ID)
-    for harness in sorted(set(state) - set(with_p)):
-        print("SKIP %s does not have p installed" % LABELS[harness])
+
+def run_update(args, root, remote, ref):
     if args.dry_run:
-        for harness in ("claude", "codex", "agy"):
-            entry = state.get(harness)
-            if not entry or not entry["items"]:
-                continue
-            if harness == "claude":
-                for scope in sorted({item.get("scope", "user") for item in entry["items"]}):
-                    print("PLAN claude plugin update %s --scope %s" % (PLUGIN_ID, scope))
-            elif harness == "codex":
-                if entry["extra"]:
-                    print("PLAN codex plugin marketplace upgrade %s" % MARKETPLACE)
-                print("PLAN codex plugin remove %s, then add it, preserving cache snapshots" % PLUGIN_ID)
-            else:
-                origin = "--agy-source" if args.agy_source else "the updated Claude or Codex copy"
-                print("PLAN agy plugin install from %s" % origin)
-        if "claude" in with_p:
-            print("PLAN statusline-ctl profile-sync from the updated copy")
-        if native_region_present():
-            print("PLAN skill-profile-ctl sync-native from the updated copy")
-        return 0
-
-    try:
-        if "claude" in with_p:
-            entry = state["claude"]
-            for scope in sorted({item.get("scope", "user") for item in entry["items"]}):
-                update_claude(run_checked, scope, entry["executable"])
-            print("PASS Claude p update")
-        if "codex" in with_p:
-            entry = state["codex"]
-            cache_root = codex_cache_root()
-            backup_root = update_state_root() / "cache-snapshots"
-            update_codex(
-                run_checked,
-                cache_root,
-                str(entry["items"][0].get("version") or ""),
-                entry["extra"],
-                entry["executable"],
-                backup_root,
-            )
-            print("PASS Codex p update with live-session cache preservation")
-        if "agy" in with_p:
-            source = args.agy_source
-            if source is None:
-                _versions(doctor, {h: state[h] for h in ("claude", "codex") if h in with_p})
-                source = next(
-                    (root for harness in ("claude", "codex") if harness in with_p
-                     for root in [_plugin_root_of(harness, state[harness]["items"][0], doctor)]
-                     if root is not None),
-                    None,
-                )
-                if source is None:
-                    raise UpdateError("no updated Claude or Codex copy to install Antigravity from")
-            update_agy(run_checked, source, state["agy"]["executable"])
-            print("PASS Antigravity p update")
-
-        versions = _versions(doctor, {h: state[h] for h in with_p})
-        missing = sorted(set(with_p) - set(versions))
-        if missing:
-            raise UpdateError(
-                "p is no longer installed in: %s" % ", ".join(LABELS[h] for h in missing)
-            )
-        found = set().union(*versions.values())
-        if len(found) != 1 or "" in found:
-            detail = ", ".join(
-                "%s (%s)" % (LABELS[h], "/".join(sorted(v)) or "unknown")
-                for h, v in sorted(versions.items())
-            )
-            raise UpdateError("installed harnesses did not converge on one p version: " + detail)
-        version = next(iter(found))
-        if "codex" in with_p:
-            pruned = prune_superseded_snapshots(
-                codex_cache_root(), update_state_root() / "cache-snapshots", {version}
-            )
-            if pruned:
-                print("PASS pruned Codex snapshots superseded over 30 days ago: " + ", ".join(pruned))
-        new_root = next(
-            (root for harness in ("claude", "codex", "agy") if harness in with_p
-             for root in [_plugin_root_of(harness, state[harness]["items"][0], doctor)]
-             if root is not None),
-            None,
+        commit = SOURCE.resolve_commit(remote, ref, RUN)
+        print("SOURCE p (not obtained) at %s from %s %s" % (commit[:7], SOURCE.shown_remote(remote), ref))
+        source = would_be_source(root, commit)
+    else:
+        source = SOURCE.obtain(root, remote, ref, RUN)
+        print(
+            "SOURCE p %s at %s from %s %s"
+            % (source.version, source.commit[:7], SOURCE.shown_remote(remote), ref)
         )
-        if new_root is None:
-            raise UpdateError("updated p doctor could not be located")
-        sync_code = 0
-        if "claude" in with_p:
-            sync_code = sync_status_indicator(new_root)
-            if sync_code == 0:
-                print("PASS status indicator synchronized from the updated copy")
-            elif sync_code == 1:
-                print("SKIP status indicator: p does not manage the Claude statusline")
-                sync_code = 0
-            else:
-                print("FAIL status indicator could not be synchronized; run the statusline-check skill")
-                sync_code = 1
-        if native_region_present():
-            codex_root = (
-                _plugin_root_of("codex", state["codex"]["items"][0], doctor) if "codex" in with_p else None
-            )
-            if resync_native(codex_root or new_root) == 0:
-                print("PASS Codex skill-activation entries regenerated from the updated copy")
-            else:
-                print("FAIL Codex skill-activation entries could not be regenerated; "
-                      "run skill-profile-ctl sync-native")
-                sync_code = 1
-        doctor_code = run_doctor(new_root)
-        if doctor_code or sync_code:
-            return max(doctor_code, sync_code)
-        print("PASS p update verified at %s; start new sessions to load it" % version)
-        return 0
-    except (OSError, ValueError, RuntimeError) as error:
+
+    def make_context():
+        return base.Context(RUN, args.dry_run, os.environ, sys.stdout, "P_UPDATE_")
+
+    with_p, failed_read = survey(DISCOVER(), make_context)
+    if not with_p:
+        if failed_read:
+            return 1
+        print("p update: no available harness has p installed", file=sys.stderr)
+        return 2
+    passed, failed, held, complete = install_all(with_p, source, args.dry_run)
+    if args.dry_run:
+        print("p update: dry run, nothing was changed")
+        return 1 if failed_read or failed else 0
+    flagged = failed_read or failed
+    flagged = finish_all(passed, source) or flagged
+    if failed_read or not complete:
+        print("SKIP p source store not pruned: a harness could not be read")
+    else:
+        flagged = prune_source(root, source, held) or flagged
+    flagged = (run_doctor(source) != 0) or flagged
+    if flagged:
+        return 1
+    print(
+        "PASS p update verified at %s (%s); start new sessions to load it"
+        % (source.version, source.commit[:7])
+    )
+    return 0
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        default_remote, default_ref = SOURCE.read_defaults(PLUGIN_ROOT)
+        remote = args.source or default_remote
+        ref = args.ref or default_ref
+        root = SOURCE.state_root()
+        with nullcontext() if args.dry_run else SOURCE.lock(root):
+            return run_update(args, root, remote, ref)
+    except SOURCE.LockHeld:
+        print("p update: another p update is running", file=sys.stderr)
+        return 2
+    except SOURCE.SourceError as error:
         print("p update: %s" % error, file=sys.stderr)
+        print("p update: nothing was changed", file=sys.stderr)
         return 2
 
 
