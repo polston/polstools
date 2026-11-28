@@ -2,7 +2,7 @@
 import json
 import io
 import hashlib
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 import os
 from pathlib import Path
 import subprocess
@@ -190,13 +190,13 @@ class WorkflowRecoveryTests(unittest.TestCase):
         self.assertEqual(Runner(restored).list_runs(), [])
 
     def test_interleaved_crashes_preserve_exact_parent_link_and_never_redispatch(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             work = Path(temp)
             source = work / 'source'
             source.mkdir()
             (source / 'authored.jsonl').write_bytes(source_fixture('claude'))
             store = Registry(work / 'store')
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             api = Investigation(store)
             deadline = time.time_ns() // 1000000 + 120000
             root = api.begin('bridge', frame(), deadline_ms=deadline,

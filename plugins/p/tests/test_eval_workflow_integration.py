@@ -1,4 +1,5 @@
 """Public-boundary coverage for inspection, selection hints and v1 coexistence."""
+from contextlib import ExitStack
 import copy
 import sys
 import tempfile
@@ -22,7 +23,7 @@ from test_eval_workflow_sources import source_fixture, jsonl
 
 class IntegrationTests(unittest.TestCase):
     def test_inspection_uses_contrasts_to_cover_a_candidate_free_case_within_budget(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)
             source = root / 'source'
             source.mkdir()
@@ -47,7 +48,7 @@ class IntegrationTests(unittest.TestCase):
                 store.close()
             run_automatic(root / 'store', roots={'claude': source}, captured_at=TIME)
             store = Registry(root / 'store')
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             result = inspect_run(store)
             packet = strict_loads(Path(result['inspection_path']).read_bytes())
             self.assertEqual(len(packet['entries']), 2)
@@ -87,7 +88,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertFalse(second['cadence']['installed'])
 
     def test_review_legacy_index_cannot_authorize_external_locators(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)
             collection = root / 'collection'
             collection.mkdir()
@@ -99,7 +100,7 @@ class IntegrationTests(unittest.TestCase):
             index = strict_loads(paths[1].read_bytes())
             from retro_eval.workflow.records import canonical
             store = Registry(root / 'store')
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             for locator in ('../outside.json', str(outside), 'link.json'):
                 changed = copy.deepcopy(index)
                 changed['evidence'][0]['artifact'] = locator
@@ -109,10 +110,10 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(store.heads(), [])
 
     def test_v1_compatibility_preserves_declaration_without_claim_upgrade(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)
             store = Registry(root / 'store')
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             bundle = synthetic_bundle()
             record = synthetic_record(bundle)
             paths = write_packet(root, bundle, record)
@@ -127,14 +128,14 @@ class IntegrationTests(unittest.TestCase):
                 import_effect(store, *paths)
 
     def test_inspection_has_noncandidates_and_replay_does_not_duplicate_selection(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)
             source = root / 'source'
             source.mkdir()
             (source / 'session.jsonl').write_bytes(source_fixture('claude'))
             run_automatic(root / 'store', roots={'claude': source}, captured_at=TIME)
             store = Registry(root / 'store')
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             result = inspect_run(store)
             packet = strict_loads(Path(result['inspection_path']).read_bytes())
             self.assertEqual(packet['candidates_selected'], 0)
@@ -158,7 +159,7 @@ class IntegrationTests(unittest.TestCase):
                                     for f in plan['selected_files']), 4)
 
     def test_store_components_and_output_paths_cannot_escape(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)
             target = root / 'outside'
             target.write_bytes(b'unchanged')
@@ -168,7 +169,7 @@ class IntegrationTests(unittest.TestCase):
                 Registry(root / 'bad')
             self.assertEqual(target.read_bytes(), b'unchanged')
             store = Registry(root / 'good')
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             with self.assertRaises(PolicyDenied):
                 store.directory('reports', '..', 'outside')
 

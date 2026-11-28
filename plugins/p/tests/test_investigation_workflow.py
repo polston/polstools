@@ -1,4 +1,5 @@
 """The general investigation actually reuses source capture with shared bounds."""
+from contextlib import ExitStack
 import sys
 from pathlib import Path
 import tempfile
@@ -19,13 +20,13 @@ from test_eval_workflow_sources import source_fixture
 class WorkflowBridgeTests(unittest.TestCase):
     def test_actual_capture_into_format_two_store(self):
         import time
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             base = Path(temp)
             source = base / 'source'
             source.mkdir()
             (source / 'authored.jsonl').write_bytes(source_fixture('claude'))
             store = Registry(base / 'store')
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             api = Investigation(store)
             root = api.begin('workflow', frame(), deadline_ms=time.time_ns() // 1000000 + 60000,
                 limits={'actions': 3}, authority=['local-session-history'], capabilities={
@@ -40,9 +41,9 @@ class WorkflowBridgeTests(unittest.TestCase):
             self.assertEqual(store.db.execute('SELECT count(*) FROM runs').fetchone()[0], 1)
 
     def test_root_deadline_and_authority_prevent_dispatch(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             store = Registry(Path(temp))
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             api = Investigation(store, clock=lambda: 1000)
             root = api.begin('short', frame(), deadline_ms=1500, limits={}, authority=[],
                 capabilities={'deadline': {'mode': 'helper_enforced', 'scope': 'admission'}})
@@ -52,9 +53,9 @@ class WorkflowBridgeTests(unittest.TestCase):
                 run.assert_not_called()
 
     def test_helper_episode_cannot_reset_root_deadline(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             store = Registry(Path(temp))
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             now = [1000]
             api = Investigation(store, clock=lambda: now[0])
             root = api.begin('short', frame(), deadline_ms=4000, limits={'actions': 2},
@@ -74,13 +75,13 @@ class WorkflowBridgeTests(unittest.TestCase):
 
     def test_byte_settlement_includes_planning_and_published_reports(self):
         import time
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             base = Path(temp)
             source = base / 'source'
             source.mkdir()
             (source / 'authored.jsonl').write_bytes(source_fixture('claude'))
             store = Registry(base / 'store')
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             api = Investigation(store)
             root = api.begin('metered', frame(), deadline_ms=time.time_ns() // 1000000 + 60000,
                 limits={'actions': 2, 'bytes': 10_000_000}, authority=['local-session-history'],

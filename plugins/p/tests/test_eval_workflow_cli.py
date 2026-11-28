@@ -28,6 +28,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.store = self.root / 'store'
         self.sources = {}
@@ -39,9 +40,6 @@ class CliTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.write_bytes(source_fixture(name))
             self.sources[name] = root
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def command(self, *args):
         return subprocess.run([sys.executable, '-B', str(PLUGIN / 'bin' / 'retro-eval-workflow'),
