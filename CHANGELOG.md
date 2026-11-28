@@ -4,9 +4,9 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
-## [1.22.6] - 2026-11-27
+## [1.22.6]
 
-- Tighten `writing-plans` prerequisite audit to explicitly check intervening writes against read-only boundaries.
+- fix(skills): harden writing-goals durability/checks and writing-plans defaults (#18)
 
 ## [1.22.5]
 
