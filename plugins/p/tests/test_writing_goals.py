@@ -140,6 +140,7 @@ class CrossHarnessGoalGuidanceTests(unittest.TestCase):
             "never a weaker command or a reordered step",
             "never hands the operator a step the run can take itself",
             "a finding the plan already repairs continues under that repair",
+            "`review needed` is for a difference no plan section covers",
             "states what each result does",
         ):
             with self.subTest(obligation=obligation):
