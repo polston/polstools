@@ -12,11 +12,11 @@ Python 3.12 or newer and a POSIX `sh`. The scripts are started through `sh`; on
 Windows that is the one Git Bash provides. They find a suitable Python
 themselves through `plugins/p/bin/python-launcher`.
 
-**Windows verification pending:** the workflow's source-file capture currently
-refuses native Windows execution while its safe file-opening implementation is
-unfinished. Windows support must be verified before it is claimed. This is a
-platform-specific capture limitation, not a blocker for developing and testing
-the investigation, planning, evaluation and follow-up framework on macOS.
+**Windows source capture:** the workflow's source-file capture runs natively on
+Windows. Windows has no directory-relative no-follow open, so capture refuses
+links along the path, then asks Windows where the opened file really is and
+refuses anything that is not the checked path. The Windows CI job runs the full
+test suite.
 See [workflow platform coverage](plugins/p/WORKFLOW.md#platform-coverage).
 
 ## Install
@@ -182,7 +182,7 @@ the one `agy plugin list` shows.
 
 The CI workflow runs these commands on Linux under Python 3.12 and 3.14, plus
 a shell syntax check of the POSIX scripts, the stopped-promises self-test, and
-a Windows Python 3.14 smoke suite. Run the same contract locally before integration:
+the Windows Python 3.14 job, which runs a smoke subset and then the full test suite. Run the same contract locally before integration:
 
 ```sh
 sh plugins/p/bin/python-launcher -B -m unittest discover -s plugins/p/tests -t plugins/p/tests

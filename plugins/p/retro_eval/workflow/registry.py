@@ -425,7 +425,7 @@ class Registry:
         finally:
             target.close()
             source.close()
-        with open(name, 'rb') as handle:
+        with open(name, 'r+b') as handle:
             os.fsync(handle.fileno())
             backup_digest = digest(handle.read())
         receipt = {'from': 1, 'to': 2, 'backup': Path(name).name,

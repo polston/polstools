@@ -1,6 +1,7 @@
 """Inspection must not create stores or contend for the writer reservation."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -28,7 +29,7 @@ class ReadonlyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.path = Path(self.temp.name) / 'store ?# space'
+        self.path = Path(self.temp.name) / ('store # space' if os.name == 'nt' else 'store ?# space')
         self.writer = Registry(self.path)
         self.addCleanup(self.writer.close)
         self.writer.append(case(), None)

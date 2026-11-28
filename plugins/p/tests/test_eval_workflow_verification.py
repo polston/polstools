@@ -1,4 +1,5 @@
 """A resolved artifact alone cannot turn an imported success claim into delivery."""
+from contextlib import ExitStack
 import sys
 import tempfile
 import unittest
@@ -64,9 +65,9 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(mismatched['status'], 'unknown')
 
     def test_same_bytes_do_not_allow_substitution_of_another_selected_check(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             store = Registry(Path(temp))
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             c = case(criteria=[('build', True)])
             store.append(c, None)
             formats = [
@@ -104,9 +105,9 @@ class VerificationTests(unittest.TestCase):
                                                        record, store), revision == 2)
 
     def test_omitted_whole_selector_matches_explicit_whole_selector(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             store = Registry(Path(temp))
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             c = case(criteria=[('build', True)])
             store.append(c, None)
             output = store.publish_artifact(b'authored check output', 'public_synthetic')
@@ -125,9 +126,9 @@ class VerificationTests(unittest.TestCase):
             self.assertEqual(make_packet(store, [c])['cases'][0]['delivery']['status'], 'pass')
 
     def test_F37_corrected_outcome_invalidates_historical_packet_without_rewriting_it(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             store = Registry(Path(temp))
-            self.addCleanup(store.close)
+            stack.callback(store.close)
             c = case(criteria=[('build', True)])
             unrelated = case('unrelated', criteria=[])
             store.import_records([c, unrelated])

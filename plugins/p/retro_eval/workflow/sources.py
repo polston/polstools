@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import errno
 import os
 import stat
 import tempfile
@@ -26,11 +27,85 @@ MAPPING_VERSION = '5'
 ANCHORED_OPEN_SUPPORTED = (os.open in os.supports_dir_fd
                            and hasattr(os, 'O_DIRECTORY')
                            and hasattr(os, 'O_NOFOLLOW'))
+CHECKED_OPEN_SUPPORTED = os.name == 'nt'
+
+
+def _loop_error(path):
+    return OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+
+
+def _is_link_like(info):
+    return bool(stat.S_ISLNK(info.st_mode)
+                or getattr(info, 'st_file_attributes', 0)
+                & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400))
+
+
+def _handle_path(descriptor):
+    """Return the location Windows reports for an open descriptor, links resolved.
+
+    Elsewhere there is no such query and the answer is None.
+    """
+    if os.name != 'nt':
+        return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    query = ctypes.WinDLL('kernel32', use_last_error=True).GetFinalPathNameByHandleW
+    query.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    query.restype = wintypes.DWORD
+    handle = msvcrt.get_osfhandle(descriptor)
+    size = 512
+    while True:
+        buffer = ctypes.create_unicode_buffer(size)
+        length = query(handle, buffer, size, 0)
+        if length == 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if length < size:
+            break
+        size = length + 1
+    name = buffer.value
+    if name.startswith('\\\\?\\UNC\\'):
+        return '\\\\' + name[8:]
+    if name.startswith('\\\\?\\'):
+        return name[4:]
+    return name
+
+
+def _open_checked(path):
+    """Open a resolved absolute path after refusing links, then verify what was opened.
+
+    The walk refuses links early and with the same error as the anchored open.
+    The checks after the open are the boundary: the opened file must be the
+    file that was checked, and where the system can report an open file's own
+    location, that location must be the checked path. A directory replaced by
+    a link at any moment before the open therefore cannot redirect the read.
+    """
+    parts = path.parts
+    for index in range(2, len(parts) + 1):
+        info = os.lstat(Path(*parts[:index]))
+        if _is_link_like(info):
+            raise _loop_error(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise PolicyDenied('source capture requires a regular file')
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+    try:
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            raise _loop_error(path)
+        location = _handle_path(descriptor)
+        if location is not None and os.path.normcase(location) != os.path.normcase(str(path)):
+            raise _loop_error(path)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
 
 
 def _open_anchored(path):
     """Walk the canonical absolute path without following replacement links."""
     if not ANCHORED_OPEN_SUPPORTED:
+        if CHECKED_OPEN_SUPPORTED:
+            return _open_checked(path)
         raise PolicyDenied('source capture requires directory-relative no-follow opens on this platform')
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(path.anchor, directory_flags)

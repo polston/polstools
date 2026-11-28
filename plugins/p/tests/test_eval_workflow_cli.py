@@ -12,6 +12,7 @@ from unittest.mock import patch
 from contextlib import closing
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from retro_eval.workflow import sources
 from retro_eval.workflow.service import run_automatic
 from retro_eval.workflow.registry import Registry
 from retro_eval.workflow.runner import Limits, Runner
@@ -28,6 +29,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.store = self.root / 'store'
         self.sources = {}
@@ -39,9 +41,6 @@ class CliTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.write_bytes(source_fixture(name))
             self.sources[name] = root
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def command(self, *args):
         return subprocess.run([sys.executable, '-B', str(PLUGIN / 'bin' / 'retro-eval-workflow'),
@@ -124,9 +123,17 @@ class CliTests(unittest.TestCase):
         marker = b'outside-source-marker'
         (outside / 'rollout-sample.jsonl').write_bytes(marker)
         original_open = os.open
+        # The checked open receives the resolved path, which can differ from
+        # the temporary directory's own spelling (a short name on Windows).
+        resolved_nested = nested.resolve()
         swapped = []
         def racing_open(path, flags, *args, **kwargs):
-            if path == 'sample' and kwargs.get('dir_fd') is not None and not swapped:
+            posix_call = path == 'sample' and kwargs.get('dir_fd') is not None
+            # Where directory-relative opens are missing, the checked open
+            # makes one os.open of the full path of the file under nested.
+            checked_call = (not sources.ANCHORED_OPEN_SUPPORTED and kwargs.get('dir_fd') is None
+                            and Path(os.fspath(path)).parent == resolved_nested)
+            if not swapped and (posix_call or checked_call):
                 nested.rename(source / 'retained')
                 nested.symlink_to(outside, target_is_directory=True)
                 swapped.append(True)
@@ -165,7 +172,8 @@ class CliTests(unittest.TestCase):
         snapshot = json.loads(output.read_bytes())
         self.assertTrue(snapshot['population_complete'])
         self.assertTrue(all('selection_hint' not in row for row in snapshot['files']))
-        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
         self.assertEqual(before, {p.relative_to(self.store): p.read_bytes()
                                  for p in self.store.rglob('*') if p.is_file()})
 
