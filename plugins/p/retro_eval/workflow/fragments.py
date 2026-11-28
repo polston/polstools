@@ -19,6 +19,17 @@ def _metadata(value):
             'inode': value.st_ino}
 
 
+def _path_metadata(path):
+    """Metadata of the path read the same way as the opened handle's."""
+    if os.name != 'nt':
+        return _metadata(path.stat())
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+    try:
+        return _metadata(os.fstat(descriptor))
+    finally:
+        os.close(descriptor)
+
+
 def capture_fragment(root, relative_path, *, max_bytes, offset=None, tail=False):
     """Retain exactly one bounded range; metadata equality is not atomicity."""
     integer(max_bytes, 'fragment byte limit', 1)
@@ -54,7 +65,7 @@ def capture_fragment(root, relative_path, *, max_bytes, offset=None, tail=False)
         after = _metadata(os.fstat(handle.fileno()))
     path_error = None
     try:
-        path_after = _metadata(path.stat())
+        path_after = _path_metadata(path)
     except OSError as exc:
         path_after = None
         path_error = {'type': type(exc).__name__, 'errno': exc.errno}

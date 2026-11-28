@@ -1,5 +1,6 @@
 """Cross-harness adapter conformance from authored captured source bytes."""
 import sys
+import contextlib
 import errno
 import os
 import tempfile
@@ -9,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from retro_eval.workflow import sources
 from retro_eval.workflow.sources import capture, normalize_captured, reporting_session_ids
 from retro_eval.workflow.registry import Registry
 from retro_eval.workflow.errors import PolicyDenied
@@ -158,6 +160,65 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(swapped)
         self.assertEqual(observed, [])
 
+    def checked_only(self):
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(sources, 'ANCHORED_OPEN_SUPPORTED', False))
+        stack.enter_context(patch.object(sources, 'CHECKED_OPEN_SUPPORTED', True, create=True))
+        self.addCleanup(stack.close)
+
+    def checked_root(self):
+        root = sources.resolve_source_path(Path(self.temp.name) / 'checked')
+        (root / 'real').mkdir(parents=True)
+        (root / 'real' / 'f.jsonl').write_bytes(b'abc')
+        return root
+
+    def test_checked_open_reads_a_plain_file(self):
+        self.checked_only()
+        root = self.checked_root()
+        with sources.open_source(root / 'real' / 'f.jsonl', root) as handle:
+            self.assertEqual(handle.read(), b'abc')
+
+    def test_checked_open_refuses_a_link_component(self):
+        self.checked_only()
+        root = self.checked_root()
+        try:
+            (root / 'via').symlink_to(root / 'real', target_is_directory=True)
+        except OSError:
+            self.skipTest('symbolic links cannot be created here')
+        with self.assertRaises(OSError) as caught:
+            os.close(sources._open_checked(root / 'via' / 'f.jsonl'))
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+
+    def test_checked_open_refuses_a_file_replaced_after_the_check(self):
+        self.checked_only()
+        root = self.checked_root()
+        path = root / 'real' / 'f.jsonl'
+        other = root / 'real' / 'other.jsonl'
+        other.write_bytes(b'different')
+        real_open = os.open
+        with patch.object(sources.os, 'open',
+                          side_effect=lambda name, *args, **kw: real_open(other, *args, **kw)):
+            with self.assertRaises(OSError) as caught:
+                os.close(sources._open_checked(path))
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+
+    def test_checked_open_refuses_a_directory(self):
+        self.checked_only()
+        root = self.checked_root()
+        with self.assertRaises(PolicyDenied) as caught:
+            sources.open_source(root, root)
+        self.assertIn('regular file', str(caught.exception))
+
+    @unittest.skipUnless(os.name == 'nt', 'junctions exist only on Windows')
+    def test_checked_open_refuses_a_junction_component(self):
+        import _winapi
+        self.checked_only()
+        root = self.checked_root()
+        _winapi.CreateJunction(str(root / 'real'), str(root / 'via'))
+        with self.assertRaises(OSError) as caught:
+            os.close(sources._open_checked(root / 'via' / 'f.jsonl'))
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+
     def test_capture_preserves_byte_budget_and_denies_unsupported_open(self):
         from retro_eval.workflow.errors import BudgetExhausted
         root = Path(self.temp.name) / 'source'
@@ -168,7 +229,7 @@ class SourceTests(unittest.TestCase):
         with self.assertRaises(BudgetExhausted):
             capture(path, root, 3, on_read=lambda *args: observed.append(args))
         self.assertEqual(observed, [(b'1234', False)])
-        with patch('retro_eval.workflow.sources.ANCHORED_OPEN_SUPPORTED', False):
+        with patch('retro_eval.workflow.sources.ANCHORED_OPEN_SUPPORTED', False),                 patch('retro_eval.workflow.sources.CHECKED_OPEN_SUPPORTED', False, create=True):
             with patch('retro_eval.workflow.sources.os.open') as opened:
                 with self.assertRaisesRegex(PolicyDenied, 'directory-relative'):
                     capture(path, root, 100)
