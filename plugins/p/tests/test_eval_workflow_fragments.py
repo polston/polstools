@@ -157,6 +157,14 @@ class FragmentTests(unittest.TestCase):
                 self.assertFalse(receipt['source_metadata_unchanged'])
                 self.assertFalse(receipt['covers_observed_file'])
 
+    def test_a_just_written_file_is_reported_unchanged_every_time(self):
+        for attempt in range(40):
+            with self.subTest(attempt=attempt):
+                path = self.root / ('fresh-%d.jsonl' % attempt)
+                path.write_bytes(b'first\nrepeat\n')
+                _, receipt = capture_fragment(self.root, path.name, offset=0, max_bytes=100)
+                self.assertTrue(receipt['source_metadata_unchanged'])
+
     def test_private_publication_and_existing_output(self):
         output = self.root / 'fragment'
         result = write_fragment(self.source, 'session.jsonl', output, tail=True, max_bytes=5)
