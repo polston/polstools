@@ -88,13 +88,17 @@ Counts are failing tests whose innermost product frame is the named line.
    refused with `ELOOP`; an identity mismatch is refused; a directory is
    refused with `PolicyDenied`. They run on every system, which is why the
    open flag and the attribute read use `getattr`.
+   4. Ask Windows for the opened file's own location
+      (`GetFinalPathNameByHandleW` on the descriptor's handle, through the
+      standard library's `ctypes` and `msvcrt`). If it is not the checked
+      path, raise `OSError(errno.ELOOP, ...)`.
    The POSIX path is not changed. `open_source` keeps its existing checks
    (inside the authorized root, regular file). The standard library is the
-   only dependency; no `ctypes`.
-   This is weaker than the POSIX walk in one way: between the `lstat` of a
-   directory and the open of the file, another program on the same computer
-   could swap that directory for a link. Protection against a hostile local
-   program during that gap is not a requirement on Windows.
+   only dependency.
+   Step 4 was added after the build: `plugins/p/WORKFLOW.md` already ruled
+   that capture must not fall back to a weaker pathname check. Without step 4
+   a directory swapped for a link between its own check and the file's check
+   redirected the read; with it the boundary matches the POSIX walk.
 3. **Tests.**
    1. The store directory name in `test_eval_workflow_readonly.py` keeps the
       space and `#` and drops `?` when `os.name == 'nt'`. If the product code

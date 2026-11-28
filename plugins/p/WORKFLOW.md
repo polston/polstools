@@ -12,11 +12,12 @@ The investigation process and evidence contracts are OS-independent; filesystem
 access is an implementation boundary. Develop and verify the framework on the
 available host, recording which platform actually ran each check.
 
-**Native Windows source capture is unfinished and unverified.** It currently
-refuses to run because the safe source-opening implementation uses
-directory-relative no-follow operations. Restoring Windows capture requires a
-native implementation and tests of capture, containment, byte accounting and
-cleanup on Windows. This gap does not block framework work or macOS checks.
+**Native Windows source capture uses a checked open.** Windows has no
+directory-relative no-follow open, so capture walks the resolved path, refuses
+any link or reparse point, requires a regular file, and after opening asks
+Windows for the opened file's own location and identity; anything other than
+the checked path is refused. Tests of capture, containment, byte accounting and
+cleanup run on Windows in CI with the full suite.
 MacOS results do not establish Windows or Linux runtime support. Keep this
 verification item separate from whether the framework produces useful outcomes.
 
@@ -278,11 +279,15 @@ observed whole file was captured with unchanged metadata, not that a session or
 task was complete. Metadata checks do not establish an atomic snapshot.
 Source opening traverses directory descriptors without following replacement
 symlinks. Whole-source capture and planning header reads use the same boundary.
-These capture paths fail closed on platforms without directory-relative no-follow
-opens; they do not fall back to a weaker pathname check. In particular, this
-implementation does not support native Windows source capture. Existing frozen
-evidence can still be interpreted independently of live source opening; a native
-Windows capture implementation requires separate verified filesystem handling.
+On Windows, where directory-relative no-follow opens do not exist, the same
+boundary is a checked open: every component of the resolved path is refused if
+it is a link or reparse point, the target must be a regular file, and the open
+is refused unless the opened file's identity and its own location, as Windows
+reports it for the open handle, are those of the checked path. A directory
+replaced by a link before the open therefore cannot redirect the read.
+Platforms with neither mechanism fail closed; they do not fall back to a weaker
+pathname check. Existing frozen evidence can still be interpreted independently
+of live source opening.
 
 Fragments can begin or end inside JSON records or encoded characters. Preserve
 those raw bytes and boundaries; do not silently decode, concatenate or normalize
