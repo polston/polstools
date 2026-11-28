@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import errno
 import os
 import stat
 import tempfile
@@ -26,11 +27,44 @@ MAPPING_VERSION = '5'
 ANCHORED_OPEN_SUPPORTED = (os.open in os.supports_dir_fd
                            and hasattr(os, 'O_DIRECTORY')
                            and hasattr(os, 'O_NOFOLLOW'))
+CHECKED_OPEN_SUPPORTED = (os.name == 'nt')
+
+
+def _loop_error(path):
+    return OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+
+
+def _is_link_like(info):
+    return bool(stat.S_ISLNK(info.st_mode)
+                or getattr(info, 'st_file_attributes', 0)
+                & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400))
+
+
+def _open_checked(path):
+    """Open a resolved absolute path after refusing links, then verify identity."""
+    parts = path.parts
+    for index in range(2, len(parts) + 1):
+        info = os.lstat(Path(*parts[:index]))
+        if _is_link_like(info):
+            raise _loop_error(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise PolicyDenied('source capture requires a regular file')
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+    try:
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            raise _loop_error(path)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
 
 
 def _open_anchored(path):
     """Walk the canonical absolute path without following replacement links."""
     if not ANCHORED_OPEN_SUPPORTED:
+        if CHECKED_OPEN_SUPPORTED:
+            return _open_checked(path)
         raise PolicyDenied('source capture requires directory-relative no-follow opens on this platform')
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(path.anchor, directory_flags)

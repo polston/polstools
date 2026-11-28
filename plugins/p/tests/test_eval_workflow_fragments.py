@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from retro_eval.workflow import sources
 from retro_eval.workflow.errors import PolicyDenied, WorkflowError
 from retro_eval.workflow.fragments import capture_fragment, write_fragment, MAX_BYTES
 
@@ -121,7 +122,7 @@ class FragmentTests(unittest.TestCase):
         self.assertTrue(swapped)
 
     def test_unsupported_anchored_open_fails_closed(self):
-        with patch('retro_eval.workflow.sources.ANCHORED_OPEN_SUPPORTED', False):
+        with patch('retro_eval.workflow.sources.ANCHORED_OPEN_SUPPORTED', False),                 patch('retro_eval.workflow.sources.CHECKED_OPEN_SUPPORTED', False, create=True):
             with patch('retro_eval.workflow.fragments.os.open') as opened:
                 with self.assertRaises(PolicyDenied):
                     self.capture(offset=0, max_bytes=1)
@@ -129,6 +130,9 @@ class FragmentTests(unittest.TestCase):
 
     def test_append_and_path_replacement_are_visible(self):
         original_fstat = os.fstat
+        # The checked open (used where directory-relative opens are missing)
+        # makes one extra fstat call before capture observes the file.
+        trigger = 3 + int(not sources.ANCHORED_OPEN_SUPPORTED and sources.CHECKED_OPEN_SUPPORTED)
         for mode in ('append', 'replace', 'remove'):
             self.file.write_bytes(self.original)
             calls = []
@@ -136,7 +140,7 @@ class FragmentTests(unittest.TestCase):
                 calls.append(fd)
                 # Shared opening checks file type, then capture observes its
                 # initial and final metadata. Mutate at the final observation.
-                if len(calls) == 3:
+                if len(calls) == trigger:
                     if mode == 'append':
                         with self.file.open('ab') as handle:
                             handle.write(b'new\n')
@@ -149,9 +153,9 @@ class FragmentTests(unittest.TestCase):
                 return original_fstat(fd)
             with self.subTest(mode=mode), patch('retro_eval.workflow.fragments.os.fstat', side_effect=observe):
                 data, receipt = self.capture(offset=0, max_bytes=len(self.original))
-            self.assertEqual(data, self.original)
-            self.assertFalse(receipt['source_metadata_unchanged'])
-            self.assertFalse(receipt['covers_observed_file'])
+                self.assertEqual(data, self.original)
+                self.assertFalse(receipt['source_metadata_unchanged'])
+                self.assertFalse(receipt['covers_observed_file'])
 
     def test_private_publication_and_existing_output(self):
         output = self.root / 'fragment'
