@@ -342,6 +342,17 @@ class CodexInstalledRootTests(unittest.TestCase):
         found = self._collect(self._repo())
         self.assertEqual("PASS", found["codex.content"].status)
 
+    def test_codex_query_failure_scopes_command_and_fix_hint(self):
+        scoped = ["plugin", "list", "--marketplace", "polstools", "--json"]
+        self.fake.on("codex", ["plugin", "list", "--json"], (0, {"installed": []}))
+        self.fake.on("codex", scoped, (1, ""))
+        self.fake.calls.clear()
+        found = self._collect()
+        self.assertEqual("ERROR", found["codex.query"].status)
+        self.assertIn("`codex plugin list --marketplace polstools --json`", found["codex.query"].fix)
+        self.assertIn(("codex", *scoped), self.fake.calls)
+        self.assertNotIn(("codex", "plugin", "list", "--json"), self.fake.calls)
+
 
 class FourthHarnessTests(unittest.TestCase):
     """A harness added as one adapter module shows up in the doctor unchanged."""

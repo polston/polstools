@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,6 +19,7 @@ from p_harness.adapters import codex  # noqa: E402
 
 ADAPTER = codex.ADAPTER
 PLUGIN_ID = "p@polstools"
+SCOPED_LIST = ["plugin", "list", "--marketplace", "polstools", "--json"]
 
 
 def load_doctor():
@@ -133,28 +135,28 @@ class CopiesTests(Base):
                          [base.Copy(c.version, str(c.root), c.scope) for c in copies])
 
     def test_explicit_installed_path_wins(self):
-        self.fake.on("codex", ["plugin", "list", "--json"], (0, {"installed": [{
+        self.fake.on("codex", SCOPED_LIST, (0, {"installed": [{
             "pluginId": PLUGIN_ID, "name": "p", "version": "1.8.0",
             "installedPath": str(self.root / "elsewhere")}]}))
         self.assertEqual(str(self.root / "elsewhere"), str(ADAPTER.copies(self.ctx(), self.exe)[0].root))
 
     def test_no_p_is_an_empty_list(self):
-        self.fake.on("codex", ["plugin", "list", "--json"], (0, {"installed": [
+        self.fake.on("codex", SCOPED_LIST, (0, {"installed": [
             {"pluginId": "other@polstools", "version": "1.0.0"}]}))
         self.assertEqual([], ADAPTER.copies(self.ctx(), self.exe))
 
     def test_nonzero_exit_is_an_adapter_error(self):
-        self.fake.on("codex", ["plugin", "list", "--json"], (1, ""))
+        self.fake.on("codex", SCOPED_LIST, (1, ""))
         with self.assertRaises(base.AdapterError):
             ADAPTER.copies(self.ctx(), self.exe)
 
     def test_invalid_json_is_an_adapter_error(self):
-        self.fake.on("codex", ["plugin", "list", "--json"], (0, "not json"))
+        self.fake.on("codex", SCOPED_LIST, (0, "not json"))
         with self.assertRaisesRegex(base.AdapterError, "JSON"):
             ADAPTER.copies(self.ctx(), self.exe)
 
     def test_a_leading_non_json_line_is_an_adapter_error(self):
-        self.fake.on("codex", ["plugin", "list", "--json"],
+        self.fake.on("codex", SCOPED_LIST,
                      (0, "warning: something\n" + json.dumps({"installed": []})))
         with self.assertRaises(base.AdapterError):
             ADAPTER.copies(self.ctx(), self.exe)
@@ -167,13 +169,13 @@ class CopiesTests(Base):
 
     def test_unexpected_shapes_are_adapter_errors(self):
         for payload in ([], {"installed": "x"}, {"other": []}):
-            self.fake.on("codex", ["plugin", "list", "--json"], (0, payload))
+            self.fake.on("codex", SCOPED_LIST, (0, payload))
             with self.assertRaisesRegex(base.AdapterError, "unsupported shape"):
                 ADAPTER.copies(self.ctx(), self.exe)
 
     def test_two_installations_are_an_adapter_error(self):
         item = {"pluginId": PLUGIN_ID, "name": "p", "version": "1.8.0"}
-        self.fake.on("codex", ["plugin", "list", "--json"], (0, {"installed": [item, dict(item)]}))
+        self.fake.on("codex", SCOPED_LIST, (0, {"installed": [item, dict(item)]}))
         with self.assertRaisesRegex(base.AdapterError, "2 p installations"):
             ADAPTER.copies(self.ctx(), self.exe)
 
@@ -187,7 +189,7 @@ class CopiesTests(Base):
         self.assertEqual(self.cache, codex.cache_root(self.env))
 
     def test_plugins_lists_every_plugin_in_the_doctors_shape(self):
-        self.fake.on("codex", ["plugin", "list", "--json"], (0, {"installed": [
+        self.fake.on("codex", SCOPED_LIST, (0, {"installed": [
             {"pluginId": PLUGIN_ID, "name": "p", "version": "1.8.0", "enabled": True},
             {"id": "old@polstools", "version": "0.1", "enabled": False, "installedPath": "x"},
             "not an entry",
@@ -206,9 +208,43 @@ class CopiesTests(Base):
 
     def test_plugins_failures_are_adapter_errors(self):
         for result in ((1, ""), (0, "not json"), (0, {"installed": "x"}), (0, [])):
-            self.fake.on("codex", ["plugin", "list", "--json"], result)
+            self.fake.on("codex", SCOPED_LIST, result)
             with self.assertRaises(base.AdapterError):
                 ADAPTER.plugins(self.ctx(), self.exe)
+
+    def test_list_command_and_queries_scope_to_polstools_marketplace(self):
+        self.assertEqual("plugin list --marketplace polstools --json", ADAPTER.list_command)
+        # An unscoped-only handler must NOT satisfy copies() or plugins().
+        self.fake.on("codex", ["plugin", "list", "--json"], (0, {"installed": [{
+            "pluginId": PLUGIN_ID, "name": "p", "version": "1.8.0", "enabled": True,
+        }]}))
+        with self.assertRaises(base.AdapterError):
+            ADAPTER.copies(self.ctx(), self.exe)
+        with self.assertRaises(base.AdapterError):
+            ADAPTER.plugins(self.ctx(), self.exe)
+        self.assertNotIn(("plugin", "list", "--json"), self.codex_calls())
+
+        self.fake.calls.clear()
+        self.fake.on("codex", SCOPED_LIST, (0, {"installed": [{
+            "pluginId": PLUGIN_ID, "name": "p", "version": "1.8.0", "enabled": True,
+        }]}))
+        self.assertEqual("1.8.0", ADAPTER.copies(self.ctx(), self.exe)[0].version)
+        self.assertEqual(PLUGIN_ID, ADAPTER.plugins(self.ctx(), self.exe)[0]["id"])
+        self.assertEqual([tuple(SCOPED_LIST), tuple(SCOPED_LIST)], self.codex_calls())
+        self.assertNotIn(("plugin", "list", "--json"), self.codex_calls())
+
+    def test_timeout_and_failure_errors_name_the_scoped_list_command(self):
+        def timeout_runner(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", codex.QUERY_TIMEOUT))
+
+        expected = "codex plugin list --marketplace polstools --json"
+        for call in (ADAPTER.copies, ADAPTER.plugins):
+            with self.assertRaisesRegex(base.AdapterError, expected + " did not finish within"):
+                call(self.ctx(runner=timeout_runner), self.exe)
+        self.fake.on("codex", SCOPED_LIST, (1, ""))
+        for call in (ADAPTER.copies, ADAPTER.plugins):
+            with self.assertRaisesRegex(base.AdapterError, expected + " exited 1"):
+                call(self.ctx(), self.exe)
 
     def test_expected_version_reads_a_local_marketplace_only(self):
         market = self.root / "market"
@@ -488,7 +524,7 @@ class SnapshotSafetyTests(Base):
 class RecoveryTests(Base):
     def setUp(self):
         super().setUp()
-        self.fake.on("codex", ["plugin", "list", "--json"], (0, {"installed": []}))
+        self.fake.on("codex", SCOPED_LIST, (0, {"installed": []}))
         self.marketplace([{"name": "polstools", "root": str(self.market)}])
 
     def write_marker(self):

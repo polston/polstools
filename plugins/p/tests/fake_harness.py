@@ -35,12 +35,13 @@ class FakeHarness:
         self._handlers[(name, tuple(args))] = result
 
     def codex_installs_p(self, version, source_path, marketplace="polstools"):
-        """Answer `codex plugin list --json` in the shape the real CLI emits.
+        """Answer `codex plugin list --marketplace <marketplace> --json`.
 
-        There is no installed-path field: `source.path` is where the plugin came
-        from (a local marketplace's plugin directory), not what Codex loaded.
+        Matches the shape the real CLI emits. There is no installed-path field:
+        `source.path` is where the plugin came from (a local marketplace's
+        plugin directory), not what Codex loaded.
         """
-        self.on("codex", ["plugin", "list", "--json"], (0, {"installed": [{
+        self.on("codex", ["plugin", "list", "--marketplace", marketplace, "--json"], (0, {"installed": [{
             "authPolicy": "ON_USE", "enabled": True, "installPolicy": "AVAILABLE",
             "installed": True, "marketplaceName": marketplace,
             "marketplaceSource": {"source": str(source_path), "sourceType": "local"},
