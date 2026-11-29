@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.27.1]
+
+- writing-goals: tighten milestone scoping, caps, and release-rollback guidance (#39)
+
 ## [1.27.0]
 
 - feat(retro-eval): add checkpoint replay across prompts, harnesses, and skill revisions (#38)
