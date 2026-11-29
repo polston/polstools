@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.24.1]
+
+- fix: ground goal execution limits in real constraints (#27)
+
 ## [1.24.0]
 
 - feat: verify the published plugin version before sparring (#28)
