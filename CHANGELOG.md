@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.26.0]
+
+- feat(sparring-skills): carry actionable feedback through to a skill PR (#34)
+
 ## [1.25.2]
 
 - fix(writing-goals): preserve failed goal evidence before rollback (#31)
