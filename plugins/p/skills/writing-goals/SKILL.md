@@ -32,15 +32,15 @@ For other harnesses, verify their official lifecycle/evaluator semantics first a
 
 ## Shared contract
 
-Include only fields controlling the run:
+Include only fields and precautions controlling the run; omit inapplicable boilerplate:
 
 | Field | Requirement |
 |---|---|
 | Objective | One coherent outcome, larger than a prompt, smaller than a backlog |
 | Baseline | *(Optional)* Verified metrics/defects so discovery isn't repeated |
-| Read first | Milestone-scoped durable files or plans, never cross-phase dumps |
+| Read first | Milestone-scoped governing durable plan (exact path/sections) or files, never cross-phase dumps |
 | Evidence | Existing or plan-authorized checks; in a standalone goal, keep the test case distinguishing success from a plausible wrong result and its expected result |
-| Protected scope | Invariants, repo rule reconciliation, and git/live-host boundaries |
+| Protected scope | Invariants, repo rule reconciliation, and applicable git/live-host boundaries |
 | Execution loop | Checkpoints, validation after meaningful changes, short progress record |
 | Other exits | Exact review gate, stop/kill rules, blocker resume check, hard bounds |
 | Handoff | Final artifacts, validation results, before/after delta, unresolved items |
@@ -52,7 +52,8 @@ Include only fields controlling the run:
    inherited commands against repo manifests before hard-gating them. Copy each
    check and step order as written: never a weaker command or a reordered step
    (a per-service rule is not met by a total). Never cite ephemeral paths in
-   `Read first`; cite durable plan sections instead of re-pasting full tables,
+   `Read first`; cite durable plan sections (exact path/sections, retaining
+   finish conditions and discriminating checks without copying procedure lists),
    or summarize non-inferable contracts concisely when no plan exists.
 2. Never invent wrappers or success phrases; establish greenfield checks first.
    Verify CLI syntax and flag-separator (`--`, `'--'` in PowerShell),
@@ -88,11 +89,11 @@ Include only fields controlling the run:
    external state, and the resume check.
 7. Preserve completed work across pauses, compaction, and handoffs; hide
    harness-internal details the operator need not act on.
-8. Reconcile authority across repo and live host state: affirm or override
-   standing repo rules (commit/push/release), isolate tests from live host files
-   outside git, and verify/back up before mutating host configs, skills, hooks,
-   or logs.
-9. Right-size subagent delegation for cost, speed, and reasoning: use fast
-   read-only tiers for parallel scans, isolate concurrent mutating probes in
-   tempdirs/worktrees, reserve deeper reasoning for root-cause debugging or
-   architecture, and skip trivial lookups. Omit harness tool names or model IDs.
+8. Reconcile standing repo rules (commit/push/release). Only when scope touches
+   live host state outside git, isolate tests from host files and verify target
+   ownership/backups before mutating or removing host binaries, configs, skills,
+   hooks, or logs; omit host-cleanup precautions when out of scope.
+9. Only when delegation fits scope, right-size subagents for cost, speed, and
+   reasoning (fast read-only scans, isolated mutating probes, deeper reasoning
+   for root-cause/architecture; skip trivial lookups) and omit subagent/teardown
+   boilerplate otherwise. Omit harness tool names or model IDs.

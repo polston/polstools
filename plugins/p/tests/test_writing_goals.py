@@ -174,9 +174,22 @@ class CrossHarnessGoalGuidanceTests(unittest.TestCase):
             "reconcile aggregate call and total wall-clock caps",
             "per-phase live runtime rollback",
             "stop/kill rules",
+            "without copying procedure lists",
+            "only when scope touches live host state",
+            "omit host-cleanup precautions when out of scope",
+            "omit subagent/teardown boilerplate otherwise",
         ):
             with self.subTest(obligation=obligation):
                 self.assertIn(obligation, rules)
+
+        agy = " ".join(ANTIGRAVITY_ADAPTER.read_text(encoding="utf-8").lower().split())
+        for obligation in (
+            "omit host precautions when out of scope",
+            "omit delegation and teardown boilerplate",
+            "rather than copying its procedure list",
+        ):
+            with self.subTest(antigravity_obligation=obligation):
+                self.assertIn(obligation, agy)
 
 
 if __name__ == "__main__":

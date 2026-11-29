@@ -15,6 +15,11 @@ class WritingPlansGuidanceTests(unittest.TestCase):
             '"a or b"',
             "omit authorization ceremony",
             "a mental trace or reviewer agreement cannot certify runtime behavior",
+            "retained/frozen inputs",
+            "already-serialized continuation inputs",
+            "local fixtures for offline edits",
+            "separate historical rescue from fresh normal-operation checks",
+            "do not add meta-disclaimers about plan authority",
         ):
             with self.subTest(required=required):
                 self.assertIn(required, text)

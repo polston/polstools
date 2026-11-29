@@ -16,11 +16,11 @@ check exits 2 because session variables of two harnesses are set, rerun it once
 with `P_SKILL_HARNESS` set to this session's harness (`claude`, `codex`, or
 `antigravity`).
 
-Produce a concise route an executor can use and revise; a plan is not execution
-authority or completion proof. Reuse existing requirements, decisions, and
-bounds—planning alone needs no new goal or runtime bound. For authorized
-unattended runs, `writing-goals` owns the run contract; link the plan rather
-than duplicating it.
+Produce a concise, revisable route reusing existing requirements and bounds
+(planning alone needs no new goal or runtime bound). Never claim planned checks
+ran, and do not add meta-disclaimers about plan authority or list omitted
+sections. For unattended runs, `writing-goals` owns the run contract; link the
+plan.
 
 ## Ground the route
 
@@ -29,13 +29,14 @@ Distinguish observed facts, chosen decisions, and unresolved assumptions.
 Resolve accessible facts yourself; when an approach depends on an unknown, plan
 the smallest informative probe first (or use the investigation skill for deep
 uncertainty) and state what different results change. Reserve operator gates
-for intent, taste, or authority evidence cannot settle—not empirical
-probes—continuing independent work meanwhile.
+for intent or authority evidence cannot settle—never empirical probes—continuing
+independent work.
 
 Work backward from acceptance to outputs, then forward from current state for
 feasibility. Name each dependency's consumed condition or artifact. Task order
 alone does not guarantee prerequisites hold—audit intervening writes against
-read-only boundaries, shared state, schema changes, and still-used inputs.
+read-only boundaries, shared state, schema changes, and retained/frozen inputs
+(producer edits do not alter already-serialized continuation inputs).
 
 ## Make the next work executable
 
@@ -56,17 +57,15 @@ repeating it across summary, flow, and task sections:
 
 Plan known work concretely (commit to one design per task, no unresolved
 "A or B" branches); gate uncertain work. Verify paths, APIs, CLI flags
-(`--help`), library defaults, runtime value sets, and exact-set tests before
-prescribing them. Mark proposed interfaces as proposed; keep additive derived
-schemas flat and reference raw payloads by ID instead of cloning blobs. Include
-exact values where ambiguity breaks correctness; cut full implementations,
-boilerplate, and scratchpad asides.
+(`--help`), defaults, and exact-set tests before prescribing them; mark proposed
+interfaces as proposed and reference raw payloads by ID. Include exact values
+only where ambiguity breaks correctness; cut full implementations, boilerplate,
+and scratchpad asides.
 
-Trace consequential paths through intermediate states and verification. Use
-existing tests, dry runs, or isolated probes within authority; label unexecuted
-checks as planned. A mental trace or reviewer agreement cannot certify runtime
-behavior. Keep plan-writing, implementation, integration, and later-use
-evidence distinct.
+Match checks to scope: use local fixtures for offline edits without
+deployment/live-traffic ceremony, and when recovery touches retained state,
+separate historical rescue from fresh normal-operation checks. A mental trace
+or reviewer agreement cannot certify runtime behavior.
 
 ## Revise from observed state
 
@@ -79,7 +78,6 @@ consumer still needs their other effects before deleting a task. Reconcile
 uncertain pending effects before repeating operations; a missing result is not
 proof it did not run.
 
-Record consequential changes and evidence alongside the plan without creating a
-second backlog. If authorized, act on the next ready task; otherwise hand off
-the plan and decision needs. When evaluating or improving this skill, read
-`references/follow-up.md`.
+Record changes and evidence alongside the plan, not in a second backlog. Act on
+the next ready task if authorized; else hand off. To evaluate or improve this
+skill, read `references/follow-up.md`.
