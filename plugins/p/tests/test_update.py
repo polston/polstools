@@ -686,7 +686,7 @@ def handle(kind, args, state_path):
             code, changed = 2, False
     elif kind == "codex":
         cache = os.path.join(os.environ["CODEX_HOME"], "plugins", "cache", "polstools", "p")
-        if args == ["plugin", "list", "--json"]:
+        if args == ["plugin", "list", "--marketplace", "polstools", "--json"]:
             changed = False
             out = json.dumps({"installed": [{
                 "pluginId": "p@polstools", "name": "p", "version": mine["version"],

@@ -23,6 +23,7 @@ from p_harness.common import PARTIAL_SUFFIX, SNAPSHOT_RETENTION_SECONDS  # noqa:
 
 PLUGIN_ID = "p@polstools"
 MARKETPLACE = "polstools"
+LIST_ARGS = ("plugin", "list", "--marketplace", MARKETPLACE, "--json")
 COMMAND_TIMEOUT = 600  # seconds for one Codex command
 QUERY_TIMEOUT = 60     # seconds for a Codex read
 NATIVE_REGION_BEGIN = "# p-skill-activation begin"
@@ -240,13 +241,14 @@ class CodexAdapter(base.HarnessAdapter):
     name = "codex"
     label = "Codex"
     doctor_order = 20
+    list_command = " ".join(LIST_ARGS)
 
     def locate(self, ctx):
         extras = windows_candidates(ctx.env) if os.name == "nt" else []
         return common.find_executable(self.name, ctx.prefix, extras)
 
     def copies(self, ctx, exe):
-        payload = _run_json(ctx, [exe, "plugin", "list", "--json"])
+        payload = _run_json(ctx, [exe, *LIST_ARGS])
         items = payload.get("installed") if isinstance(payload, dict) else None
         if not isinstance(items, list):
             raise base.AdapterError("Codex plugin list has an unsupported shape")
@@ -259,7 +261,7 @@ class CodexAdapter(base.HarnessAdapter):
         ]
 
     def plugins(self, ctx, exe):
-        payload = _run_json(ctx, [exe, "plugin", "list", "--json"])
+        payload = _run_json(ctx, [exe, *LIST_ARGS])
         try:
             return normalize_plugins(payload, ctx.env)
         except ValueError as error:
