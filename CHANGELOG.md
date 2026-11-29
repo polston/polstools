@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.25.0]
+
+- feat(sparring-skills): route starting stage by dominant uncertainty (#32)
+
 ## [1.24.2]
 
 - chore(skills): tighten writing-plans and writing-goals from sparring findings (#21)
