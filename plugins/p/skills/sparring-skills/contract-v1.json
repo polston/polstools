@@ -19,6 +19,40 @@
       {"stage": "goal", "skill": "writing-goals"}
     ],
     "existing_plan_stage": {"stage": "goal", "skill": "writing-goals"},
+    "goal_only_stage": {"stage": "goal", "skill": "writing-goals"},
+    "goal_then_plan_chain": [
+      {"stage": "goal", "skill": "writing-goals"},
+      {"stage": "plan", "skill": "writing-plans"}
+    ],
+    "start_with_values": ["auto", "plan", "goal", "goal-plan"],
+    "routing_signals": {
+      "multi_module_dir_threshold": 2,
+      "multi_file_threshold": 4,
+      "unsettled_finish_line_patterns": [
+        "(?:define|lock|settle|agree\\s+on)\\s+(?:the\\s+)?(?:stopping\\s+criteria|finish\\s+line|done\\s+contract|acceptance\\s+thresholds?|invariants?|trade-?offs?)",
+        "(?:unsettled|unclear|open|undefined|unspecified)\\s+(?:stopping\\s+criteria|finish\\s+line|done\\s+contract|thresholds?|invariants?|trade-?offs?|acceptance\\s+criteria)",
+        "trade-?offs?\\s+(?:not\\s+locked|unsettled|unclear|to\\s+decide)"
+      ],
+      "design_uncertainty_patterns": [
+        "architect(?:ure|ural)?",
+        "redesign",
+        "refactor",
+        "multi-(?:subsystem|module|service)",
+        "cross-(?:cutting|module|service|harness)",
+        "competing\\s+approaches",
+        "design\\s+uncertainty",
+        "subtle\\s+regression",
+        "open-ended"
+      ],
+      "narrow_concrete_patterns": [
+        "(?:fix\\s+(?:the\\s+)?)?(?:failing|broken)\\s+test",
+        "repro(?:ducer)?\\s+test",
+        "(?:mechanical|rename)\\s+migration",
+        "tightly\\s+scoped\\s+(?:audit|benchmark)",
+        "regression\\s+test\\s+already\\s+fails",
+        "exact\\s+check"
+      ]
+    },
     "contested_chain_policy": "pause_for_selection",
     "approval_boundary": {
       "stage_edits_outside_repo": true,

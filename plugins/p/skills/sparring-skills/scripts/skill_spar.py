@@ -7,7 +7,7 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import random
 import re
 import secrets
@@ -31,6 +31,7 @@ from retro_eval.proposal_report import _inside_repository
 _SKILL_PATH_RE = re.compile(r"(?:^|/)skills/([a-z0-9-]+)/")
 _PLAN_PATH_RE = re.compile(r"(?:^|/)[^/]*plan[^/]*\.md$", re.IGNORECASE)
 _DEFAULT_BRANCHES = {"main", "master", "HEAD"}
+_TEST_DIR_SEGMENTS = frozenset({"tests", "test", "__tests__", "spec"})
 _RESERVED_CONTEXT_NAMES = {
     "control.md",
     "treatment.md",
@@ -247,6 +248,9 @@ def _probe_git_workspace(workspace_dir: Path | None) -> dict:
         "tracked_changes": [],
         "modified_skills": [],
         "modified_plans": [],
+        "changed_file_count": 0,
+        "changed_dir_count": 0,
+        "changed_non_test_dir_count": 0,
     }
     if workspace_dir is None or not workspace_dir.is_dir():
         return info
@@ -297,6 +301,15 @@ def _probe_git_workspace(workspace_dir: Path | None) -> dict:
     plans = sorted(p for p in paths if _PLAN_PATH_RE.search(p))
     info["modified_skills"] = skills
     info["modified_plans"] = plans
+    info["changed_file_count"] = len(paths)
+    info["changed_dir_count"] = len({PurePosixPath(p).parent.as_posix() for p in paths})
+    info["changed_non_test_dir_count"] = len(
+        {
+            PurePosixPath(p).parent.as_posix()
+            for p in paths
+            if not any(seg.lower() in _TEST_DIR_SEGMENTS for seg in PurePosixPath(p).parts[:-1])
+        }
+    )
     return info
 
 
@@ -307,119 +320,303 @@ def _resolve_skill_dir(plugin_root: Path, skill_name: str) -> Path:
     return skill_dir
 
 
-def cmd_resolve_defaults(args) -> int:
+def _matches_any(text: str, patterns: list[str]) -> bool:
+    return bool(text) and any(re.search(pat, text, re.IGNORECASE) for pat in patterns)
+
+
+def _evaluate_task_routing(
+    cfg: dict,
+    ws_info: dict,
+    task_summary: str | None,
+    *,
+    start_with: str,
+    acceptance_concrete: bool,
+    design_uncertain: bool,
+    finish_line_unsettled: bool,
+) -> tuple[str, str, list[dict], str, dict]:
+    sig_cfg = cfg["routing_signals"]
+    dir_threshold = int(sig_cfg["multi_module_dir_threshold"])
+    file_threshold = int(sig_cfg["multi_file_threshold"])
+    summary = task_summary or ""
+
+    text_unsettled = _matches_any(summary, sig_cfg["unsettled_finish_line_patterns"])
+    text_design = _matches_any(summary, sig_cfg["design_uncertainty_patterns"])
+    text_narrow = _matches_any(summary, sig_cfg["narrow_concrete_patterns"])
+
+    changed_dir_count = int(ws_info.get("changed_dir_count", 0))
+    changed_non_test_dir_count = int(ws_info.get("changed_non_test_dir_count", 0))
+    changed_file_count = int(ws_info.get("changed_file_count", 0))
+    multi_module_dirs = changed_non_test_dir_count >= dir_threshold
+    multi_file_diff = changed_file_count >= file_threshold
+
+    matched_signals: list[str] = []
+    if finish_line_unsettled:
+        matched_signals.append("flag:finish_line_unsettled")
+    if design_uncertain:
+        matched_signals.append("flag:design_uncertain")
+    if acceptance_concrete:
+        matched_signals.append("flag:acceptance_concrete")
+    if text_unsettled:
+        matched_signals.append("text:unsettled_finish_line")
+    if text_design:
+        matched_signals.append("text:design_uncertainty")
+    if text_narrow:
+        matched_signals.append("text:narrow_concrete")
+    if multi_module_dirs:
+        matched_signals.append("workspace:multi_module_dirs")
+    if multi_file_diff:
+        matched_signals.append("workspace:multi_file_diff")
+
+    routing_signals = {
+        "start_with": start_with,
+        "finish_line_unsettled": finish_line_unsettled,
+        "design_uncertain": design_uncertain,
+        "acceptance_concrete": acceptance_concrete,
+        "matched_signals": matched_signals,
+        "changed_dir_count": changed_dir_count,
+        "changed_non_test_dir_count": changed_non_test_dir_count,
+        "changed_file_count": changed_file_count,
+    }
+
+    # P3a: Explicit --start-with overrides
+    if start_with == "plan":
+        return (
+            "explicit_plan_then_goal",
+            "chain",
+            list(cfg["default_chain"]),
+            "Explicit --start-with plan override: run writing-plans first to settle design before drafting the goal.",
+            routing_signals,
+        )
+    if start_with == "goal":
+        return (
+            "explicit_goal_only",
+            "single",
+            [dict(cfg["goal_only_stage"])],
+            "Explicit --start-with goal override: start directly with writing-goals and skip upfront planning.",
+            routing_signals,
+        )
+    if start_with == "goal-plan":
+        return (
+            "explicit_goal_then_plan",
+            "chain",
+            list(cfg["goal_then_plan_chain"]),
+            "Explicit --start-with goal-plan override: lock the done-contract in writing-goals before planning implementation.",
+            routing_signals,
+        )
+
+    # P3b (auto): Finish-line / trade-off uncertainty dominates
+    if finish_line_unsettled or (text_unsettled and not acceptance_concrete):
+        cause = "--finish-line-unsettled" if finish_line_unsettled else "unsettled stopping/trade-off cues"
+        return (
+            "unsettled_finish_line_goal_then_plan",
+            "chain",
+            list(cfg["goal_then_plan_chain"]),
+            f"Finish-line uncertainty dominates ({cause}): lock stopping criteria in writing-goals before planning how to reach them.",
+            routing_signals,
+        )
+
+    # P3c (auto): Concrete, narrow acceptance criteria with settled design
+    explicit_narrow = acceptance_concrete and not design_uncertain
+    inferred_narrow = (
+        text_narrow
+        and not design_uncertain
+        and not text_design
+        and not multi_module_dirs
+        and not multi_file_diff
+    )
+    if explicit_narrow or inferred_narrow:
+        cause = "--acceptance-concrete" if explicit_narrow else "narrow concrete verification cues"
+        return (
+            "narrow_verified_goal_only",
+            "single",
+            [dict(cfg["goal_only_stage"])],
+            f"Execution and verification discipline dominates ({cause}): finish line is concrete and narrow, so start directly with writing-goals.",
+            routing_signals,
+        )
+
+    # P3d (auto): Design uncertainty or neutral fallback
+    design_reasons = [
+        label
+        for flag, label in (
+            (design_uncertain, "--design-uncertain"),
+            (text_design, "architectural/design cues"),
+            (multi_module_dirs, f"{changed_non_test_dir_count} non-test directories changed"),
+            (multi_file_diff, f"{changed_file_count} files changed"),
+        )
+        if flag
+    ]
+    if design_reasons:
+        rationale = (
+            f"Design uncertainty dominates ({', '.join(design_reasons)}): "
+            "settle architecture in writing-plans before drafting the goal."
+        )
+    else:
+        rationale = (
+            "No existing plan or narrow verified check signaled: "
+            "default to writing-plans -> writing-goals to settle approach before execution."
+        )
+    return (
+        "no_plan_yet_default_chain",
+        "chain",
+        list(cfg["default_chain"]),
+        rationale,
+        routing_signals,
+    )
+
+
+def _resolve_defaults_payload(args) -> tuple[int, dict]:
     contract = _load_contract()
     cfg = contract["zero_arg_defaults"]
-    plugin_root = (args.plugin_root or PLUGIN_ROOT).resolve()
-    ws_info = _probe_git_workspace(args.workspace_dir.resolve() if args.workspace_dir else None)
+    plugin_root = (getattr(args, "plugin_root", None) or PLUGIN_ROOT).resolve()
+    workspace_arg = getattr(args, "workspace_dir", None)
+    ws_info = _probe_git_workspace(workspace_arg.resolve() if workspace_arg else None)
 
-    target_skill = (args.target_skill or "").strip() or None
-    task_summary = (args.task_summary or "").strip() or None
-    plan_file = args.plan_file.resolve() if args.plan_file else None
+    explicit_target_skill = (getattr(args, "target_skill", None) or "").strip() or None
+    task_summary = (getattr(args, "task_summary", None) or "").strip() or None
+    has_plan = bool(getattr(args, "has_plan", False))
+    plan_arg = getattr(args, "plan_file", None)
+    plan_file = plan_arg.resolve() if plan_arg else None
+    slug_arg = getattr(args, "slug", None)
+    start_with = (getattr(args, "start_with", None) or "auto").strip()
+    acceptance_concrete = bool(getattr(args, "acceptance_concrete", False))
+    design_uncertain = bool(getattr(args, "design_uncertain", False))
+    finish_line_unsettled = bool(getattr(args, "finish_line_unsettled", False))
+
+    valid_start_with = list(cfg["start_with_values"])
+    if start_with not in valid_start_with:
+        raise ValueError(f"unsupported --start-with {start_with!r}; expected one of {valid_start_with}")
+    if explicit_target_skill is not None and start_with != "auto":
+        raise ValueError(f"--target-skill cannot be combined with --start-with {start_with!r}")
+    if acceptance_concrete and finish_line_unsettled:
+        raise ValueError("--acceptance-concrete cannot be combined with --finish-line-unsettled")
     if plan_file is not None and not plan_file.is_file():
         raise FileNotFoundError(f"plan file not found: {plan_file}")
 
-    # Priority 1: Specific skill discussed or single skill edited in tracked diff
-    if target_skill is None and len(ws_info["modified_skills"]) == 1:
-        target_skill = ws_info["modified_skills"][0]
-    elif target_skill is None and len(ws_info["modified_skills"]) > 1:
-        skill_list = ", ".join(ws_info["modified_skills"])
-        out = {
-            "status": "needs_clarification",
-            "route": "ambiguous_target_skills",
-            "max_clarifying_questions": int(cfg["max_clarifying_questions"]),
-            "question": f"Multiple skills have tracked edits ({skill_list}). Which single skill should I evaluate?",
-            "workspace": ws_info,
-        }
-        print(json.dumps(out, indent=2))
-        return 1
+    # Priority 1: Explicit --target-skill, or (under auto) single skill edited in tracked diff
+    target_skill = explicit_target_skill
+    if target_skill is None and start_with == "auto":
+        if len(ws_info["modified_skills"]) == 1:
+            target_skill = ws_info["modified_skills"][0]
+        elif len(ws_info["modified_skills"]) > 1:
+            skill_list = ", ".join(ws_info["modified_skills"])
+            return 1, {
+                "status": "needs_clarification",
+                "route": "ambiguous_target_skills",
+                "max_clarifying_questions": int(cfg["max_clarifying_questions"]),
+                "question": f"Multiple skills have tracked edits ({skill_list}). Which single skill should I evaluate?",
+                "workspace": ws_info,
+            }
 
     if target_skill is not None:
         skill_dir = _resolve_skill_dir(plugin_root, target_skill)
         stage = cfg["skill_stage_map"].get(target_skill, cfg["fallback_skill_stage"])
-        slug = args.slug or target_skill
-        out = {
+        slug = slug_arg or target_skill
+        source_note = "explicit --target-skill" if explicit_target_skill else "single modified skill in tracked diff"
+        return 0, {
             "status": "resolved",
             "route": "target_skill_in_context",
             "mode": "single",
             "recursive_guard": target_skill == "sparring-skills",
+            "route_rationale": f"Target skill in context ({target_skill}, via {source_note}): run a single-stage skill evaluation.",
             "steps": [{"stage": stage, "skill": target_skill, "skill_dir": str(skill_dir)}],
             "suggested_work_dir": _suggest_external_work_dir(slug),
             "approval_boundary": cfg["approval_boundary"],
             "workspace": ws_info,
         }
-        print(json.dumps(out, indent=2))
-        return 0
 
-    # Priority 2: Existing plan in context (--plan-file, --has-plan, or single modified tracked plan)
+    # Priority 2: Existing plan in context when start_with in ("auto", "goal")
     inferred_plan = None
-    if plan_file is not None:
-        inferred_plan = str(plan_file)
-    elif not args.has_plan:
-        if len(ws_info["modified_plans"]) == 1:
-            inferred_plan = str((args.workspace_dir.resolve() / ws_info["modified_plans"][0]).resolve())
-        elif len(ws_info["modified_plans"]) > 1 and not task_summary:
-            plan_list = ", ".join(ws_info["modified_plans"])
-            out = {
-                "status": "needs_clarification",
-                "route": "ambiguous_plan_files",
-                "max_clarifying_questions": int(cfg["max_clarifying_questions"]),
-                "question": f"Multiple tracked plan files are modified ({plan_list}). Which plan should I turn into a goal?",
+    if start_with in ("auto", "goal"):
+        if plan_file is not None:
+            inferred_plan = str(plan_file)
+        elif not has_plan:
+            if len(ws_info["modified_plans"]) == 1:
+                inferred_plan = str((workspace_arg.resolve() / ws_info["modified_plans"][0]).resolve())
+            elif len(ws_info["modified_plans"]) > 1 and not task_summary:
+                plan_list = ", ".join(ws_info["modified_plans"])
+                return 1, {
+                    "status": "needs_clarification",
+                    "route": "ambiguous_plan_files",
+                    "max_clarifying_questions": int(cfg["max_clarifying_questions"]),
+                    "question": f"Multiple tracked plan files are modified ({plan_list}). Which plan should I turn into a goal?",
+                    "workspace": ws_info,
+                }
+
+        if has_plan or inferred_plan is not None:
+            step_cfg = cfg["existing_plan_stage"]
+            skill_dir = _resolve_skill_dir(plugin_root, step_cfg["skill"])
+            slug = slug_arg or (Path(inferred_plan).stem if inferred_plan else "goal")
+            return 0, {
+                "status": "resolved",
+                "route": "existing_plan_in_context",
+                "mode": "single",
+                "recursive_guard": False,
+                "plan_file": inferred_plan,
+                "route_rationale": "Existing plan already present in context: skip writing-plans and start directly with writing-goals.",
+                "steps": [{"stage": step_cfg["stage"], "skill": step_cfg["skill"], "skill_dir": str(skill_dir)}],
+                "suggested_work_dir": _suggest_external_work_dir(slug),
+                "approval_boundary": cfg["approval_boundary"],
                 "workspace": ws_info,
             }
-            print(json.dumps(out, indent=2))
-            return 1
 
-    if args.has_plan or inferred_plan is not None:
-        step_cfg = cfg["existing_plan_stage"]
-        skill_dir = _resolve_skill_dir(plugin_root, step_cfg["skill"])
-        slug = args.slug or (Path(inferred_plan).stem if inferred_plan else "goal")
-        out = {
-            "status": "resolved",
-            "route": "existing_plan_in_context",
-            "mode": "single",
-            "recursive_guard": False,
-            "plan_file": inferred_plan,
-            "steps": [{"stage": step_cfg["stage"], "skill": step_cfg["skill"], "skill_dir": str(skill_dir)}],
-            "suggested_work_dir": _suggest_external_work_dir(slug),
-            "approval_boundary": cfg["approval_boundary"],
-            "workspace": ws_info,
-        }
-        print(json.dumps(out, indent=2))
-        return 0
-
-    # Priority 3: Identifiable task with no plan yet -> default chain
-    has_task = bool(task_summary or ws_info["non_default_branch"] or ws_info["tracked_changes"])
+    # Priority 3: Identifiable task context -> context-aware routing (P3a / P3b / P3c / P3d)
+    has_task = bool(
+        task_summary
+        or ws_info["non_default_branch"]
+        or ws_info["tracked_changes"]
+        or plan_file is not None
+        or has_plan
+    )
     if has_task:
-        steps = []
-        for item in cfg["default_chain"]:
-            s_dir = _resolve_skill_dir(plugin_root, item["skill"])
-            steps.append({"stage": item["stage"], "skill": item["skill"], "skill_dir": str(s_dir)})
-        slug = args.slug or (ws_info["branch"] if ws_info["non_default_branch"] else "chain")
+        route, mode, step_specs, route_rationale, routing_signals = _evaluate_task_routing(
+            cfg,
+            ws_info,
+            task_summary,
+            start_with=start_with,
+            acceptance_concrete=acceptance_concrete,
+            design_uncertain=design_uncertain,
+            finish_line_unsettled=finish_line_unsettled,
+        )
+        steps = [
+            {
+                "stage": item["stage"],
+                "skill": item["skill"],
+                "skill_dir": str(_resolve_skill_dir(plugin_root, item["skill"])),
+            }
+            for item in step_specs
+        ]
+        default_slug = ws_info["branch"] if ws_info["non_default_branch"] else ("goal" if mode == "single" else "chain")
+        slug = slug_arg or default_slug
         out = {
             "status": "resolved",
-            "route": "no_plan_yet_default_chain",
-            "mode": "chain",
+            "route": route,
+            "mode": mode,
             "recursive_guard": False,
+            "route_rationale": route_rationale,
+            "routing_signals": routing_signals,
             "steps": steps,
-            "contested_chain_policy": cfg["contested_chain_policy"],
             "suggested_work_dir": _suggest_external_work_dir(slug),
             "approval_boundary": cfg["approval_boundary"],
             "workspace": ws_info,
         }
-        print(json.dumps(out, indent=2))
-        return 0
+        if mode == "chain":
+            out["contested_chain_policy"] = cfg["contested_chain_policy"]
+        return 0, out
 
     # Priority 4: Zero identifiable context
-    out = {
+    return 1, {
         "status": "needs_clarification",
         "route": "none",
         "max_clarifying_questions": int(cfg["max_clarifying_questions"]),
         "question": cfg["clarification_prompt"],
         "workspace": ws_info,
     }
+
+
+def cmd_resolve_defaults(args) -> int:
+    rc, out = _resolve_defaults_payload(args)
     print(json.dumps(out, indent=2))
-    return 1
+    return rc
 
 
 def cmd_init(args) -> int:
@@ -1017,55 +1214,86 @@ def cmd_self_check(_args) -> int:
         if not verdict.get("contested") or verdict.get("contested_reason") != "unanimous_tie" or not verdict.get("axis_divergence"):
             raise ValueError(f"self-check unexpected tie verdict: {verdict}")
 
-        # Verify resolve-defaults across all 4 routes
-        rc_chain = cmd_resolve_defaults(
+        # Verify resolve-defaults across all routing modes and rationale emission
+        def _check_route(ns, expected_rc, expected_route, expected_mode=None, expected_skills=None):
+            rc_val, payload = _resolve_defaults_payload(ns)
+            if rc_val != expected_rc or payload.get("route") != expected_route:
+                raise ValueError(
+                    f"self-check resolve-defaults mismatch: got ({rc_val}, {payload.get('route')}), "
+                    f"expected ({expected_rc}, {expected_route})"
+                )
+            if expected_rc == 0:
+                rationale = payload.get("route_rationale") or ""
+                if not isinstance(rationale, str) or not rationale.strip() or "\n" in rationale:
+                    raise ValueError(f"self-check invalid route_rationale: {rationale!r}")
+                if expected_mode is not None and payload.get("mode") != expected_mode:
+                    raise ValueError(f"self-check mode mismatch for {expected_route}: {payload.get('mode')}")
+                if expected_skills is not None:
+                    actual_skills = [step["skill"] for step in payload.get("steps", [])]
+                    if actual_skills != expected_skills:
+                        raise ValueError(
+                            f"self-check steps mismatch for {expected_route}: {actual_skills} != {expected_skills}"
+                        )
+
+        _check_route(
             argparse.Namespace(
-                plugin_root=PLUGIN_ROOT,
-                workspace_dir=tmp_path,
-                task_summary="Implement parser refactor",
-                has_plan=False,
-                plan_file=None,
-                target_skill=None,
-                slug="check-chain",
-            )
+                plugin_root=PLUGIN_ROOT, workspace_dir=tmp_path, task_summary="Implement parser refactor",
+                has_plan=False, plan_file=None, target_skill=None, slug="check-chain",
+            ),
+            0, "no_plan_yet_default_chain", "chain", ["writing-plans", "writing-goals"],
         )
-        rc_plan = cmd_resolve_defaults(
+        _check_route(
             argparse.Namespace(
-                plugin_root=PLUGIN_ROOT,
-                workspace_dir=tmp_path,
-                task_summary=None,
-                has_plan=True,
-                plan_file=None,
-                target_skill=None,
-                slug="check-plan",
-            )
+                plugin_root=PLUGIN_ROOT, workspace_dir=tmp_path, task_summary="Fix failing test for budget target",
+                has_plan=False, plan_file=None, target_skill=None, slug="check-narrow",
+            ),
+            0, "narrow_verified_goal_only", "single", ["writing-goals"],
         )
-        rc_skill = cmd_resolve_defaults(
+        _check_route(
             argparse.Namespace(
-                plugin_root=PLUGIN_ROOT,
-                workspace_dir=tmp_path,
-                task_summary=None,
-                has_plan=False,
-                plan_file=None,
-                target_skill="sparring-skills",
-                slug="check-skill",
-            )
+                plugin_root=PLUGIN_ROOT, workspace_dir=tmp_path,
+                task_summary="Lock stopping criteria and trade-offs for cache eviction",
+                has_plan=False, plan_file=None, target_skill=None, slug="check-unsettled",
+            ),
+            0, "unsettled_finish_line_goal_then_plan", "chain", ["writing-goals", "writing-plans"],
         )
-        rc_clarify = cmd_resolve_defaults(
+        _check_route(
             argparse.Namespace(
-                plugin_root=PLUGIN_ROOT,
-                workspace_dir=tmp_path,
-                task_summary=None,
-                has_plan=False,
-                plan_file=None,
-                target_skill=None,
-                slug=None,
-            )
+                plugin_root=PLUGIN_ROOT, workspace_dir=tmp_path, task_summary="Refactor parser",
+                has_plan=False, plan_file=None, target_skill=None, slug="check-explicit-goal",
+                start_with="goal",
+            ),
+            0, "explicit_goal_only", "single", ["writing-goals"],
         )
-        if (rc_chain, rc_plan, rc_skill, rc_clarify) != (0, 0, 0, 1):
-            raise ValueError(
-                f"self-check resolve-defaults unexpected codes: {(rc_chain, rc_plan, rc_skill, rc_clarify)}"
-            )
+        _check_route(
+            argparse.Namespace(
+                plugin_root=PLUGIN_ROOT, workspace_dir=tmp_path, task_summary="Refactor parser",
+                has_plan=False, plan_file=None, target_skill=None, slug="check-explicit-gp",
+                start_with="goal-plan",
+            ),
+            0, "explicit_goal_then_plan", "chain", ["writing-goals", "writing-plans"],
+        )
+        _check_route(
+            argparse.Namespace(
+                plugin_root=PLUGIN_ROOT, workspace_dir=tmp_path, task_summary=None,
+                has_plan=True, plan_file=None, target_skill=None, slug="check-plan",
+            ),
+            0, "existing_plan_in_context", "single", ["writing-goals"],
+        )
+        _check_route(
+            argparse.Namespace(
+                plugin_root=PLUGIN_ROOT, workspace_dir=tmp_path, task_summary=None,
+                has_plan=False, plan_file=None, target_skill="sparring-skills", slug="check-skill",
+            ),
+            0, "target_skill_in_context", "single", ["sparring-skills"],
+        )
+        _check_route(
+            argparse.Namespace(
+                plugin_root=PLUGIN_ROOT, workspace_dir=tmp_path, task_summary=None,
+                has_plan=False, plan_file=None, target_skill=None, slug=None,
+            ),
+            1, "none",
+        )
 
         # Verify edit-gate ignores scripts/*.py and __pycache__ while capping auxiliary .md files
         s_before = tmp_path / "skill_before"
@@ -1129,6 +1357,10 @@ def main(argv: list[str] | None = None) -> int:
         "resolve-defaults",
         help="Infer zero-argument sparring route from conversation and read-only git context.",
         formatter_class=fmt,
+        epilog=(
+            "Routes task-without-plan invocations across plan -> goal, goal-only, and goal -> plan,\n"
+            "emitting a one-line route_rationale explaining why the chosen starting stage was selected."
+        ),
     )
     p_def.add_argument("--plugin-root", type=Path, help="Plugin root containing skills/ (default: auto-detected).")
     p_def.add_argument("--workspace-dir", type=Path, help="Workspace path to inspect read-only via git.")
@@ -1137,6 +1369,27 @@ def main(argv: list[str] | None = None) -> int:
     p_def.add_argument("--plan-file", type=Path, help="Path to an existing plan file on disk.")
     p_def.add_argument("--target-skill", help="Specific skill name discussed or edited.")
     p_def.add_argument("--slug", help="Optional work-directory slug override.")
+    p_def.add_argument(
+        "--start-with",
+        choices=("auto", "plan", "goal", "goal-plan"),
+        default="auto",
+        help="Starting-stage routing mode: auto (default), plan (plan->goal), goal (goal-only), or goal-plan (goal->plan).",
+    )
+    p_def.add_argument(
+        "--acceptance-concrete",
+        action="store_true",
+        help="Observable signal that the finish line and checks are already concrete and narrow.",
+    )
+    p_def.add_argument(
+        "--design-uncertain",
+        action="store_true",
+        help="Observable signal that multi-subsystem design or competing approaches are unsettled.",
+    )
+    p_def.add_argument(
+        "--finish-line-unsettled",
+        action="store_true",
+        help="Observable signal that stopping criteria, invariants, or trade-offs are not locked yet.",
+    )
 
     p_init = sub.add_parser(
         "init",

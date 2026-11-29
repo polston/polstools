@@ -35,32 +35,39 @@ schemas in an adapter.
 
 ## Zero-argument defaults
 
-On a bare invocation, infer context read-only (conversation, active plan/goal,
-git branch, tracked diff) and run `<python> <skill-root>/scripts/skill_spar.py resolve-defaults`
-with observed inputs. Ask at most one concise question only if `resolve-defaults` exits 1.
+Infer context read-only (conversation, active plan/goal, git branch, tracked
+diff) and run `<python> <skill-root>/scripts/skill_spar.py resolve-defaults`
+with observed inputs. Ask at most one concise question if it exits 1.
 
 - Follow `contract-v1.json`: a discussed/edited skill runs single-stage; an
-  existing plan starts at `writing-goals`; a task with no plan runs the default
-  chain (`writing-plans` -> `chain-advance` -> `writing-goals`).
+  existing plan starts at `writing-goals`; tasks without a plan route by
+  dominant uncertainty (`--start-with {auto,plan,goal,goal-plan}`, observable
+  flags `--acceptance-concrete` / `--design-uncertain` /
+  `--finish-line-unsettled`), surfacing `route_rationale`:
+
+| Route | Dominant uncertainty | Why it starts here |
+|---|---|---|
+| `plan -> goal` | Design / architecture | Multi-module or open-ended work settles *how* in `writing-plans` before drafting `/goal`. |
+| `goal`-only | Execution / verification | Concrete narrow checks (failing test, mechanical edit) skip a 4-worker planning round. |
+| `goal -> plan` | Finish line / trade-offs | Unsettled stopping criteria lock the done-contract first so planning works backward from it. |
+
 - If `recursive_guard` is true, produce the artifact directly without nested workers.
-- Stage candidate edits outside the repo to run `edit-gate` without mutating it.
-  Pause on contested Stage 1 verdicts or before mutating/pushing the plugin repo
-  or executing the winning goal, presenting one consolidated approval summary
-  (verdicts, staged edits, winning goal).
+- Stage candidate edits outside the repo for `edit-gate`. Pause on contested
+  Stage 1 verdicts or before mutating/pushing the plugin repo or executing the
+  winning goal with one consolidated approval summary (verdicts, staged edits,
+  winning goal).
 
 ## Procedure
 
-1. Ground the shared brief once read-only and pick an external work directory
-   outside every Git repository.
+1. Ground the brief once read-only; pick an external work directory outside every Git repo.
 2. Identify the active harness from session context. Read exactly one adapter:
    - Claude Code: `references/claude-code.md`
    - Codex: `references/codex.md`
    - Antigravity: `references/antigravity.md`
-3. Follow that adapter: `init`, fresh isolated parallel workers, `anonymize`,
-   `judge-packet`, fresh cold comparative judges, and `unblind-score`.
+3. Follow that adapter: `init`, parallel isolated workers, `anonymize`,
+   `judge-packet`, cold comparative judges, and `unblind-score`.
 4. For generalizable improvements, tighten prose first, add a regression test,
-   and run `edit-gate`; reject edits that fail.
-5. For chained stages, run `chain-advance` with the promoted artifact and pass
-   it via `--context-file` to the next `init` so downstream workers and judges
-   inherit verified context without judge commentary. Hand off the pilot draft
-   to `reviewing-improvement-effects` after execution.
+   and run `edit-gate`; reject failures.
+5. On chained stages, pass `chain-advance`'s promoted artifact via
+   `--context-file` to the next `init` without judge commentary. Hand off the
+   pilot draft to `reviewing-improvement-effects` after execution.
