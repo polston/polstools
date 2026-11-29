@@ -53,9 +53,8 @@ with observed inputs. Ask at most one concise question if it exits 1.
 
 - If `recursive_guard` is true, produce the artifact directly without nested workers.
 - Stage candidate edits outside the repo for `edit-gate`. Pause on contested
-  Stage 1 verdicts or before mutating/pushing the plugin repo or executing the
-  winning goal with one consolidated approval summary (verdicts, staged edits,
-  winning goal).
+  Stage 1 verdicts or before executing the winning application goal; keep
+  application-goal approval separate from skill publication approval.
 
 ## Procedure
 
@@ -66,8 +65,17 @@ with observed inputs. Ask at most one concise question if it exits 1.
    - Antigravity: `references/antigravity.md`
 3. Follow that adapter: `init`, parallel isolated workers, `anonymize`,
    `judge-packet`, cold comparative judges, and `unblind-score`.
-4. For generalizable improvements, tighten prose first, add a regression test,
-   and run `edit-gate`; reject failures.
-5. On chained stages, pass `chain-advance`'s promoted artifact via
-   `--context-file` to the next `init` without judge commentary. Hand off the
-   pilot draft to `reviewing-improvement-effects` after execution.
+4. When a comparison finds actionable feedback for any participating skill
+   (including `sparring-skills`), tighten prose first, add a regression check,
+   run `edit-gate`, and run `publish-feedback` to resolve the owning repo and
+   check open PRs/issues:
+   - Ready edit passing `edit-gate`: include the publication-safe motivating
+     artifact difference and regression check; open a PR or link an existing
+     matching PR when authorized, or ask once for that specific PR.
+   - Needs another experiment: state what evidence is missing and open or link
+     a tracking issue when authorized (or ask once).
+   - No actionable finding: finish without creating paperwork.
+5. End with a terminal summary giving any PR or issue link and who acts next.
+   On chained stages, pass `chain-advance`'s promoted artifact via
+   `--context-file` to the next `init` without judge commentary, and hand off
+   the pilot draft to `reviewing-improvement-effects` after execution.

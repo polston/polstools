@@ -57,7 +57,15 @@
     "approval_boundary": {
       "stage_edits_outside_repo": true,
       "single_consolidated_prompt": true,
+      "separate_skill_publication_approval": true,
       "pause_before": ["mutate_p_repo", "git_push", "execute_winning_goal"],
+      "application_goal_pause_before": ["execute_winning_goal"],
+      "skill_publication_pause_before": [
+        "mutate_p_repo",
+        "git_push",
+        "open_skill_pr",
+        "open_skill_issue"
+      ],
       "present_on_pause": [
         "unblinded_stage_verdicts",
         "staged_gated_skill_edits",
@@ -142,5 +150,20 @@
       "\\b(?:20\\d{2}-\\d{2}-\\d{2}T\\d{2}:\\d{2}|incident\\s+on\\s+20\\d{2}-\\d{2}-\\d{2})\\b",
       "\\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\b"
     ]
+  },
+  "feedback_handoff": {
+    "dispositions": ["none", "ready_edit", "needs_experiment"],
+    "include_participating_skills": true,
+    "allow_self_skill_feedback": true,
+    "require_passed_edit_gate_for_pr": true,
+    "require_artifact_diff_and_regression_for_pr": true,
+    "require_missing_evidence_for_issue": true,
+    "require_publishable_evidence": true,
+    "separate_from_application_goal_approval": true,
+    "ask_once_per_specific_pr_or_issue": true,
+    "no_paperwork_when_no_actionable_finding": true,
+    "dedup_marker_prefix": "sparring-feedback-key:",
+    "branch_prefix": "skill-feedback",
+    "terminal_summary_required_fields": ["link", "next_actor", "next_action"]
   }
 }

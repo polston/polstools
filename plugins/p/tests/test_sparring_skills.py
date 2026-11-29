@@ -1019,6 +1019,390 @@ class SparringSkillsTests(unittest.TestCase):
             for table_tok in ("plan -> goal", "goal`-only", "goal -> plan", "route_rationale"):
                 self.assertIn(table_tok, skill_text)
 
+    def test_publish_feedback_mocked_pr_reuse_approval_experiment_and_privacy(self):
+        import argparse
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location(
+            "feedback_handoff_test", SKILL_ROOT / "scripts" / "feedback_handoff.py"
+        )
+        fh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fh)
+        contract = json.loads((SKILL_ROOT / "contract-v1.json").read_text(encoding="utf-8"))
+
+        class _MockTransport(fh.PublicationTransport):
+            def __init__(self, *, prs=None, issues=None):
+                self.prs = list(prs or [])
+                self.issues = list(issues or [])
+                self.calls = []
+
+            def list_open_prs(self, repo):
+                self.calls.append(("list_open_prs", repo))
+                return list(self.prs)
+
+            def list_open_issues(self, repo):
+                self.calls.append(("list_open_issues", repo))
+                return list(self.issues)
+
+            def create_pr(self, repo, *, title, body, head, base):
+                self.calls.append(("create_pr", repo, title, head, base))
+                num = 100 + len(self.prs) + 1
+                pr = {
+                    "number": num,
+                    "title": title,
+                    "url": f"https://github.com/{repo}/pull/{num}",
+                    "headRefName": head,
+                    "body": body,
+                }
+                self.prs.append(pr)
+                return pr
+
+            def create_issue(self, repo, *, title, body):
+                self.calls.append(("create_issue", repo, title))
+                num = 200 + len(self.issues) + 1
+                issue = {
+                    "number": num,
+                    "title": title,
+                    "url": f"https://github.com/{repo}/issues/{num}",
+                    "body": body,
+                }
+                self.issues.append(issue)
+                return issue
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pass_receipt = tmp_path / "gate-pass.json"
+            pass_receipt.write_text(
+                json.dumps({"passed": True, "delta_bytes": -16, "after_bytes": 4100, "violations": []}),
+                encoding="utf-8",
+            )
+            fail_receipt = tmp_path / "gate-fail.json"
+            fail_receipt.write_text(
+                json.dumps({"passed": False, "delta_bytes": 50, "after_bytes": 4200, "violations": ["missing test"]}),
+                encoding="utf-8",
+            )
+            clean_verdict = tmp_path / "verdict-clean.json"
+            clean_verdict.write_text(
+                json.dumps({"consensus_winner": "treatment", "concrete_skill_gaps": []}),
+                encoding="utf-8",
+            )
+
+            # 1. No actionable finding -> zero paperwork and zero transport calls (explicit and verdict-inferred)
+            t_none = _MockTransport()
+            rc_none, out_none = fh.handle_publish_feedback(
+                argparse.Namespace(disposition="none"),
+                contract=contract,
+                transport=t_none,
+            )
+            self.assertEqual(0, rc_none)
+            self.assertEqual("no_action", out_none["action"])
+            self.assertIsNone(out_none["link"])
+            self.assertEqual("none", out_none["next_actor"])
+            self.assertEqual([], t_none.calls)
+
+            rc_auto_none, out_auto_none = fh.handle_publish_feedback(
+                argparse.Namespace(disposition="auto", verdict_file=clean_verdict),
+                contract=contract,
+                transport=t_none,
+            )
+            self.assertEqual(0, rc_auto_none)
+            self.assertEqual("no_action", out_auto_none["action"])
+            self.assertEqual([], t_none.calls)
+
+            # 2. Owning repo discovery: update-source.json fallback and git origin (including self-skill sparring-skills)
+            external_repo = tmp_path / "custom-skills-repo"
+            external_skill = external_repo / "skills" / "demo-skill"
+            external_skill.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(external_repo)], check=True)
+            ssh_origin = "git" + "@" + "github.com:org-demo/custom-skills.git"
+            subprocess.run(
+                ["git", "-C", str(external_repo), "remote", "add", "origin", ssh_origin],
+                check=True,
+            )
+            resolved_git = fh.resolve_owning_repo(skill_dir=external_skill, plugin_root=PLUGIN_ROOT)
+            self.assertEqual("org-demo/custom-skills", resolved_git["repo"])
+            self.assertEqual("git_origin", resolved_git["source"])
+
+            detached_plugin = tmp_path / "relocated_p"
+            (detached_plugin / "profiles").mkdir(parents=True)
+            (detached_plugin / "skills" / "sparring-skills").mkdir(parents=True)
+            (detached_plugin / "profiles" / "update-source.json").write_text(
+                json.dumps({"remote": "https://github.com/org-demo/plugin-p", "ref": "main"}),
+                encoding="utf-8",
+            )
+            resolved_profile = fh.resolve_owning_repo(
+                skill_dir=detached_plugin / "skills" / "sparring-skills",
+                plugin_root=detached_plugin,
+            )
+            self.assertEqual("org-demo/plugin-p", resolved_profile["repo"])
+            self.assertEqual("update_source_profile", resolved_profile["source"])
+
+            # 3. Ready edit without publication authority -> one clear approval request separate from goal approval
+            existing_issue = {
+                "number": 27,
+                "title": "Ground goal execution limits in real constraints",
+                "url": "https://github.com/org-demo/plugin-p/issues/27",
+                "body": "writing-goals should ground execution limits instead of inventing bounds.",
+            }
+            t_pr = _MockTransport(issues=[existing_issue])
+            base_pr_kwargs = dict(
+                disposition="ready_edit",
+                skill_name="writing-goals",
+                skill_dir=detached_plugin / "skills" / "writing-goals",
+                plugin_root=detached_plugin,
+                repo=None,
+                base_branch=None,
+                branch=None,
+                title="fix(writing-goals): ground goal execution limits in real constraints",
+                finding_summary="Treatment invented arbitrary turn limits when no operational constraint applied.",
+                feedback_key=None,
+                artifact_diff="Control omitted ungrounded bounds; treatment invented a 12-turn cap.",
+                artifact_diff_file=None,
+                regression_check="test_writing_goals.py passed (17 tests)",
+                missing_evidence=None,
+                missing_evidence_file=None,
+                edit_gate_receipt=pass_receipt,
+                patch_file=None,
+                verdict_file=None,
+            )
+            rc_unauth, out_unauth = fh.handle_publish_feedback(
+                argparse.Namespace(publish_authorized=False, **base_pr_kwargs),
+                contract=contract,
+                transport=t_pr,
+            )
+            self.assertEqual(1, rc_unauth)
+            self.assertEqual("approval_required", out_unauth["status"])
+            self.assertEqual("request_pr_approval", out_unauth["action"])
+            self.assertEqual("skill_publication", out_unauth["approval_scope"])
+            self.assertTrue(out_unauth["application_goal_approval_separate"])
+            self.assertEqual("operator", out_unauth["next_actor"])
+            self.assertEqual(0, len(t_pr.prs))
+            self.assertIn("separate from application-goal approval", out_unauth["approval_request"].lower())
+            self.assertIn("org-demo/plugin-p", out_unauth["approval_request"])
+            self.assertIn("Control omitted ungrounded bounds", out_unauth["approval_request"])
+            self.assertIn("test_writing_goals.py passed", out_unauth["approval_request"])
+
+            # 4. Authorized ready edit opens a PR with artifact diff, regression check, and related issue ref
+            rc_open, out_open = fh.handle_publish_feedback(
+                argparse.Namespace(publish_authorized=True, **base_pr_kwargs),
+                contract=contract,
+                transport=t_pr,
+            )
+            self.assertEqual(0, rc_open)
+            self.assertEqual("opened_pr", out_open["action"])
+            self.assertFalse(out_open["reused_existing"])
+            self.assertEqual("https://github.com/org-demo/plugin-p/pull/101", out_open["link"])
+            self.assertEqual("reviewer", out_open["next_actor"])
+            self.assertIn(out_open["link"], out_open["terminal_summary"])
+            self.assertIn("Next actor: reviewer", out_open["terminal_summary"])
+            self.assertIn("## Motivating artifact difference", out_open["pr_body"])
+            self.assertIn("## Regression check", out_open["pr_body"])
+            self.assertIn("Refs #27", out_open["pr_body"])
+            self.assertEqual(1, len(t_pr.prs))
+
+            # 5. Repeat run reuses the existing PR (even without --publish-authorized)
+            rc_repeat, out_repeat = fh.handle_publish_feedback(
+                argparse.Namespace(publish_authorized=False, **base_pr_kwargs),
+                contract=contract,
+                transport=t_pr,
+            )
+            self.assertEqual(0, rc_repeat)
+            self.assertEqual("linked_existing_pr", out_repeat["action"])
+            self.assertTrue(out_repeat["reused_existing"])
+            self.assertEqual("https://github.com/org-demo/plugin-p/pull/101", out_repeat["link"])
+            self.assertEqual("feedback_key", out_repeat["matched_existing"]["match_reason"])
+            self.assertEqual(1, len(t_pr.prs))
+
+            # Semantic overlap match reuses a manually opened PR that has no hidden marker
+            t_manual = _MockTransport(
+                prs=[
+                    {
+                        "number": 44,
+                        "title": "fix(sparring-skills): tighten approval boundary handoff",
+                        "url": "https://github.com/org-demo/plugin-p/pull/44",
+                        "headRefName": "manual-branch",
+                        "body": "Updates sparring-skills approval boundary handoff for staged edits.",
+                    }
+                ]
+            )
+            rc_self_reuse, out_self_reuse = fh.handle_publish_feedback(
+                argparse.Namespace(
+                    disposition="ready_edit",
+                    skill_name="sparring-skills",
+                    skill_dir=detached_plugin / "skills" / "sparring-skills",
+                    plugin_root=detached_plugin,
+                    repo=None,
+                    base_branch=None,
+                    branch=None,
+                    title="Tighten sparring-skills approval boundary handoff",
+                    finding_summary="Self-feedback on sparring-skills handoff.",
+                    feedback_key=None,
+                    artifact_diff="Treatment merged goal and PR approval into one prompt.",
+                    artifact_diff_file=None,
+                    regression_check="test_sparring_skills.py passed",
+                    missing_evidence=None,
+                    missing_evidence_file=None,
+                    edit_gate_receipt=pass_receipt,
+                    patch_file=None,
+                    verdict_file=None,
+                    publish_authorized=True,
+                ),
+                contract=contract,
+                transport=t_manual,
+            )
+            self.assertEqual(0, rc_self_reuse)
+            self.assertEqual("linked_existing_pr", out_self_reuse["action"])
+            self.assertEqual("https://github.com/org-demo/plugin-p/pull/44", out_self_reuse["link"])
+            self.assertEqual(1, len(t_manual.prs))
+
+            # 6. Needs another experiment -> requires missing evidence, asks when unauthorized, opens & reuses issue when authorized
+            t_exp = _MockTransport()
+            exp_kwargs = dict(
+                disposition="needs_experiment",
+                skill_name="writing-plans",
+                skill_dir=detached_plugin / "skills" / "writing-plans",
+                plugin_root=detached_plugin,
+                repo=None,
+                base_branch=None,
+                branch=None,
+                title="Evaluate frozen-input checks in writing-plans",
+                finding_summary="Single round showed a gap on immutable historical inputs.",
+                feedback_key=None,
+                artifact_diff="Control checked retained serialized inputs; treatment did not.",
+                artifact_diff_file=None,
+                regression_check=None,
+                missing_evidence="Need 3 repeated blinded trials across migration fixtures.",
+                missing_evidence_file=None,
+                edit_gate_receipt=None,
+                patch_file=None,
+                verdict_file=None,
+            )
+            rc_exp_ask, out_exp_ask = fh.handle_publish_feedback(
+                argparse.Namespace(publish_authorized=False, **exp_kwargs),
+                contract=contract,
+                transport=t_exp,
+            )
+            self.assertEqual(1, rc_exp_ask)
+            self.assertEqual("request_issue_approval", out_exp_ask["action"])
+            self.assertTrue(out_exp_ask["application_goal_approval_separate"])
+            self.assertEqual(0, len(t_exp.issues))
+
+            rc_exp_open, out_exp_open = fh.handle_publish_feedback(
+                argparse.Namespace(publish_authorized=True, **exp_kwargs),
+                contract=contract,
+                transport=t_exp,
+            )
+            self.assertEqual(0, rc_exp_open)
+            self.assertEqual("opened_issue", out_exp_open["action"])
+            self.assertEqual("https://github.com/org-demo/plugin-p/issues/201", out_exp_open["link"])
+            self.assertIn("Need 3 repeated blinded trials", out_exp_open["issue_body"])
+            self.assertIn(out_exp_open["link"], out_exp_open["terminal_summary"])
+
+            rc_exp_dup, out_exp_dup = fh.handle_publish_feedback(
+                argparse.Namespace(publish_authorized=True, **exp_kwargs),
+                contract=contract,
+                transport=t_exp,
+            )
+            self.assertEqual(0, rc_exp_dup)
+            self.assertEqual("linked_existing_issue", out_exp_dup["action"])
+            self.assertTrue(out_exp_dup["reused_existing"])
+            self.assertEqual(1, len(t_exp.issues))
+
+            # 7. Fail-closed edit-gate and publication privacy checks (never echo raw secret values)
+            t_blocked = _MockTransport()
+            rc_gate_fail, out_gate_fail = fh.handle_publish_feedback(
+                argparse.Namespace(
+                    publish_authorized=True,
+                    **{**base_pr_kwargs, "edit_gate_receipt": fail_receipt},
+                ),
+                contract=contract,
+                transport=t_blocked,
+            )
+            self.assertEqual(1, rc_gate_fail)
+            self.assertEqual("edit_gate_failed", out_gate_fail["status"])
+            self.assertEqual([], t_blocked.calls)
+
+            sample_home = "/" + "Users" + "/demo/private-notes"
+            sample_email = "author" + "@private.example"
+            rc_priv, out_priv = fh.handle_publish_feedback(
+                argparse.Namespace(
+                    publish_authorized=True,
+                    **{
+                        **base_pr_kwargs,
+                        "artifact_diff": f"Seen in {sample_home} reported by {sample_email}.",
+                    },
+                ),
+                contract=contract,
+                transport=t_blocked,
+            )
+            self.assertEqual(1, rc_priv)
+            self.assertEqual("evidence_not_publishable", out_priv["status"])
+            self.assertEqual([], t_blocked.calls)
+            categories = {item["category"] for item in out_priv["privacy_findings"]}
+            self.assertIn("unix_home_path", categories)
+            self.assertIn("email", categories)
+            serialized_priv = json.dumps(out_priv)
+            self.assertNotIn(sample_home, serialized_priv)
+            self.assertNotIn(sample_email, serialized_priv)
+
+            # 8. GhCliTransport command shapes via mocked subprocess runner
+            calls = []
+
+            def _fake_runner(argv, **kwargs):
+                calls.append(argv)
+                if argv[1:3] == ["pr", "list"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+                if argv[1:3] == ["pr", "create"]:
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="https://github.com/org-demo/plugin-p/pull/55\n", stderr=""
+                    )
+                if argv[1:3] == ["issue", "create"]:
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="https://github.com/org-demo/plugin-p/issues/56\n", stderr=""
+                    )
+                return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+            gh_transport = fh.GhCliTransport(runner=_fake_runner)
+            self.assertEqual([], gh_transport.list_open_prs("org-demo/plugin-p"))
+            created_pr = gh_transport.create_pr(
+                "org-demo/plugin-p", title="fix(x): y", body="body", head="skill-feedback/x/y", base="main"
+            )
+            self.assertEqual(55, created_pr["number"])
+            created_issue = gh_transport.create_issue("org-demo/plugin-p", title="track x", body="body")
+            self.assertEqual(56, created_issue["number"])
+            self.assertEqual(["gh", "pr", "list", "--repo", "org-demo/plugin-p"], calls[0][:5])
+
+            # 9. CLI help, no_action CLI invocation, contract separation, and SKILL.md cap
+            pub_help = _run_helper("publish-feedback", "--help")
+            self.assertEqual(0, pub_help.returncode, pub_help.stderr)
+            for flag in (
+                "--disposition",
+                "--publish-authorized",
+                "--artifact-diff",
+                "--regression-check",
+                "--missing-evidence",
+                "--edit-gate-receipt",
+            ):
+                self.assertIn(flag, pub_help.stdout)
+
+            cli_none = _run_helper("publish-feedback", "--disposition", "none")
+            self.assertEqual(0, cli_none.returncode, cli_none.stderr)
+            self.assertEqual("no_action", json.loads(cli_none.stdout)["action"])
+
+            self.assertTrue(contract["zero_arg_defaults"]["approval_boundary"]["separate_skill_publication_approval"])
+            self.assertTrue(contract["feedback_handoff"]["separate_from_application_goal_approval"])
+            skill_md = SKILL_ROOT / "SKILL.md"
+            skill_text = skill_md.read_text(encoding="utf-8")
+            self.assertLessEqual(skill_md.stat().st_size, 8192)
+            for phrase in (
+                "publish-feedback",
+                "separate from skill publication approval",
+                "motivating",
+                "without creating paperwork",
+            ):
+                self.assertIn(phrase, skill_text.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
