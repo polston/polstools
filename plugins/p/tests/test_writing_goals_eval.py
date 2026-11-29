@@ -138,6 +138,68 @@ class WritingGoalsEvalSuiteTests(unittest.TestCase):
         self.assertIn("invented_success_phrase", codes)
         self.assertIn("bound_as_completion", codes)
 
+    def test_grounded_bounds_only_required_when_applicable(self):
+        claude_no_bound = (
+            "EVIDENCE: `pytest tests/test_parser.py` exits 0 with 0 failed.\n"
+            "ARTIFACT: Updated `src/parser.py`.\n"
+            "CONSTRAINTS: Do not weaken existing tests.\n"
+            "PARKED: Record error, remedies tried, blocker, and exact resume check (`pytest tests/test_parser.py`).\n"
+        )
+        codex_no_bound = (
+            "## Objective\nFix parser quoting.\n"
+            "## Read first\n- `src/parser.py`\n"
+            "## Protected scope\n- Keep existing tests green.\n"
+            "## Evidence\n- `pytest tests/test_parser.py` exits 0.\n"
+            "## Execution loop\n- Validate after each change.\n"
+            "## Exits\n- Review needed: stop on ambiguous spec.\n"
+            "- Blocked: report failure, remedies, blocker, and exact resume check.\n"
+            "## Handoff\n- Report test output and diff.\n"
+        )
+        for harness, text in (("claude", claude_no_bound), ("codex", codex_no_bound)):
+            with self.subTest(harness=harness, has_applicable_bound=False):
+                ok = evaluate_goal_contract(
+                    GoalEvalScenario(
+                        scenario_id=f"{harness}_no_bound_ok",
+                        harness=harness,
+                        contract_text=text,
+                        has_applicable_bound=False,
+                    )
+                )
+                self.assertTrue(ok.passed, ok.defects)
+                self.assertEqual("complete_contract", ok.label)
+                self.assertEqual((), ok.defects)
+
+            with self.subTest(harness=harness, has_applicable_bound=True):
+                fail = evaluate_goal_contract(
+                    GoalEvalScenario(
+                        scenario_id=f"{harness}_no_bound_fail",
+                        harness=harness,
+                        contract_text=text,
+                        has_applicable_bound=True,
+                    )
+                )
+                codes = {d.code for d in fail.defects}
+                self.assertFalse(fail.passed)
+                self.assertIn("missing_bound", codes)
+                if harness == "claude":
+                    self.assertIn("missing_claude_slot_bounds", codes)
+
+        bad_bound = evaluate_goal_contract(
+            GoalEvalScenario(
+                scenario_id="bound_as_completion_even_without_applicable_flag",
+                harness="claude",
+                contract_text=(
+                    "EVIDENCE: `pytest tests/test_parser.py` exits 0.\n"
+                    "CONSTRAINTS: Keep scope bounded.\n"
+                    "PARKED: Stop on failure with resume check.\n"
+                    "BOUNDS: 10 turns; when the bound is reached, mark complete.\n"
+                ),
+                has_applicable_bound=False,
+            )
+        )
+        self.assertFalse(bad_bound.passed)
+        self.assertIn("bound_as_completion", {d.code for d in bad_bound.defects})
+
     def test_opt_in_external_provider_respects_privacy_boundary(self):
         provider = _FakeExternalProvider(label="complete_contract")
         judge = build_goal_contract_judge(provider=provider, allow_private_external=False)

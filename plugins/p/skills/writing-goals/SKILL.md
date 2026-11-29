@@ -76,7 +76,8 @@ Include only fields that control the run:
    so runnable phases proceed while gated phases park cleanly.
 4. Replace vague outcomes with countable evidence. Include execution limits only
    when supplied by the operator or grounded in a verified operational constraint.
-   State what to preserve and how to recover after failure. Keep pre-launch notes outside the
+   Ask for missing scope-changing thresholds rather than inventing them. State
+   what to preserve and how to recover after failure. Keep pre-launch notes outside the
    fenced `/goal` block while copying every operational default inside so the
    pasted block stays self-contained. A pre-launch note never hands the
    operator a step the run can take itself.

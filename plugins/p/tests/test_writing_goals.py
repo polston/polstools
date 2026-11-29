@@ -132,6 +132,7 @@ class CrossHarnessGoalGuidanceTests(unittest.TestCase):
         self.assertIn("host state", rules.lower())
         self.assertIn("flag-separator", rules.lower())
         self.assertIn("verified operational constraint", rules.lower())
+        self.assertIn("ask for missing scope-changing thresholds", rules.lower())
         self.assertNotIn("required turn or time bound", CLAUDE_ADAPTER.read_text().lower())
         self.assertIn("self-contained", rules.lower())
         self.assertIn("ephemeral", rules.lower())
