@@ -64,8 +64,10 @@ def table_keys(text):
 
 class CrossHarnessGoalGuidanceTests(unittest.TestCase):
     def test_rollback_preserves_evidence_from_failed_changes(self):
-        guidance = " ".join(SKILL.read_text(encoding="utf-8").split())
-        self.assertIn("preserve the failing diff and reproduction before rollback", guidance)
+        rules = " ".join(section(SKILL.read_text(encoding="utf-8"), "## Shared rules").lower().split())
+        for obligation in ("failed change", "failing diff", "reproduction", "before rollback"):
+            with self.subTest(obligation=obligation):
+                self.assertIn(obligation, rules)
 
     def test_standalone_goal_keeps_the_discriminating_plan_case_and_expected_result(self):
         contract = section(SKILL.read_text(encoding="utf-8"), "## Shared contract")
