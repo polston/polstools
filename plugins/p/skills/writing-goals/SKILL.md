@@ -77,14 +77,14 @@ Include only fields that control the run:
    park cleanly.
 4. Replace vague outcomes with countable evidence. Include execution limits only
    when supplied by the operator or grounded in a verified operational constraint.
-   Ask for missing scope-changing thresholds rather than inventing them. State
-   what to preserve and align rollback to commit cadence (guard rollbacks with a
-   pre-flight clean-tree/base-HEAD check; use reversible per-checkpoint commits
-   or patches for overlapping edits) with fallback triggers aligned to evidence
-   thresholds. Keep pre-launch notes outside the fenced `/goal` block while
-   copying every operational default inside so the pasted block stays
-   self-contained. A pre-launch note never hands the operator a step the run can
-   take itself.
+   Ask for missing scope-changing thresholds rather than inventing them. For a
+   failed change, preserve the failing diff and reproduction before rollback.
+   Align rollback to commit cadence with a pre-flight clean-tree/base-HEAD check.
+   Use reversible per-checkpoint commits or patches for overlapping edits, and
+   trigger fallback at the stated evidence threshold. Keep pre-launch notes
+   outside the fenced `/goal` block while copying every operational default
+   inside so the pasted block stays self-contained. A pre-launch note never
+   hands the operator a step the run can take itself.
 5. Keep terminal states (`Completed`, `Review needed`, `Blocked`, reached bound)
    mutually exclusive; a reached bound pauses rather than completes. A finding
    the plan already repairs continues under that repair; `Review needed` is for
