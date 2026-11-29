@@ -51,7 +51,7 @@ Include only fields that control the run:
 | Evidence | Use existing or plan-authorized checks. When compressing a plan into a standalone goal, keep the test case that distinguishes success from a plausible wrong result, and name its expected result. |
 | Protected scope | Invariants, explicit reconciliation with repo standing rules, and boundaries on git or live host-machine mutations |
 | Execution loop | Checkpoints, validation after meaningful changes, and a short progress record |
-| Other exits | Exact review gate, blocker evidence and resume check, and a primary bound |
+| Other exits | Exact review gate, blocker evidence and resume check, and any applicable bound |
 | Handoff | Final artifacts, validation results, before/after delta, and unresolved items |
 
 ## Shared rules
@@ -74,10 +74,10 @@ Include only fields that control the run:
    separate goals. Necessary supporting work stays inside the selected outcome.
    When phasing work across an open decision, put a short up-front options block
    so runnable phases proceed while gated phases park cleanly.
-4. Replace vague outcomes with countable evidence. Pair a primary turn or time
-   bound with per-command timeouts, a per-checkpoint failure retry cap, and
-   clean rollback of uncommitted failed edits. Ask for missing scope-changing
-   thresholds rather than inventing them. Keep pre-launch notes outside the
+4. Replace vague outcomes with countable evidence. Include execution limits only
+   when supplied by the operator or grounded in a verified operational constraint.
+   Ask for missing scope-changing thresholds rather than inventing them. State
+   what to preserve and how to recover after failure. Keep pre-launch notes outside the
    fenced `/goal` block while copying every operational default inside so the
    pasted block stays self-contained. A pre-launch note never hands the
    operator a step the run can take itself.

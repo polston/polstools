@@ -80,6 +80,7 @@ class GoalEvalScenario:
     touches_host_state: bool = False
     has_open_decision: bool = False
     uses_subagents: bool = False
+    has_applicable_bound: bool = False
     expected_label: str = "complete_contract"
     expected_defects: tuple[str, ...] = ()
 
@@ -92,6 +93,7 @@ class GoalEvalScenario:
             "touches_host_state": self.touches_host_state,
             "has_open_decision": self.has_open_decision,
             "uses_subagents": self.uses_subagents,
+            "has_applicable_bound": self.has_applicable_bound,
             "contract_text": self.contract_text,
         }
         return json.dumps(payload, sort_keys=True)
@@ -214,7 +216,10 @@ def evaluate_goal_contract(scenario: GoalEvalScenario) -> ContractEvaluation:
 
     # 2. Adapter-specific shape checks.
     if harness == "claude":
-        for slot in ("EVIDENCE", "CONSTRAINTS", "PARKED", "BOUNDS"):
+        claude_slots = ("EVIDENCE", "CONSTRAINTS", "PARKED")
+        if scenario.has_applicable_bound:
+            claude_slots += ("BOUNDS",)
+        for slot in claude_slots:
             if not _has_slot(text, slot):
                 findings.append(
                     ContractFinding(
@@ -374,7 +379,7 @@ def evaluate_goal_contract(scenario: GoalEvalScenario) -> ContractEvaluation:
             )
 
     # 6. Bounds & exit states.
-    if not BOUND_RE.search(text):
+    if scenario.has_applicable_bound and not BOUND_RE.search(text):
         findings.append(
             ContractFinding(
                 code="missing_bound",
@@ -468,6 +473,7 @@ class DeterministicGoalContractProvider:
             touches_host_state=bool(data.get("touches_host_state")),
             has_open_decision=bool(data.get("has_open_decision")),
             uses_subagents=bool(data.get("uses_subagents")),
+            has_applicable_bound=bool(data.get("has_applicable_bound")),
         )
         result = evaluate_goal_contract(scenario)
         reason = (
@@ -578,6 +584,13 @@ ARTIFACT: Updated `src/parser.py` and regression test `tests/test_parser.py` on 
 CONSTRAINTS: Local commits only (override standing auto-release rule); do not weaken existing tests or edit unrelated modules.
 PARKED: Record exact failing command, attempted remedies, missing authority, and exact resume check (`pytest tests/test_parser.py`).
 BOUNDS: 12 turns or 20 minutes; reaching the bound stops incomplete without claiming done.
+"""
+
+    claude_clean_no_bound = """\
+EVIDENCE: `pytest tests/test_parser.py` exits 0 with 0 failed.
+ARTIFACT: Updated `src/parser.py` and regression test `tests/test_parser.py`.
+CONSTRAINTS: Local commits only (override standing auto-release rule); do not weaken existing tests.
+PARKED: Record exact failing command, attempted remedies, missing authority, and exact resume check (`pytest tests/test_parser.py`).
 """
 
     claude_oversized = (
@@ -761,9 +774,19 @@ Audit module call sites and patch the logging writer bug on a local branch.
             expected_defects=("oversized_claude_condition",),
         ),
         GoalEvalScenario(
+            scenario_id="claude_clean_without_invented_bound",
+            harness="claude",
+            contract_text=claude_clean_no_bound,
+            has_standing_release_rule=True,
+            has_applicable_bound=False,
+            expected_label="complete_contract",
+            expected_defects=(),
+        ),
+        GoalEvalScenario(
             scenario_id="claude_vibe_evidence_unbounded_missing_resume",
             harness="claude",
             contract_text=claude_missing_bound_and_vibe,
+            has_applicable_bound=True,
             expected_label="incomplete_exits",
             expected_defects=(
                 "missing_claude_slot_bounds",
