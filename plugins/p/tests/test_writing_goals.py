@@ -168,6 +168,12 @@ class CrossHarnessGoalGuidanceTests(unittest.TestCase):
             "a finding the plan already repairs continues under that repair",
             "`review needed` is for a difference no plan section covers",
             "states what each result does",
+            "against repo manifests",
+            "non-`/tmp`",
+            "before merging prs",
+            "reconcile aggregate call and total wall-clock caps",
+            "per-phase live runtime rollback",
+            "stop/kill rules",
         ):
             with self.subTest(obligation=obligation):
                 self.assertIn(obligation, rules)
