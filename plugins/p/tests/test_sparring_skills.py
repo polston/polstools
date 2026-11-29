@@ -799,6 +799,226 @@ class SparringSkillsTests(unittest.TestCase):
             verdict = json.loads(scored.stdout)
             self.assertFalse(verdict["contested"])
 
+    def test_context_aware_starting_stage_routing_and_precedence(self):
+        import argparse
+        import importlib.util
+        import io
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            env = self._init_temp_git_repo(repo)
+            email = "tester" + chr(64) + "example.invalid"
+
+            def _commit_files(rel_contents: dict[str, str], msg: str):
+                for rel, body in rel_contents.items():
+                    target = repo / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(body, encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "."], env=env, check=True)
+                subprocess.run(
+                    ["git", "-C", str(repo), "-c", "user.name=tester", "-c", f"user.email={email}",
+                     "commit", "-q", "-m", msg],
+                    env=env,
+                    check=True,
+                )
+
+            def _resolve(*extra_args, expected_rc=0):
+                res = _run_helper("resolve-defaults", "--workspace-dir", str(repo), *extra_args)
+                self.assertEqual(expected_rc, res.returncode, res.stdout + res.stderr)
+                return json.loads(res.stdout) if expected_rc in (0, 1) else res.stderr
+
+            def _assert_rationale(data: dict):
+                rationale = data.get("route_rationale", "")
+                self.assertIsInstance(rationale, str)
+                self.assertTrue(rationale.strip())
+                self.assertNotIn("\n", rationale)
+
+            _commit_files(
+                {
+                    "src/parser.py": "def parse(): return 1\n",
+                    "tests/test_parser.py": "def test_parse(): assert True\n",
+                    "lib/tokens.py": "TOKENS = []\n",
+                    "docs/active-plan.md": "# Plan v1\n",
+                    "plugins/p/skills/robust-over-simple/SKILL.md": "v1\n",
+                },
+                "seed repo",
+            )
+
+            # (a) Narrow verified task -> goal-only (flag, text without false-positive unsettled, 1-src + 1-test diff)
+            d_flag = _resolve("--task-summary", "Tune parser buffer", "--acceptance-concrete")
+            self.assertEqual("narrow_verified_goal_only", d_flag["route"])
+            self.assertEqual("single", d_flag["mode"])
+            self.assertEqual(["writing-goals"], [s["skill"] for s in d_flag["steps"]])
+            _assert_rationale(d_flag)
+
+            d_text = _resolve("--task-summary", "Fix failing test for budget target")
+            self.assertEqual("narrow_verified_goal_only", d_text["route"])
+            self.assertEqual(["writing-goals"], [s["skill"] for s in d_text["steps"]])
+            self.assertNotIn("text:unsettled_finish_line", d_text["routing_signals"]["matched_signals"])
+            _assert_rationale(d_text)
+
+            (repo / "src/parser.py").write_text("def parse(): return 2\n", encoding="utf-8")
+            (repo / "tests/test_parser.py").write_text("def test_parse(): assert 2 == 2\n", encoding="utf-8")
+            d_src_test = _resolve("--task-summary", "Fix failing test in parser")
+            self.assertEqual("narrow_verified_goal_only", d_src_test["route"])
+            self.assertEqual(2, d_src_test["routing_signals"]["changed_dir_count"])
+            self.assertEqual(1, d_src_test["routing_signals"]["changed_non_test_dir_count"])
+            _assert_rationale(d_src_test)
+
+            # (b) Multi-module / open design -> plan -> goal
+            (repo / "lib/tokens.py").write_text("TOKENS = ['a']\n", encoding="utf-8")
+            d_multidir = _resolve("--task-summary", "Fix failing test in parser")
+            self.assertEqual("no_plan_yet_default_chain", d_multidir["route"])
+            self.assertEqual("chain", d_multidir["mode"])
+            self.assertEqual(["writing-plans", "writing-goals"], [s["skill"] for s in d_multidir["steps"]])
+            self.assertEqual(2, d_multidir["routing_signals"]["changed_non_test_dir_count"])
+
+            # Explicit --acceptance-concrete overrides multi-dir spread, unless --design-uncertain is also set
+            d_concrete_multi = _resolve("--task-summary", "Mechanical rename", "--acceptance-concrete")
+            self.assertEqual("narrow_verified_goal_only", d_concrete_multi["route"])
+            d_both = _resolve("--task-summary", "Mechanical rename", "--acceptance-concrete", "--design-uncertain")
+            self.assertEqual("no_plan_yet_default_chain", d_both["route"])
+
+            subprocess.run(["git", "-C", str(repo), "checkout", "--", "."], env=env, check=True)
+            d_design_flag = _resolve("--task-summary", "Fix failing test", "--design-uncertain")
+            self.assertEqual("no_plan_yet_default_chain", d_design_flag["route"])
+            d_design_text = _resolve(
+                "--task-summary", "Mechanical migration across multi-subsystem auth and billing"
+            )
+            self.assertEqual("no_plan_yet_default_chain", d_design_text["route"])
+
+            # (c) Unsettled finish line -> goal -> plan (flag, text, beating --design-uncertain, yielding to --acceptance-concrete)
+            d_unsettled_flag = _resolve("--task-summary", "Tune cache eviction", "--finish-line-unsettled")
+            self.assertEqual("unsettled_finish_line_goal_then_plan", d_unsettled_flag["route"])
+            self.assertEqual("chain", d_unsettled_flag["mode"])
+            self.assertEqual(["writing-goals", "writing-plans"], [s["skill"] for s in d_unsettled_flag["steps"]])
+            self.assertEqual("pause_for_selection", d_unsettled_flag["contested_chain_policy"])
+            _assert_rationale(d_unsettled_flag)
+
+            d_unsettled_text = _resolve(
+                "--task-summary", "Lock stopping criteria and trade-offs for cache eviction"
+            )
+            self.assertEqual("unsettled_finish_line_goal_then_plan", d_unsettled_text["route"])
+            _assert_rationale(d_unsettled_text)
+
+            d_unsettled_vs_design = _resolve(
+                "--task-summary", "Cache redesign", "--finish-line-unsettled", "--design-uncertain"
+            )
+            self.assertEqual("unsettled_finish_line_goal_then_plan", d_unsettled_vs_design["route"])
+
+            d_concrete_beats_text = _resolve(
+                "--task-summary", "Lock stopping criteria and trade-offs", "--acceptance-concrete"
+            )
+            self.assertEqual("narrow_verified_goal_only", d_concrete_beats_text["route"])
+
+            # End-to-end goal -> plan chain-advance + downstream init --stage plan --context-file
+            chain_work = tmp_path / "goal-to-plan-work"
+            promoted_goal = tmp_path / "locked-goal.md"
+            promoted_goal.write_text("# Locked Goal\nAcceptance: tests exit 0.\n", encoding="utf-8")
+            adv = _run_helper(
+                "chain-advance",
+                "--work-dir", str(chain_work),
+                "--stage", "goal",
+                "--next-stage", "plan",
+                "--selected-arm", "treatment",
+                "--promoted-artifact", str(promoted_goal),
+            )
+            self.assertEqual(0, adv.returncode, adv.stderr)
+            plan_brief = tmp_path / "plan-brief.md"
+            plan_brief.write_text("Plan implementation against the locked goal contract.\n", encoding="utf-8")
+            init_plan = _run_helper(
+                "init",
+                "--work-dir", str(chain_work),
+                "--stage", "plan",
+                "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
+                "--brief", str(plan_brief),
+                "--harness", "antigravity",
+                "--round-id", "plan-from-goal",
+                "--context-file", str(promoted_goal),
+            )
+            self.assertEqual(0, init_plan.returncode, init_plan.stderr)
+            self.assertIn("locked-goal.md", init_plan.stdout)
+
+            # (d) Explicit --start-with overrides & ambient-state precedence (P1 modified_skills, P2 modified_plans, P4 empty)
+            d_exp_plan = _resolve("--task-summary", "Fix failing test", "--start-with", "plan")
+            self.assertEqual("explicit_plan_then_goal", d_exp_plan["route"])
+            self.assertEqual(["writing-plans", "writing-goals"], [s["skill"] for s in d_exp_plan["steps"]])
+
+            d_exp_goal = _resolve("--task-summary", "Refactor parser", "--start-with", "goal")
+            self.assertEqual("explicit_goal_only", d_exp_goal["route"])
+            self.assertEqual(["writing-goals"], [s["skill"] for s in d_exp_goal["steps"]])
+
+            d_exp_gp = _resolve("--task-summary", "Refactor parser", "--start-with", "goal-plan")
+            self.assertEqual("explicit_goal_then_plan", d_exp_gp["route"])
+            self.assertEqual(["writing-goals", "writing-plans"], [s["skill"] for s in d_exp_gp["steps"]])
+
+            # Ambient single modified skill must NOT supersede explicit --start-with
+            (repo / "plugins/p/skills/robust-over-simple/SKILL.md").write_text("v2\n", encoding="utf-8")
+            for sw, expected_route in (
+                ("goal", "explicit_goal_only"),
+                ("plan", "explicit_plan_then_goal"),
+                ("goal-plan", "explicit_goal_then_plan"),
+            ):
+                with self.subTest(ambient_skill_override=sw):
+                    d_ov = _resolve("--start-with", sw)
+                    self.assertEqual(expected_route, d_ov["route"])
+            subprocess.run(["git", "-C", str(repo), "checkout", "--", "."], env=env, check=True)
+
+            # Explicit --start-with plan / goal-plan overrides inferred tracked plan in P2
+            (repo / "docs/active-plan.md").write_text("# Plan v2\n", encoding="utf-8")
+            self.assertEqual("explicit_plan_then_goal", _resolve("--start-with", "plan")["route"])
+            self.assertEqual("explicit_goal_then_plan", _resolve("--start-with", "goal-plan")["route"])
+            subprocess.run(["git", "-C", str(repo), "checkout", "--", "."], env=env, check=True)
+
+            # Zero identifiable context still exits 1 even with --start-with goal
+            d_empty = _resolve("--start-with", "goal", expected_rc=1)
+            self.assertEqual("none", d_empty["route"])
+
+            # (e) Exit-2 conflict rejections
+            _resolve("--target-skill", "writing-plans", "--start-with", "goal", expected_rc=2)
+            _resolve("--task-summary", "Task", "--acceptance-concrete", "--finish-line-unsettled", expected_rc=2)
+
+            # (f) Legacy 7-field Namespace compatibility, --help discoverability, and SKILL.md table/cap
+            spec = importlib.util.spec_from_file_location("skill_spar_legacy_ns", HELPER)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", new=buf):
+                rc_legacy = mod.cmd_resolve_defaults(
+                    argparse.Namespace(
+                        plugin_root=PLUGIN_ROOT,
+                        workspace_dir=repo,
+                        task_summary="Refactor parser",
+                        has_plan=False,
+                        plan_file=None,
+                        target_skill=None,
+                        slug="legacy",
+                    )
+                )
+            self.assertEqual(0, rc_legacy)
+            legacy_out = json.loads(buf.getvalue())
+            self.assertEqual("no_plan_yet_default_chain", legacy_out["route"])
+            _assert_rationale(legacy_out)
+
+            help_res = _run_helper("resolve-defaults", "--help")
+            self.assertEqual(0, help_res.returncode, help_res.stderr)
+            for token in (
+                "--start-with",
+                "--acceptance-concrete",
+                "--design-uncertain",
+                "--finish-line-unsettled",
+                "route_rationale",
+            ):
+                self.assertIn(token, help_res.stdout)
+
+            skill_md = SKILL_ROOT / "SKILL.md"
+            skill_text = skill_md.read_text(encoding="utf-8")
+            self.assertLessEqual(skill_md.stat().st_size, 8192)
+            for table_tok in ("plan -> goal", "goal`-only", "goal -> plan", "route_rationale"):
+                self.assertIn(table_tok, skill_text)
+
 
 if __name__ == "__main__":
     unittest.main()
