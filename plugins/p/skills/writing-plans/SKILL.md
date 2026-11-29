@@ -16,75 +16,70 @@ check exits 2 because session variables of two harnesses are set, rerun it once
 with `P_SKILL_HARNESS` set to this session's harness (`claude`, `codex`, or
 `antigravity`).
 
-Produce a route to the requested outcome that an executor can use and revise.
-A plan is not execution authority or evidence of completion. Reuse existing
-requirements, decisions and bounds. Planning alone needs no new goal or runtime
-bound. For an authorized unattended run, the available writing-goals skill owns
-the run contract; link the plan rather than duplicating that contract.
+Produce a concise route an executor can use and revise; a plan is not execution
+authority or completion proof. Reuse existing requirements, decisions, and
+bounds—planning alone needs no new goal or runtime bound. For authorized
+unattended runs, `writing-goals` owns the run contract; link the plan rather
+than duplicating it.
 
 ## Ground the route
 
-Inspect the relevant implementation, consumer, constraints and available checks.
-Distinguish observed facts, chosen design decisions and unresolved assumptions.
-Resolve accessible facts yourself. If the approach depends on an unknown, plan
-the smallest informative investigation before the dependent implementation;
-use the investigation skill for substantial uncertainty. Specify what different
-results would change. Reserve operator decision gates for consequential intent,
-taste or authority evidence cannot settle—not empirical probes—while continuing
-independent work.
+Inspect the relevant implementation, consumers, constraints, and checks.
+Distinguish observed facts, chosen decisions, and unresolved assumptions.
+Resolve accessible facts yourself; when an approach depends on an unknown, plan
+the smallest informative probe first (or use the investigation skill for deep
+uncertainty) and state what different results change. Reserve operator gates
+for intent, taste, or authority evidence cannot settle—not empirical
+probes—continuing independent work meanwhile.
 
-Work backward from acceptance to required outputs, then forward from current
-state to check feasibility. Each consequential dependency should identify the
-condition or artifact the next task consumes and how it will be established.
-Task order alone does not guarantee prerequisites hold. Audit intervening
-writes against read-only boundaries, shared state, schema changes, and
-still-used inputs.
+Work backward from acceptance to outputs, then forward from current state for
+feasibility. Name each dependency's consumed condition or artifact. Task order
+alone does not guarantee prerequisites hold—audit intervening writes against
+read-only boundaries, shared state, schema changes, and still-used inputs.
 
 ## Make the next work executable
 
-Use the project's plan location and existing tracking convention when a durable
-plan is useful. Choose the layout for this work; no fixed response format or task
-count is required. Keep enough information for the intended executor:
+Use the project's plan location and convention when a durable plan helps. Pick
+a compact layout—state each fact, file list, or invariant once rather than
+repeating it across summary, flow, and task sections:
 
-- The outcome, protected requirements and authoritative inputs.
-- Tasks with concrete deliverables, dependencies, relevant files or interfaces,
-  and checks that distinguish success from a plausible wrong result. When adding
-  a sibling with real scope ambiguity, state its non-overlap boundary ("when not
-  to use it")—skip obvious negatives—and include a compact boundary or
-  data-flow map for cross-boundary work.
-- The next ready task and whether it is authorized to run; omit repeated
-  per-task owner/status boilerplate for single-executor plans, keeping status
-  consistent with any handoff.
-- Consequential assumptions, the observation that would invalidate them, and
-  any needed rollback or recovery constraint.
+- Outcome, protected requirements, and authoritative inputs.
+- Tasks with deliverables, dependencies, files/interfaces, and checks
+  distinguishing success from plausible wrong results. State non-overlap
+  boundaries for ambiguous siblings and add a compact boundary or data-flow map
+  only for cross-boundary work.
+- Next ready task only for live backlogs; omit authorization ceremony and
+  per-task owner/status boilerplate in standalone or single-executor plans,
+  keeping status consistent with handoffs.
+- Consequential assumptions, invalidating observations, and rollback/recovery
+  constraints.
 
-Plan known work precisely; leave uncertain work behind its decision gate. Verify
-paths, APIs, CLI flags (`--help`), library defaults, runtime value sets, and
-exact-set tests before prescribing them. Mark proposed interfaces as proposed;
-keep additive derived schemas flat and reference existing raw payloads by ID
-instead of cloning blobs. Include exact values where ambiguity affects
-correctness; skip full implementations and boilerplate.
+Plan known work concretely (commit to one design per task, no unresolved
+"A or B" branches); gate uncertain work. Verify paths, APIs, CLI flags
+(`--help`), library defaults, runtime value sets, and exact-set tests before
+prescribing them. Mark proposed interfaces as proposed; keep additive derived
+schemas flat and reference raw payloads by ID instead of cloning blobs. Include
+exact values where ambiguity breaks correctness; cut full implementations,
+boilerplate, and scratchpad asides.
 
-Trace at least the consequential path through intermediate states and its
-verification. Use an existing test, dry run or isolated probe where it can check
-the claim within authority. Label unexecuted checks as planned. A mental trace
-or reviewer agreement cannot certify runtime behavior. Keep plan-writing,
-implementation, integration and later-use evidence distinct.
+Trace consequential paths through intermediate states and verification. Use
+existing tests, dry runs, or isolated probes within authority; label unexecuted
+checks as planned. A mental trace or reviewer agreement cannot certify runtime
+behavior. Keep plan-writing, implementation, integration, and later-use
+evidence distinct.
 
 ## Revise from observed state
 
-When execution changes a relevant fact, identify which tasks and checks depend
-on it. Repair that portion, preserving unaffected work and the original bound.
-Reconsider the overall approach if the change invalidates its purpose or central
-assumption. Do not silently weaken acceptance to make a revised plan pass.
+When execution changes a relevant fact, repair dependent tasks and checks while
+preserving unaffected work and the original bound. Reconsider the approach if a
+central assumption fails; never silently weaken acceptance.
 
-Also look for newly satisfied prerequisites that remove unnecessary work.
-Before deleting a task, verify that its obligations are fulfilled elsewhere and
-that no remaining consumer needs its other effects. Reconcile uncertain pending
-effects before repeating an operation. A missing result is not proof it did not run.
+Check for newly satisfied prerequisites that remove work, confirming no
+consumer still needs their other effects before deleting a task. Reconcile
+uncertain pending effects before repeating operations; a missing result is not
+proof it did not run.
 
-Record consequential changes and their evidence alongside the current plan,
-without maintaining a second backlog. If execution is already authorized, act
-on the next ready task; otherwise hand off the plan and its actual decision needs.
-When evaluating or improving this planning practice, read
+Record consequential changes and evidence alongside the plan without creating a
+second backlog. If authorized, act on the next ready task; otherwise hand off
+the plan and decision needs. When evaluating or improving this skill, read
 `references/follow-up.md`.
