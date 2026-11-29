@@ -17,6 +17,10 @@ check exits 2 because session variables of two harnesses are set, rerun it once
 with `P_SKILL_HARNESS` set to this session's harness (`claude`, `codex`, or
 `antigravity`).
 
+After activation succeeds, run `<python> <skill-root>/scripts/check_version.py`
+once before starting workers. Continue on exit 0. On a version mismatch or
+failed lookup, report the helper's message and stop before spending worker time.
+
 The canonical policy is `<skill-root>/contract-v1.json`; the deterministic
 helper is `<skill-root>/scripts/skill_spar.py`. Do not restate policy rules or
 schemas in an adapter.
