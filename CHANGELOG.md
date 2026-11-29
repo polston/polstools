@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.23.4]
+
+- fix: retain distinguishing acceptance cases in standalone goals (#22)
+
 ## [1.23.3]
 
 - fix: a goal keeps the checks, step order and repairs of the plan it is built from (#25)
