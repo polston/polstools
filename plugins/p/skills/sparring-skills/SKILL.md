@@ -79,3 +79,9 @@ with observed inputs. Ask at most one concise question if it exits 1.
    On chained stages, pass `chain-advance`'s promoted artifact via
    `--context-file` to the next `init` without judge commentary, and hand off
    the pilot draft to `reviewing-improvement-effects` after execution.
+6. For multi-revision, cross-harness, or multi-trial checkpoint replays, use
+   `skill_spar.py replay` (or `<plugin-root>/bin/retro-eval-replay`): freeze a
+   pre-draft checkpoint (`extract-checkpoint` or `demo-checkpoint`), `prepare`
+   alternatives (`default`, `installed`, `git:<ref>`, `path:<dir>`) with
+   `--trials K`, run isolated workers, then `blind`, `score-packets`, and
+   `aggregate` for per-criterion distributions and provenance.

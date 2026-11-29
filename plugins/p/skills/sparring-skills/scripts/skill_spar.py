@@ -26,6 +26,7 @@ for _p in (str(SKILL_ROOT / "scripts"), str(PLUGIN_ROOT), str(PLUGIN_ROOT / "bin
 
 import feedback_handoff
 from p_validate import parse_frontmatter
+from retro_eval import checkpoint_replay_cli
 from retro_eval.instruction_manifest import hash_instruction_source
 from retro_eval.proposal_report import _inside_repository
 
@@ -1145,6 +1146,13 @@ def cmd_publish_feedback(args, transport=None) -> int:
     return rc
 
 
+def cmd_replay(args) -> int:
+    replay_args = list(getattr(args, "replay_args", None) or [])
+    if replay_args and replay_args[0] == "--":
+        replay_args = replay_args[1:]
+    return checkpoint_replay_cli.main(replay_args or ["--help"])
+
+
 def cmd_self_check(_args) -> int:
     contract = _load_contract()
     for key in (
@@ -1157,6 +1165,7 @@ def cmd_self_check(_args) -> int:
         "judge_schema",
         "edit_gate",
         "feedback_handoff",
+        "checkpoint_replay",
     ):
         if key not in contract:
             raise ValueError(f"contract-v1.json missing required key: {key}")
@@ -1621,6 +1630,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Authorize opening a PR or issue upstream (kept separate from application-goal approval).",
     )
 
+    p_rep = sub.add_parser(
+        "replay",
+        help="Replay a frozen checkpoint across N alternatives (default, installed, git:<ref>, path:<dir>) and repeated trials.",
+        formatter_class=fmt,
+        epilog="Forwards to retro_eval.checkpoint_replay_cli (same surface as bin/retro-eval-replay).",
+    )
+    p_rep.add_argument(
+        "replay_args",
+        nargs=argparse.REMAINDER,
+        help="Arguments forwarded to checkpoint replay (e.g., demo-checkpoint, list-revisions, prepare, blind, score-packets, aggregate).",
+    )
+
     sub.add_parser("self-check", help="Run deterministic offline self-test of all sparring helper operations.", formatter_class=fmt)
 
     args = parser.parse_args(argv)
@@ -1633,6 +1654,7 @@ def main(argv: list[str] | None = None) -> int:
         "edit-gate": cmd_edit_gate,
         "chain-advance": cmd_chain_advance,
         "publish-feedback": cmd_publish_feedback,
+        "replay": cmd_replay,
         "self-check": cmd_self_check,
     }
     try:
