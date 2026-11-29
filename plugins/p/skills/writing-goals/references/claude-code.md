@@ -23,7 +23,7 @@ order and omit only a slot with nothing material to say:
 | ARTIFACT | What exists where when done |
 | CONSTRAINTS | What must remain true; block weakened tests and reduced scope |
 | PARKED | Exact failure, attempted remedies, blocker, and resume check |
-| BOUNDS | Required turn or time bound; add a stall cap when progress is countable |
+| BOUNDS | Include applicable operator or operational limits and their source |
 
 Copy decisive command summaries or exit statuses into the condition instead of
 relying on the evaluator to inspect a referenced file. A written plan supplies

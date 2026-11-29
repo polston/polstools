@@ -34,7 +34,7 @@ prior measurement exists):
 | CONSTRAINTS & AUTHORITY | Invariants, explicit reconciliation with repo standing rules (affirm or override auto-push/auto-release per phase), and safety boundaries for both git and live host state outside git. |
 | EVIDENCE | Deterministic verification commands (tests, linters, types) and the exact exit status or output required. Exclude setup mutations; run commit-dependent gates (privacy scans, base-diff validators) after committing. |
 | EXECUTION LOOP | Checkpoints, validation after meaningful changes, short progress tracking, and background-task and subagent hygiene before exit (zero lingering tasks or idle/recycled subagents). |
-| EXITS | Distinct stop conditions: `Review needed` (operator choice required), `PARKED` (exact failure, attempted remedies, missing authority/state, resume check), and `BOUNDS` (primary turn/time cap; reaching it stops without claiming completion). |
+| EXITS | Distinct stop conditions: `Review needed` (operator choice required), `PARKED` (exact failure, attempted remedies, missing authority/state, resume check), and `BOUNDS` when an operator or operational limit applies. |
 | HANDOFF | Final artifacts, validation results, before/after delta, and unresolved items. |
 
 ### Grounding and Execution Rules
