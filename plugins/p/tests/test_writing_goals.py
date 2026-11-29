@@ -138,6 +138,18 @@ class CrossHarnessGoalGuidanceTests(unittest.TestCase):
         self.assertIn("ephemeral", rules.lower())
         self.assertIn("exit code", rules.lower())
         self.assertIn("compile/lint", rules.lower())
+        self.assertIn("audit inherited", rules.lower())
+        self.assertIn("isolate tests", rules.lower())
+        self.assertIn("pre-flight", rules.lower())
+        self.assertIn("overlapping", rules.lower())
+        self.assertIn("untracked", rules.lower())
+        self.assertIn("'--'", rules.lower())
+        self.assertIn("stale outputs", rules.lower())
+        self.assertIn("keep setup mutations in the loop", " ".join(rules.lower().split()))
+        self.assertIn("pre-launch notes outside", " ".join(rules.lower().split()))
+        self.assertNotIn("=(?!=)", rules)
+        self.assertNotIn("per-command timeouts", rules.lower())
+        self.assertNotIn("per-checkpoint failure retry cap", rules.lower())
 
     def test_shared_rules_keep_a_plans_checks_order_and_repairs(self):
         text = SKILL.read_text(encoding="utf-8")
