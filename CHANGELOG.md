@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.24.0]
+
+- feat: verify the published plugin version before sparring (#28)
+
 ## [1.23.4]
 
 - fix: retain distinguishing acceptance cases in standalone goals (#22)
