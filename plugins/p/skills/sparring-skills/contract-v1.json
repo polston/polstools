@@ -165,5 +165,15 @@
     "dedup_marker_prefix": "sparring-feedback-key:",
     "branch_prefix": "skill-feedback",
     "terminal_summary_required_fields": ["link", "next_actor", "next_action"]
+  },
+  "checkpoint_replay": {
+    "default_alternatives": ["default", "installed"],
+    "supported_alternative_kinds": ["default", "installed", "git", "path"],
+    "workflow_modes": ["isolated_stage", "end_to_end_chain"],
+    "comparison_modes": ["prompt_or_skill_only", "cross_harness_config"],
+    "measurement_scope": "draft_quality",
+    "allow_ties": true,
+    "require_external_private_checkpoints": true,
+    "surface_installed_source_drift": true
   }
 }
