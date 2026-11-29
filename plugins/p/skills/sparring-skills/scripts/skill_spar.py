@@ -20,10 +20,11 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_ROOT = Path(__file__).resolve().parents[3]
 CONTRACT_PATH = SKILL_ROOT / "contract-v1.json"
 
-for _p in (str(PLUGIN_ROOT), str(PLUGIN_ROOT / "bin")):
+for _p in (str(SKILL_ROOT / "scripts"), str(PLUGIN_ROOT), str(PLUGIN_ROOT / "bin")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import feedback_handoff
 from p_validate import parse_frontmatter
 from retro_eval.instruction_manifest import hash_instruction_source
 from retro_eval.proposal_report import _inside_repository
@@ -1133,6 +1134,17 @@ def cmd_chain_advance(args) -> int:
     return 0
 
 
+def cmd_publish_feedback(args, transport=None) -> int:
+    contract = _load_contract()
+    rc, payload = feedback_handoff.handle_publish_feedback(
+        args,
+        contract=contract,
+        transport=transport,
+    )
+    print(json.dumps(payload, indent=2))
+    return rc
+
+
 def cmd_self_check(_args) -> int:
     contract = _load_contract()
     for key in (
@@ -1144,6 +1156,7 @@ def cmd_self_check(_args) -> int:
         "blinding_leak_patterns",
         "judge_schema",
         "edit_gate",
+        "feedback_handoff",
     ):
         if key not in contract:
             raise ValueError(f"contract-v1.json missing required key: {key}")
@@ -1332,6 +1345,97 @@ def cmd_self_check(_args) -> int:
         )
         if rc_over != 1:
             raise ValueError("self-check edit-gate failed to reject oversized auxiliary markdown")
+
+        # Verify publish-feedback offline with an in-memory transport (no network)
+        class _SelfCheckTransport(feedback_handoff.PublicationTransport):
+            def __init__(self):
+                self.prs = []
+                self.issues = []
+
+            def list_open_prs(self, repo):
+                return list(self.prs)
+
+            def list_open_issues(self, repo):
+                return list(self.issues)
+
+            def create_pr(self, repo, *, title, body, head, base):
+                pr = {
+                    "number": 100 + len(self.prs) + 1,
+                    "title": title,
+                    "url": f"https://github.com/{repo}/pull/{100 + len(self.prs) + 1}",
+                    "headRefName": head,
+                    "body": body,
+                }
+                self.prs.append(pr)
+                return pr
+
+            def create_issue(self, repo, *, title, body):
+                issue = {
+                    "number": 200 + len(self.issues) + 1,
+                    "title": title,
+                    "url": f"https://github.com/{repo}/issues/{200 + len(self.issues) + 1}",
+                    "body": body,
+                }
+                self.issues.append(issue)
+                return issue
+
+        transport = _SelfCheckTransport()
+        receipt_path = tmp_path / "edit-gate-pass.json"
+        receipt_path.write_text(
+            json.dumps({"passed": True, "delta_bytes": -12, "after_bytes": 3200, "violations": []}),
+            encoding="utf-8",
+        )
+        rc_none, out_none = feedback_handoff.handle_publish_feedback(
+            argparse.Namespace(disposition="none"),
+            contract=contract,
+            transport=transport,
+        )
+        if rc_none != 0 or out_none["action"] != "no_action":
+            raise ValueError(f"self-check publish-feedback no_action failed: {out_none}")
+
+        base_pr_ns = dict(
+            disposition="ready_edit",
+            skill_name="writing-goals",
+            skill_dir=PLUGIN_ROOT / "skills" / "writing-goals",
+            plugin_root=PLUGIN_ROOT,
+            repo="owner/demo-skills",
+            base_branch="main",
+            branch=None,
+            title="fix(writing-goals): preserve failed evidence before rollback",
+            finding_summary="Treatment omitted failing diff capture before rollback.",
+            feedback_key=None,
+            artifact_diff="Control captured diff before rollback; treatment discarded uncommitted failure state.",
+            artifact_diff_file=None,
+            regression_check="unittest test_writing_goals.py passed (17 tests)",
+            missing_evidence=None,
+            missing_evidence_file=None,
+            edit_gate_receipt=receipt_path,
+            patch_file=None,
+            verdict_file=None,
+        )
+        rc_ask, out_ask = feedback_handoff.handle_publish_feedback(
+            argparse.Namespace(publish_authorized=False, **base_pr_ns),
+            contract=contract,
+            transport=transport,
+        )
+        if rc_ask != 1 or out_ask["action"] != "request_pr_approval" or not out_ask.get("application_goal_approval_separate"):
+            raise ValueError(f"self-check publish-feedback approval gate failed: {out_ask}")
+
+        rc_open, out_open = feedback_handoff.handle_publish_feedback(
+            argparse.Namespace(publish_authorized=True, **base_pr_ns),
+            contract=contract,
+            transport=transport,
+        )
+        if rc_open != 0 or out_open["action"] != "opened_pr" or not out_open.get("link"):
+            raise ValueError(f"self-check publish-feedback open PR failed: {out_open}")
+
+        rc_dup, out_dup = feedback_handoff.handle_publish_feedback(
+            argparse.Namespace(publish_authorized=True, **base_pr_ns),
+            contract=contract,
+            transport=transport,
+        )
+        if rc_dup != 0 or out_dup["action"] != "linked_existing_pr" or len(transport.prs) != 1:
+            raise ValueError(f"self-check publish-feedback reuse failed: {out_dup}")
     return 0
 
 
@@ -1349,6 +1453,7 @@ def main(argv: list[str] | None = None) -> int:
             "  4. judge-packet --round-dir <tmp>/<round> [--judges 2] [--inline] [--context-file <path>]\n"
             "  5. unblind-score --round-dir <tmp>/<round> --responses-file <responses.json>\n"
             "  6. chain-advance --work-dir <tmp> --stage plan --next-stage goal --selected-arm <arm> --promoted-artifact <path>\n"
+            "  7. publish-feedback --disposition ready_edit|needs_experiment|none --skill-name <skill> ...\n"
         ),
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1477,6 +1582,45 @@ def main(argv: list[str] | None = None) -> int:
     p_ch.add_argument("--promoted-artifact", type=Path, required=True, help="Path to promoted artifact file.")
     p_ch.add_argument("--proposal-id", help="Optional custom proposal identity for pilot-handoff.")
 
+    p_pub = sub.add_parser(
+        "publish-feedback",
+        help="Carry actionable sparring feedback to an owning-repo PR, existing link, issue, or single approval request.",
+        formatter_class=fmt,
+        epilog=(
+            "Exit 0: no_action, opened_pr, linked_existing_pr, opened_issue, or linked_existing_issue.\n"
+            "Exit 1: approval_required (skill_publication, separate from application-goal approval), edit_gate_failed, or evidence_not_publishable.\n"
+            "Exit 2: invalid arguments, unresolved owning repo, or transport error."
+        ),
+    )
+    p_pub.add_argument(
+        "--disposition",
+        choices=("auto", "none", "ready_edit", "needs_experiment"),
+        default="auto",
+        help="Feedback outcome: auto (infer), none (no paperwork), ready_edit (PR path), or needs_experiment (issue path).",
+    )
+    p_pub.add_argument("--skill-name", help="Participating skill receiving feedback (including sparring-skills).")
+    p_pub.add_argument("--skill-dir", type=Path, help="Path to the participating skill directory (used to infer skill name and owning repo).")
+    p_pub.add_argument("--plugin-root", type=Path, help="Plugin root containing profiles/update-source.json.")
+    p_pub.add_argument("--repo", help="Explicit owning GitHub repo (owner/repo or URL).")
+    p_pub.add_argument("--base-branch", help="Target base branch for PR creation (default: repo default branch).")
+    p_pub.add_argument("--branch", help="Head branch name for PR creation (default: skill-feedback/<skill>/<slug>).")
+    p_pub.add_argument("--title", help="PR or issue title describing the generalizable skill change.")
+    p_pub.add_argument("--finding-summary", help="Concise summary of the sparring finding.")
+    p_pub.add_argument("--feedback-key", help="Optional stable deduplication key.")
+    p_pub.add_argument("--artifact-diff", help="Publication-safe summary of the motivating artifact difference.")
+    p_pub.add_argument("--artifact-diff-file", type=Path, help="File containing the motivating artifact difference.")
+    p_pub.add_argument("--regression-check", help="Regression test/check command and observed result.")
+    p_pub.add_argument("--missing-evidence", help="What follow-up evidence is missing (required for needs_experiment).")
+    p_pub.add_argument("--missing-evidence-file", type=Path, help="File describing missing follow-up evidence.")
+    p_pub.add_argument("--edit-gate-receipt", type=Path, help="JSON output from edit-gate (must have passed=true for ready_edit).")
+    p_pub.add_argument("--patch-file", type=Path, help="Optional staged patch file scanned for publication privacy.")
+    p_pub.add_argument("--verdict-file", type=Path, help="Optional verdict.json for auto disposition inference.")
+    p_pub.add_argument(
+        "--publish-authorized",
+        action="store_true",
+        help="Authorize opening a PR or issue upstream (kept separate from application-goal approval).",
+    )
+
     sub.add_parser("self-check", help="Run deterministic offline self-test of all sparring helper operations.", formatter_class=fmt)
 
     args = parser.parse_args(argv)
@@ -1488,11 +1632,12 @@ def main(argv: list[str] | None = None) -> int:
         "unblind-score": cmd_unblind_score,
         "edit-gate": cmd_edit_gate,
         "chain-advance": cmd_chain_advance,
+        "publish-feedback": cmd_publish_feedback,
         "self-check": cmd_self_check,
     }
     try:
         return dispatch[args.cmd](args)
-    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
