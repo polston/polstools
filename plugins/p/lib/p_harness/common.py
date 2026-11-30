@@ -41,6 +41,13 @@ def run_utf8(argv, **kwargs):
     return completed
 
 
+def _is_file(path):
+    try:
+        return Path(path).is_file()
+    except OSError:
+        return False
+
+
 def find_executable(name, prefix, extra_candidates=()):
     """Locate a harness executable.
 
@@ -51,15 +58,15 @@ def find_executable(name, prefix, extra_candidates=()):
     override = os.environ.get(prefix + name.upper())
     if override:
         candidate = Path(override)
-        return str(candidate) if candidate.is_file() else None
+        return str(candidate) if _is_file(candidate) else None
     found = shutil.which(name)
     if found:
         return found
     if os.name != "nt":
         candidate = Path.home() / ".local" / "bin" / name
-        if candidate.is_file():
+        if _is_file(candidate):
             return str(candidate)
-    return next((str(path) for path in map(Path, extra_candidates) if path.is_file()), None)
+    return next((str(path) for path in map(Path, extra_candidates) if _is_file(path)), None)
 
 
 def tree_digest(root):

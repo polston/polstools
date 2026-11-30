@@ -177,7 +177,10 @@ def _complete_snapshot(snapshots, remote, ref, commit, run):
         if leftover.exists():
             _rmtree(leftover)
     try:
-        done = _git(run, ["clone", "--quiet", "--depth", "1", "--branch", ref, remote, str(staging)])
+        done = _git(run, [
+            "-c", "core.autocrlf=false",
+            "clone", "--quiet", "--depth", "1", "--branch", ref, remote, str(staging),
+        ])
         if done.returncode != 0:
             raise SourceError("the remote %s could not be copied at %s" % (shown_remote(remote), ref))
         head = _git(run, ["-C", str(staging), "rev-parse", "HEAD"])

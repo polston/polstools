@@ -38,6 +38,17 @@ DISCOVER = registry.discover  # adapter finder; tests substitute fixtures
 PLUGIN_ID = "p@polstools"
 
 
+class _ManifestError(Exception):
+    """Raised when this plugin's own package manifest cannot be read."""
+
+
+def _is_dir(path):
+    try:
+        return Path(path).is_dir()
+    except OSError:
+        return False
+
+
 def _manifest_version(plugin_root=PLUGIN_ROOT):
     path = Path(plugin_root) / ".claude-plugin" / "plugin.json"
     with path.open(encoding="utf-8") as handle:
@@ -236,7 +247,7 @@ def content_checks(roots, repo_root=None, labels=None):
                     % (label, len(diff), _sample(diff))
                     if diff else "%s installed files match the --repo-root checkout" % label
                 ),
-                "Bump the version in the checkout, then run p's `p-update` guard." if diff else "",
+                "Run p's `p-update` guard (with `--source` and `--ref` for a local branch), or check for uncommitted or line-ending differences in the checkout." if diff else "",
             ))
         return checks
     checks = []
@@ -254,7 +265,7 @@ def content_checks(roots, repo_root=None, labels=None):
                     "cross_harness.content", "FAIL",
                     "%s and %s both report p %s but differ in %d files: %s"
                     % (_name(labels, first), _name(labels, second), v1, len(diff), _sample(diff)),
-                    "Bump the plugin version for any content change, then run p's `p-update` guard.",
+                    "Run p's `p-update` guard to reinstall from one obtained copy, then start new sessions.",
                 ))
     if not compared:
         return [Check(
@@ -362,7 +373,10 @@ def render(checks, expected_version):
 
 
 def collect(repo_root=None):
-    self_version = _manifest_version()
+    try:
+        self_version = _manifest_version()
+    except (OSError, ValueError, json.JSONDecodeError, UnicodeError) as exc:
+        raise _ManifestError() from exc
     override_version = marketplace_version(repo_root) if repo_root else None
     if repo_root and not override_version:
         return self_version, [Check(
@@ -379,7 +393,15 @@ def collect(repo_root=None):
     for adapter in adapters:
         harness = adapter.name
         harness_label = labels[harness]
-        executable = adapter.locate(ctx)
+        try:
+            executable = adapter.locate(ctx)
+        except OSError:
+            checks.append(Check(
+                harness + ".cli", "ERROR",
+                "%s CLI location could not be checked" % harness_label,
+            ))
+            installed_by_harness[harness] = []
+            continue
         if not executable:
             checks.append(Check(
                 harness + ".cli", "SKIP",
@@ -407,7 +429,7 @@ def collect(repo_root=None):
         installed_by_harness[harness] = installed
         if len(installed) == 1 and installed[0].get("enabled"):
             root = installed[0].get("root")
-            if root and not Path(root).is_dir():
+            if root and not _is_dir(root):
                 checks.append(Check(
                     harness + ".content", "FAIL",
                     "%s installed copy of p %s is missing or unreadable, so its files were not checked"
@@ -452,7 +474,7 @@ def collect(repo_root=None):
     roots = {
         harness: (items[0].get("version"), items[0].get("root"))
         for harness, items in installed_by_harness.items()
-        if len(items) == 1 and items[0].get("root") and Path(items[0]["root"]).is_dir()
+        if len(items) == 1 and items[0].get("root") and _is_dir(items[0]["root"])
     }
     if roots:
         checks.extend(content_checks(roots, repo_root, labels))
@@ -472,8 +494,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         expected, checks = collect(args.repo_root)
-    except (OSError, ValueError, json.JSONDecodeError):
+    except _ManifestError:
         print("p doctor: package manifest cannot be read", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, registry.RegistryError):
+        print("p doctor: diagnostic failed unexpectedly", file=sys.stderr)
         return 2
     code = exit_code(checks)
     if args.json:

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
@@ -152,6 +153,33 @@ class ProcessTests(unittest.TestCase):
                     common.find_executable("nosuch_tool", "P_TESTFIND_", [extra]))
                 self.assertIsNone(
                     common.find_executable("nosuch_tool", "P_TESTFIND_", [Path(tmp) / "no"]))
+            finally:
+                os.environ.clear()
+                os.environ.update(old)
+
+    def test_find_executable_skips_unreadable_candidates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked = Path(tmp) / "blocked-tool"
+            readable = Path(tmp) / "readable-tool"
+            readable.write_text("", encoding="utf-8")
+            real_is_file = Path.is_file
+
+            def guarded_is_file(self_path):
+                if self_path == blocked:
+                    raise PermissionError("access denied")
+                return real_is_file(self_path)
+
+            old = dict(os.environ)
+            try:
+                os.environ.pop("P_TESTFIND_NOSUCH_TOOL", None)
+                with mock.patch.object(Path, "is_file", guarded_is_file):
+                    self.assertEqual(
+                        str(readable),
+                        common.find_executable("nosuch_tool", "P_TESTFIND_", [blocked, readable]),
+                    )
+                    self.assertIsNone(
+                        common.find_executable("nosuch_tool", "P_TESTFIND_", [blocked]),
+                    )
             finally:
                 os.environ.clear()
                 os.environ.update(old)

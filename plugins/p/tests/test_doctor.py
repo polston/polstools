@@ -1,13 +1,14 @@
 import importlib.machinery
 import importlib.util
+import io
 import json
 from pathlib import Path
-import importlib.machinery
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
@@ -587,6 +588,110 @@ class ContentAndConfigTests(unittest.TestCase):
             checks = self.doctor.python_checks(roots)
         found = {check.key: check.status for check in checks}
         self.assertEqual({"claude.python": "PASS", "codex.python": "FAIL"}, found)
+
+    def test_content_drift_fix_hints_do_not_prescribe_manual_version_bumps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = write_plugin(Path(tmp) / "first", "2.0.0", {"bin/tool": "a"})
+            second = write_plugin(Path(tmp) / "second", "2.0.0", {"bin/tool": "b"})
+            repo = Path(tmp) / "repo"
+            write_plugin(repo / "plugins" / "p", "2.0.0", {"bin/tool": "c"})
+            cross = self.doctor.content_checks({"claude": ("2.0.0", first), "codex": ("2.0.0", second)})
+            checkout = self.doctor.content_checks({"claude": ("2.0.0", first)}, repo_root=repo)
+            for check in cross + checkout:
+                self.assertEqual("FAIL", check.status)
+                self.assertNotIn("Bump the", check.fix)
+                self.assertIn("p-update", check.fix)
+
+    def test_gitattributes_enforces_lf_for_python_sources(self):
+        attrs = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("*.py text eol=lf", attrs)
+        self.assertIn("plugins/*/bin/* text eol=lf", attrs)
+
+
+class DoctorErrorScopingTests(unittest.TestCase):
+    def setUp(self):
+        self.doctor = load_doctor()
+
+    def test_locate_oserror_records_cli_error_without_aborting_other_harnesses(self):
+        class BrokenLocate(base.HarnessAdapter):
+            name = "broken"
+            label = "Broken"
+            doctor_order = 5
+
+            def locate(self, ctx):
+                raise PermissionError("access denied")
+
+        class AbsentHarness(base.HarnessAdapter):
+            name = "other"
+            label = "Other"
+            doctor_order = 10
+
+            def locate(self, ctx):
+                return None
+
+        self.doctor.DISCOVER = lambda: [BrokenLocate(), AbsentHarness()]
+        self.doctor.statusline_checks = lambda *a, **k: []
+        self.doctor.activation_checks = lambda *a, **k: []
+        _, checks = self.doctor.collect()
+        found = {check.key: check for check in checks}
+        self.assertEqual("ERROR", found["broken.cli"].status)
+        self.assertEqual("SKIP", found["other.cli"].status)
+        self.assertEqual(2, self.doctor.exit_code(checks))
+
+    def test_unreadable_installed_root_is_reported_as_missing_or_unreadable(self):
+        class LockedRootAdapter(base.HarnessAdapter):
+            name = "locked"
+            label = "Locked"
+            doctor_order = 5
+
+            def locate(self, ctx):
+                return "locked-exe"
+
+            def plugins(self, ctx, exe):
+                return [{
+                    "id": "p@polstools",
+                    "version": self_version,
+                    "enabled": True,
+                    "root": "unreadable-root",
+                    "scope": "user",
+                }]
+
+            def expected_version(self, ctx, exe):
+                return self_version
+
+        self_version = self.doctor._manifest_version()
+        self.doctor.DISCOVER = lambda: [LockedRootAdapter()]
+        self.doctor.statusline_checks = lambda *a, **k: []
+        self.doctor.activation_checks = lambda *a, **k: []
+        self.doctor.python_checks = lambda *a, **k: []
+        real_is_dir = Path.is_dir
+
+        def guarded_is_dir(self_path):
+            if str(self_path) == "unreadable-root":
+                raise PermissionError("access denied")
+            return real_is_dir(self_path)
+
+        with mock.patch.object(Path, "is_dir", guarded_is_dir):
+            _, checks = self.doctor.collect()
+        found = {check.key: check for check in checks}
+        self.assertEqual("FAIL", found["locked.content"].status)
+        self.assertIn("missing or unreadable", found["locked.content"].summary)
+
+    def test_main_only_blames_manifest_when_manifest_read_fails(self):
+        err = io.StringIO()
+        with mock.patch.object(self.doctor, "_manifest_version", side_effect=OSError("bad")), \
+                mock.patch.object(sys, "stderr", err):
+            code = self.doctor.main([])
+        self.assertEqual(2, code)
+        self.assertIn("package manifest cannot be read", err.getvalue())
+
+        err = io.StringIO()
+        with mock.patch.object(self.doctor, "DISCOVER", side_effect=PermissionError("elsewhere")), \
+                mock.patch.object(sys, "stderr", err):
+            code = self.doctor.main([])
+        self.assertEqual(2, code)
+        self.assertNotIn("package manifest cannot be read", err.getvalue())
+        self.assertIn("diagnostic failed unexpectedly", err.getvalue())
 
 
 if __name__ == "__main__":
