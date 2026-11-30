@@ -3,6 +3,13 @@
 # any host that enables the plugin.
 plugins/*/bin/* text eol=lf
 
-# Skills and manifests are read by tooling on every platform; keep them stable.
+# Text files in the plugin and repo are read and hashed across platforms; keep them LF.
 *.md text eol=lf
 *.json text eol=lf
+*.py text eol=lf
+*.txt text eol=lf
+*.html text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.ps1 text eol=lf
+*.yml text eol=lf

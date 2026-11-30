@@ -142,6 +142,7 @@ class ObtainTests(SourceTestCase):
     def test_second_obtain_makes_no_clone(self):
         first = self.obtain()
         self.assertEqual(len(self.rec.clones()), 1)
+        self.assertIn("core.autocrlf=false", self.rec.clones()[0])
         second = self.obtain()
         self.assertEqual(len(self.rec.clones()), 1)
         self.assertEqual(first, second)
