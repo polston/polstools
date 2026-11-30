@@ -143,6 +143,8 @@ class CrossHarnessGoalGuidanceTests(unittest.TestCase):
         self.assertIn("self-contained", rules.lower())
         self.assertIn("ephemeral", rules.lower())
         self.assertIn("exit code", rules.lower())
+        self.assertIn("absence greps", " ".join(rules.lower().split()))
+        self.assertNotIn("negated greps", " ".join(rules.lower().split()))
         self.assertIn("compile/lint", rules.lower())
         self.assertIn("audit inherited", rules.lower())
         self.assertIn("isolate tests", rules.lower())
