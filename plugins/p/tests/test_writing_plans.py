@@ -20,6 +20,9 @@ class WritingPlansGuidanceTests(unittest.TestCase):
             "local fixtures for offline edits",
             "separate historical rescue from fresh normal-operation checks",
             "do not add meta-disclaimers about plan authority",
+            "audit new feature defaults across execution modes",
+            "guard ordering (apply offsets before safety clips)",
+            "confirming each check enables the feature it tests",
         ):
             with self.subTest(required=required):
                 self.assertIn(required, text)
