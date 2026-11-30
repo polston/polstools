@@ -225,6 +225,18 @@ class WritingGoalsEvalSuiteTests(unittest.TestCase):
             judge.evaluate(private_case)
         self.assertEqual(1, provider.calls)
 
+    def test_writing_goals_skill_enforces_source_reaudit_and_multi_goal_dedup(self):
+        skill_md = PLUGIN_ROOT / "skills" / "writing-goals" / "SKILL.md"
+        text = skill_md.read_text(encoding="utf-8")
+        self.assertLessEqual(len(text.encode("utf-8")), 8192)
+        self.assertIn(
+            "audit inherited steps, schemas, registries, and privacy/read surfaces",
+            text,
+        )
+        self.assertIn("Never lock a\n   rigid diff allowlist that omits required registries.", text)
+        self.assertIn("state shared baselines,", text)
+        self.assertIn("never add a separate autonomous goal for passive waiting.", text)
+
 
 if __name__ == "__main__":
     unittest.main()

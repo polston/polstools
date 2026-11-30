@@ -48,26 +48,25 @@ Include only fields and precautions controlling the run; omit inapplicable boile
 ## Shared rules
 
 1. Derive evidence/artifacts from the repo or a durable plan. Verify the plan
-   exists, audit inherited steps against protected invariants, and check
-   inherited commands against repo manifests before hard-gating them. Copy each
-   check and step order as written: never a weaker command or a reordered step
-   (a per-service rule is not met by a total). Never cite ephemeral paths in
-   `Read first`; cite durable plan sections (exact path/sections, retaining
-   finish conditions and discriminating checks without copying procedure lists),
-   or summarize non-inferable contracts concisely when no plan exists.
+   exists; audit inherited steps, schemas, registries, and privacy/read surfaces
+   against actual source and manifests before hard-gating them. Never lock a
+   rigid diff allowlist that omits required registries. Copy verified checks and
+   step order as written (a per-service rule is not met by a total). Never cite
+   ephemeral paths in `Read first`; cite durable plan sections without copying
+   procedure lists, or summarize non-inferable contracts concisely.
 2. Never invent wrappers or success phrases; establish greenfield checks first.
-   Verify CLI syntax and flag-separator (`--`, `'--'` in PowerShell),
-   syntax-check inline commands (no cross-shell vars; require exit code `1` on
-   negated greps), map invariants to recursive tracked+untracked checks (clear
-   stale outputs first), keep compile/lint checks running when live services
-   skip, place persistent worktrees in durable non-`/tmp` paths with idempotent
-   resume, keep setup mutations in the loop, self-init evidence tempdirs, route
-   post-commit artifacts to tempdirs, verify final counts/stdout, check diff
-   hygiene against pinned base SHAs before merging PRs, and run commit-dependent
-   checks only after committing.
+   Verify CLI syntax and `--` separators, syntax-check inline commands (no
+   cross-shell vars; exit `1` on negated greps), map invariants to tracked+untracked
+   checks after clearing stale outputs, keep compile/lint running when live
+   services skip, keep worktrees in non-`/tmp` paths with idempotent resume,
+   keep setup mutations in the loop, route post-commit artifacts to tempdirs,
+   check diff hygiene against pinned base SHAs before merging, and run
+   commit-dependent checks only after committing.
 3. Keep one finish line; split independent outcomes into separate goals. Put a
    short options block up front so runnable phases proceed while gated phases
-   park cleanly.
+   park cleanly. Across multi-goal contracts, state shared baselines,
+   invariants, stop thresholds, and rollback rules once and cross-reference
+   them; never add a separate autonomous goal for passive waiting.
 4. Replace vague outcomes with countable evidence. Add bounds only when
    operator-supplied or grounded in a verified operational constraint; reconcile
    aggregate call and total wall-clock caps (distinguishing task cases from
