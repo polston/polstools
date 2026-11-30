@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.27.3]
+
+- fix(doctor): enforce LF text endings and scope error handling (#41)
+
 ## [1.27.2]
 
 - fix(skills): add frozen-input checks and conditional cleanup guidance (#40)
