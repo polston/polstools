@@ -56,15 +56,16 @@ Include only fields and precautions controlling the run; omit inapplicable boile
    finish conditions and discriminating checks without copying procedure lists),
    or summarize non-inferable contracts concisely when no plan exists.
 2. Never invent wrappers or success phrases; establish greenfield checks first.
-   Verify CLI syntax and flag-separator (`--`, `'--'` in PowerShell),
-   syntax-check inline commands (no cross-shell vars; require exit code `1` on
-   negated greps), map invariants to recursive tracked+untracked checks (clear
-   stale outputs first), keep compile/lint checks running when live services
-   skip, place persistent worktrees in durable non-`/tmp` paths with idempotent
-   resume, keep setup mutations in the loop, self-init evidence tempdirs, route
-   post-commit artifacts to tempdirs, verify final counts/stdout, check diff
-   hygiene against pinned base SHAs before merging PRs, and run commit-dependent
-   checks only after committing.
+   Verify CLI syntax, required mode/viewport flags, and flag-separator (`--`,
+   `'--'` in PowerShell), syntax-check inline commands (no cross-shell vars;
+   check exit codes, requiring exit code `1` on negated greps; confirm pattern
+   checks exclude benign reads/comments), map invariants to recursive
+   tracked+untracked checks (clear stale outputs first), keep compile/lint
+   running when live services skip, place persistent worktrees in durable
+   non-`/tmp` paths with idempotent resume, keep setup mutations in the loop,
+   self-init tempdirs for evidence and post-commit outputs, verify final
+   counts/stdout, check diff hygiene against pinned base SHAs before merging
+   PRs, and run commit-dependent checks only after committing.
 3. Keep one finish line; split independent outcomes into separate goals. Put a
    short options block up front so runnable phases proceed while gated phases
    park cleanly.
@@ -72,28 +73,29 @@ Include only fields and precautions controlling the run; omit inapplicable boile
    operator-supplied or grounded in a verified operational constraint; reconcile
    aggregate call and total wall-clock caps (distinguishing task cases from
    multi-turn calls; no open-ended per-segment caps).
-   Ask for missing scope-changing thresholds rather than inventing them. For a failed change,
-   preserve the failing diff and reproduction before rollback. Align git
+   Ask for missing scope-changing thresholds rather than inventing them. For a
+   failed change, preserve the failing diff and reproduction before rollback. Align git
    rollback to commit cadence with a pre-flight clean-tree/base-HEAD check, use
    per-checkpoint commits/patches for overlapping edits, trigger fallback at the
    stated threshold, and specify per-phase live runtime rollback plus stop/kill
-   rules whenever releasing. Keep pre-launch notes outside the fenced `/goal`
-   block while copying defaults inside so it stays self-contained; it never
-   hands the operator a step the run can take itself.
+   rules on release. Keep pre-launch notes outside the fenced `/goal` block
+   while copying defaults inside so it stays self-contained; it never hands the
+   operator a step the run can take itself.
 5. Keep terminal states (`Completed`, `Review needed`, `Blocked`, reached bound)
    mutually exclusive; a reached bound pauses, not completes. A finding the plan
    already repairs continues under that repair; `Review needed` is for a
-   difference no plan section covers. Every re-check states what each result
-   does: continue, apply a named repair, or stop.
-6. A blocked exit names the failure, attempted remedies, missing authority or
+   difference no plan section covers or an exhausted repair limit. Every
+   re-check states what each result does: continue, apply a named repair
+   (bounded by an explicit attempt limit), or stop.
+6. A blocked exit names the failure, remedies tried, missing authority or
    external state, and the resume check.
 7. Preserve completed work across pauses, compaction, and handoffs; hide
    harness-internal details the operator need not act on.
 8. Reconcile standing repo rules (commit/push/release). Only when scope touches
-   live host state outside git, isolate tests from host files and verify target
-   ownership/backups before mutating or removing host binaries, configs, skills,
-   hooks, or logs; omit host-cleanup precautions when out of scope.
-9. Only when delegation fits scope, right-size subagents for cost, speed, and
-   reasoning (fast read-only scans, isolated mutating probes, deeper reasoning
-   for root-cause/architecture; skip trivial lookups) and omit subagent/teardown
+   live host state outside git, isolate tests from host files and verify
+   ownership/backups before mutating host binaries, configs, skills, hooks, or
+   logs; omit host-cleanup precautions when out of scope.
+9. Only when delegating, right-size subagents for cost, speed, and reasoning
+   (fast read-only scans, isolated mutating probes, deeper reasoning for
+   root-cause/architecture; skip trivial lookups) and omit subagent/teardown
    boilerplate otherwise. Omit harness tool names or model IDs.

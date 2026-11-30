@@ -178,6 +178,8 @@ class CrossHarnessGoalGuidanceTests(unittest.TestCase):
             "only when scope touches live host state",
             "omit host-cleanup precautions when out of scope",
             "omit subagent/teardown boilerplate otherwise",
+            "confirm pattern checks exclude benign reads/comments",
+            "explicit attempt limit",
         ):
             with self.subTest(obligation=obligation):
                 self.assertIn(obligation, rules)
