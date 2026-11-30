@@ -57,8 +57,8 @@ Include only fields and precautions controlling the run; omit inapplicable boile
    or summarize non-inferable contracts concisely when no plan exists.
 2. Never invent wrappers or success phrases; establish greenfield checks first.
    Verify CLI syntax and flag-separator (`--`, `'--'` in PowerShell),
-   syntax-check inline commands (no cross-shell vars; require exit code `1` on
-   negated greps), map invariants to recursive tracked+untracked checks (clear
+   syntax-check inline commands (no cross-shell vars; expect exit code `1` on
+   absence greps), map invariants to recursive tracked+untracked checks (clear
    stale outputs first), keep compile/lint checks running when live services
    skip, place persistent worktrees in durable non-`/tmp` paths with idempotent
    resume, keep setup mutations in the loop, self-init evidence tempdirs, route
