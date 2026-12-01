@@ -196,7 +196,7 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertTrue(verdict["contested"])
             self.assertEqual("tie", verdict["consensus_winner"])
 
-    def test_edit_gate_enforces_byte_cap_delete_first_diff_regression_and_privacy(self):
+    def test_edit_gate_enforces_byte_cap_delete_first_scope_and_privacy(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             before = tmp_path / "before"
@@ -207,44 +207,93 @@ class SparringSkillsTests(unittest.TestCase):
             (before / "SKILL.md").write_text(base_text, encoding="utf-8")
             (after / "SKILL.md").write_text(base_text + "Rule two for general validation.\n", encoding="utf-8")
 
-            # Net growth without --tightened-clause or --regression-test -> exit 1
+            # Missing --scope -> fail closed (exit 1)
+            r_no_scope = _run_helper(
+                "edit-gate",
+                "--before-skill-dir", str(before),
+                "--after-skill-dir", str(after),
+                "--tightened-clause", "Compressed redundant intro clause.",
+                "--rationale", "General validation rule.",
+            )
+            self.assertEqual(1, r_no_scope.returncode)
+            self.assertTrue(any("--scope" in v for v in json.loads(r_no_scope.stdout)["violations"]))
+
+            # --scope repo_local -> rejected for upstream skill edits (exit 1)
+            r_local_scope = _run_helper(
+                "edit-gate",
+                "--before-skill-dir", str(before),
+                "--after-skill-dir", str(after),
+                "--scope", "repo_local",
+                "--tightened-clause", "Compressed redundant intro clause.",
+                "--rationale", "Repo-specific rule.",
+            )
+            self.assertEqual(1, r_local_scope.returncode)
+            self.assertTrue(any("repo_local" in v for v in json.loads(r_local_scope.stdout)["violations"]))
+
+            # Net growth without --tightened-clause -> exit 1 (does NOT demand --regression-test)
             r_unbacked = _run_helper(
                 "edit-gate",
                 "--before-skill-dir", str(before),
                 "--after-skill-dir", str(after),
+                "--scope", "upstream_general",
                 "--rationale", "General validation rule.",
             )
             self.assertEqual(1, r_unbacked.returncode)
             v1 = json.loads(r_unbacked.stdout)["violations"]
             self.assertTrue(any("--tightened-clause" in v for v in v1))
-            self.assertTrue(any("--regression-test" in v for v in v1))
+            self.assertFalse(any("--regression-test" in v for v in v1))
 
-            # Growth WITH tightened clause + diff-verified regression test -> exit 0
-            good_diff = tmp_path / "good.diff"
-            good_diff.write_text(
-                "diff --git a/plugins/p/tests/test_demo.py b/plugins/p/tests/test_demo.py\n"
-                "+++ b/plugins/p/tests/test_demo.py\n"
-                "+def test_rule_two(): pass\n"
-                "+++ b/plugins/p/skills/demo/SKILL.md\n"
-                "+Rule two for general validation.\n",
-                encoding="utf-8",
-            )
+            # Growth WITH --scope upstream_general and --tightened-clause (NO --regression-test) -> exit 0
             r_ok = _run_helper(
                 "edit-gate",
                 "--before-skill-dir", str(before),
                 "--after-skill-dir", str(after),
-                "--diff-file", str(good_diff),
+                "--scope", "upstream_general",
                 "--tightened-clause", "Compressed redundant intro clause.",
-                "--regression-test", "plugins/p/tests/test_demo.py",
                 "--rationale", "General validation rule.",
             )
             self.assertEqual(0, r_ok.returncode, r_ok.stdout + r_ok.stderr)
+            ok_receipt = json.loads(r_ok.stdout)
+            self.assertEqual("prose", ok_receipt["change_kind"])
+            self.assertTrue(ok_receipt["markdown_changed"])
+            self.assertFalse(ok_receipt["non_markdown_changed"])
+            self.assertEqual(64, len(ok_receipt["before_sha256"]))
+            self.assertEqual(64, len(ok_receipt["after_sha256"]))
+            self.assertNotEqual(ok_receipt["before_sha256"], ok_receipt["after_sha256"])
+
+            # Script/contract-only edit emits change_kind='script_or_contract' and markdown_changed=False
+            script_after = tmp_path / "script_after"
+            (script_after / "scripts").mkdir(parents=True)
+            (script_after / "SKILL.md").write_text(base_text, encoding="utf-8")
+            (script_after / "scripts" / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+            r_script = _run_helper(
+                "edit-gate",
+                "--before-skill-dir", str(before),
+                "--after-skill-dir", str(script_after),
+                "--scope", "upstream_general",
+                "--rationale", "Helper fix.",
+            )
+            self.assertEqual(0, r_script.returncode, r_script.stdout + r_script.stderr)
+            script_receipt = json.loads(r_script.stdout)
+            self.assertEqual("script_or_contract", script_receipt["change_kind"])
+            self.assertFalse(script_receipt["markdown_changed"])
+            self.assertTrue(script_receipt["non_markdown_changed"])
+
+            # Unchanged dir emits change_kind='none'
+            r_same = _run_helper(
+                "edit-gate",
+                "--before-skill-dir", str(before),
+                "--after-skill-dir", str(before),
+                "--scope", "upstream_general",
+                "--rationale", "No-op check.",
+            )
+            self.assertEqual(0, r_same.returncode, r_same.stdout + r_same.stderr)
+            self.assertEqual("none", json.loads(r_same.stdout)["change_kind"])
 
             # Reject private home path & dated war story in diff -> exit 1
             bad_diff = tmp_path / "bad.diff"
             sample_home = "/" + "Users" + "/example/work"
             bad_diff.write_text(
-                "+++ b/plugins/p/tests/test_demo.py\n"
                 "+++ b/plugins/p/skills/demo/SKILL.md\n"
                 f"+Incident on 2026-11-26 in {sample_home}.\n",
                 encoding="utf-8",
@@ -253,9 +302,9 @@ class SparringSkillsTests(unittest.TestCase):
                 "edit-gate",
                 "--before-skill-dir", str(before),
                 "--after-skill-dir", str(after),
+                "--scope", "upstream_general",
                 "--diff-file", str(bad_diff),
                 "--tightened-clause", "Tightened.",
-                "--regression-test", "plugins/p/tests/test_demo.py",
                 "--rationale", "General rule.",
             )
             self.assertEqual(1, r_priv.returncode)
@@ -266,9 +315,8 @@ class SparringSkillsTests(unittest.TestCase):
                 "edit-gate",
                 "--before-skill-dir", str(before),
                 "--after-skill-dir", str(after),
-                "--diff-file", str(good_diff),
+                "--scope", "upstream_general",
                 "--tightened-clause", "Tightened.",
-                "--regression-test", "plugins/p/tests/test_demo.py",
                 "--rationale", "General rule.",
                 "--max-bytes", "8192",
             )
@@ -459,6 +507,7 @@ class SparringSkillsTests(unittest.TestCase):
                 "edit-gate",
                 "--before-skill-dir", str(before),
                 "--after-skill-dir", str(after),
+                "--scope", "upstream_general",
                 "--rationale", "General tightening.",
             )
             self.assertEqual(0, r_ok.returncode, r_ok.stdout + r_ok.stderr)
@@ -472,6 +521,7 @@ class SparringSkillsTests(unittest.TestCase):
                 "edit-gate",
                 "--before-skill-dir", str(before),
                 "--after-skill-dir", str(after),
+                "--scope", "upstream_general",
                 "--rationale", "General rule.",
             )
             self.assertEqual(1, r_priv.returncode)
@@ -483,6 +533,7 @@ class SparringSkillsTests(unittest.TestCase):
                 "edit-gate",
                 "--before-skill-dir", str(before),
                 "--after-skill-dir", str(after),
+                "--scope", "upstream_general",
                 "--rationale", "General rule.",
             )
             self.assertEqual(1, r_big.returncode)
@@ -1072,9 +1123,24 @@ class SparringSkillsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
+            before_sha = "1" * 64
+            after_sha = "2" * 64
             pass_receipt = tmp_path / "gate-pass.json"
             pass_receipt.write_text(
-                json.dumps({"passed": True, "delta_bytes": -16, "after_bytes": 4100, "violations": []}),
+                json.dumps(
+                    {
+                        "passed": True,
+                        "scope": "upstream_general",
+                        "change_kind": "prose",
+                        "markdown_changed": True,
+                        "non_markdown_changed": False,
+                        "before_sha256": before_sha,
+                        "after_sha256": after_sha,
+                        "delta_bytes": -16,
+                        "after_bytes": 4100,
+                        "violations": [],
+                    }
+                ),
                 encoding="utf-8",
             )
             fail_receipt = tmp_path / "gate-fail.json"
@@ -1087,6 +1153,36 @@ class SparringSkillsTests(unittest.TestCase):
                 json.dumps({"consensus_winner": "treatment", "concrete_skill_gaps": []}),
                 encoding="utf-8",
             )
+
+            def _write_eval_receipt(name: str, *, skill_name: str = "writing-goals", **overrides) -> Path:
+                body = {
+                    "schema_version": 1,
+                    "receipt_kind": "checkpoint_replay_suite",
+                    "skill_name": skill_name,
+                    "comparison_mode": "prompt_or_skill_only",
+                    "baseline_id": "base",
+                    "candidate_id": "cand",
+                    "baseline_bundle_sha256": before_sha,
+                    "candidate_bundle_sha256": after_sha,
+                    "checkpoint_count": 3,
+                    "min_trials_per_checkpoint": 2,
+                    "min_judges_per_checkpoint": 2,
+                    "improved_checkpoints": 2,
+                    "regressed_checkpoints": 0,
+                    "tied_checkpoints": 1,
+                    "deterministic_regressions": 0,
+                    "criterion_regressions": 0,
+                    "net_mean_score_delta": 0.25,
+                    "verdict": "improved",
+                }
+                body.update(overrides)
+                body["receipt_sha256"] = fh._sha256_json(body)
+                dest = tmp_path / name
+                dest.write_text(json.dumps(body), encoding="utf-8")
+                return dest
+
+            valid_eval_receipt = _write_eval_receipt("eval-goals.json", skill_name="writing-goals")
+            self_eval_receipt = _write_eval_receipt("eval-spar.json", skill_name="sparring-skills")
 
             # 1. No actionable finding -> zero paperwork and zero transport calls (explicit and verdict-inferred)
             t_none = _MockTransport()
@@ -1138,7 +1234,7 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertEqual("org-demo/plugin-p", resolved_profile["repo"])
             self.assertEqual("update_source_profile", resolved_profile["source"])
 
-            # 3. Ready edit without publication authority -> one clear approval request separate from goal approval
+            # 3. Ready edit without publication authority -> one clear approval request with plain-English card
             existing_issue = {
                 "number": 27,
                 "title": "Ground goal execution limits in real constraints",
@@ -1148,6 +1244,7 @@ class SparringSkillsTests(unittest.TestCase):
             t_pr = _MockTransport(issues=[existing_issue])
             base_pr_kwargs = dict(
                 disposition="ready_edit",
+                scope="upstream_general",
                 skill_name="writing-goals",
                 skill_dir=detached_plugin / "skills" / "writing-goals",
                 plugin_root=detached_plugin,
@@ -1156,13 +1253,17 @@ class SparringSkillsTests(unittest.TestCase):
                 branch=None,
                 title="fix(writing-goals): ground goal execution limits in real constraints",
                 finding_summary="Treatment invented arbitrary turn limits when no operational constraint applied.",
+                recommendation="Require execution limits to come from real task or harness constraints.",
+                scope_rationale="Applies across every repository that uses writing-goals.",
                 feedback_key=None,
                 artifact_diff="Control omitted ungrounded bounds; treatment invented a 12-turn cap.",
                 artifact_diff_file=None,
-                regression_check="test_writing_goals.py passed (17 tests)",
+                regression_check="test_writing_goals.py passed (8 tests)",
                 missing_evidence=None,
                 missing_evidence_file=None,
                 edit_gate_receipt=pass_receipt,
+                eval_receipt=valid_eval_receipt,
+                behavior_compare_receipt=None,
                 patch_file=None,
                 verdict_file=None,
             )
@@ -1182,8 +1283,11 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertIn("org-demo/plugin-p", out_unauth["approval_request"])
             self.assertIn("Control omitted ungrounded bounds", out_unauth["approval_request"])
             self.assertIn("test_writing_goals.py passed", out_unauth["approval_request"])
+            for card_line in ("What we recommend:", "Why it belongs here:", "Where it would go:", "What backs it up:"):
+                self.assertIn(card_line, out_unauth["recommendation_card"])
+                self.assertIn(card_line, out_unauth["approval_request"])
 
-            # 4. Authorized ready edit opens a PR with artifact diff, regression check, and related issue ref
+            # 4. Authorized ready edit opens a PR with artifact diff, eval suite summary, verification check, and related issue ref
             rc_open, out_open = fh.handle_publish_feedback(
                 argparse.Namespace(publish_authorized=True, **base_pr_kwargs),
                 contract=contract,
@@ -1197,7 +1301,8 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertIn(out_open["link"], out_open["terminal_summary"])
             self.assertIn("Next actor: reviewer", out_open["terminal_summary"])
             self.assertIn("## Motivating artifact difference", out_open["pr_body"])
-            self.assertIn("## Regression check", out_open["pr_body"])
+            self.assertIn("## Behavioral eval suite", out_open["pr_body"])
+            self.assertIn("## Verification check", out_open["pr_body"])
             self.assertIn("Refs #27", out_open["pr_body"])
             self.assertEqual(1, len(t_pr.prs))
 
@@ -1214,7 +1319,7 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertEqual("feedback_key", out_repeat["matched_existing"]["match_reason"])
             self.assertEqual(1, len(t_pr.prs))
 
-            # Semantic overlap match reuses a manually opened PR that has no hidden marker
+            # Salient title overlap match reuses a manually opened PR that has no hidden marker
             t_manual = _MockTransport(
                 prs=[
                     {
@@ -1229,6 +1334,7 @@ class SparringSkillsTests(unittest.TestCase):
             rc_self_reuse, out_self_reuse = fh.handle_publish_feedback(
                 argparse.Namespace(
                     disposition="ready_edit",
+                    scope="upstream_general",
                     skill_name="sparring-skills",
                     skill_dir=detached_plugin / "skills" / "sparring-skills",
                     plugin_root=detached_plugin,
@@ -1244,6 +1350,8 @@ class SparringSkillsTests(unittest.TestCase):
                     missing_evidence=None,
                     missing_evidence_file=None,
                     edit_gate_receipt=pass_receipt,
+                    eval_receipt=self_eval_receipt,
+                    behavior_compare_receipt=None,
                     patch_file=None,
                     verdict_file=None,
                     publish_authorized=True,
@@ -1256,10 +1364,11 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertEqual("https://github.com/org-demo/plugin-p/pull/44", out_self_reuse["link"])
             self.assertEqual(1, len(t_manual.prs))
 
-            # 6. Needs another experiment -> requires missing evidence, asks when unauthorized, opens & reuses issue when authorized
+            # 6. Needs another experiment -> requires missing evidence, asks with card when unauthorized, opens & reuses issue
             t_exp = _MockTransport()
             exp_kwargs = dict(
                 disposition="needs_experiment",
+                scope="upstream_general",
                 skill_name="writing-plans",
                 skill_dir=detached_plugin / "skills" / "writing-plans",
                 plugin_root=detached_plugin,
@@ -1275,6 +1384,8 @@ class SparringSkillsTests(unittest.TestCase):
                 missing_evidence="Need 3 repeated blinded trials across migration fixtures.",
                 missing_evidence_file=None,
                 edit_gate_receipt=None,
+                eval_receipt=None,
+                behavior_compare_receipt=None,
                 patch_file=None,
                 verdict_file=None,
             )
@@ -1286,6 +1397,7 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertEqual(1, rc_exp_ask)
             self.assertEqual("request_issue_approval", out_exp_ask["action"])
             self.assertTrue(out_exp_ask["application_goal_approval_separate"])
+            self.assertIn("What we recommend:", out_exp_ask["approval_request"])
             self.assertEqual(0, len(t_exp.issues))
 
             rc_exp_open, out_exp_open = fh.handle_publish_feedback(
@@ -1373,16 +1485,21 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertEqual(56, created_issue["number"])
             self.assertEqual(["gh", "pr", "list", "--repo", "org-demo/plugin-p"], calls[0][:5])
 
-            # 9. CLI help, no_action CLI invocation, contract separation, and SKILL.md cap
+            # 9. CLI help, no_action CLI invocation, contract separation, and structural SKILL.md invariants
             pub_help = _run_helper("publish-feedback", "--help")
             self.assertEqual(0, pub_help.returncode, pub_help.stderr)
             for flag in (
                 "--disposition",
+                "--scope",
                 "--publish-authorized",
                 "--artifact-diff",
                 "--regression-check",
                 "--missing-evidence",
                 "--edit-gate-receipt",
+                "--eval-receipt",
+                "--workspace-dir",
+                "--local-guidance-path",
+                "--write-local-guidance",
             ):
                 self.assertIn(flag, pub_help.stdout)
 
@@ -1395,13 +1512,614 @@ class SparringSkillsTests(unittest.TestCase):
             skill_md = SKILL_ROOT / "SKILL.md"
             skill_text = skill_md.read_text(encoding="utf-8")
             self.assertLessEqual(skill_md.stat().st_size, 8192)
-            for phrase in (
+            for token in (
                 "publish-feedback",
-                "separate from skill publication approval",
-                "motivating",
-                "without creating paperwork",
+                "edit-gate",
+                "--scope",
+                "--eval-receipt",
+                "repo_local",
+                "upstream_general",
             ):
-                self.assertIn(phrase, skill_text.lower())
+                self.assertIn(token, skill_text)
+
+    def test_scope_routing_ephemeral_missing_and_repo_local_guidance(self):
+        import argparse
+        import importlib.util
+
+        spec_fh = importlib.util.spec_from_file_location(
+            "feedback_handoff_scope_test", SKILL_ROOT / "scripts" / "feedback_handoff.py"
+        )
+        fh = importlib.util.module_from_spec(spec_fh)
+        spec_fh.loader.exec_module(fh)
+        lg = fh.local_guidance
+        contract = json.loads((SKILL_ROOT / "contract-v1.json").read_text(encoding="utf-8"))
+
+        class _NeverCalledTransport(fh.PublicationTransport):
+            def __init__(self):
+                self.calls = []
+
+            def list_open_prs(self, repo):
+                self.calls.append(("list_open_prs", repo))
+                raise AssertionError("upstream transport must not be called")
+
+            def list_open_issues(self, repo):
+                self.calls.append(("list_open_issues", repo))
+                raise AssertionError("upstream transport must not be called")
+
+            def create_pr(self, repo, **kwargs):
+                self.calls.append(("create_pr", repo))
+                raise AssertionError("upstream transport must not be called")
+
+            def create_issue(self, repo, **kwargs):
+                self.calls.append(("create_issue", repo))
+                raise AssertionError("upstream transport must not be called")
+
+        transport = _NeverCalledTransport()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target_repo = tmp_path / "target-app"
+            target_repo.mkdir()
+            (target_repo / "AGENTS.md").write_text("# Target App Rules\n", encoding="utf-8")
+            (target_repo / "CLAUDE.md").write_text("# Target App Rules\n", encoding="utf-8")
+
+            # 1. Ephemeral scope -> no_action, zero transport calls
+            rc_eph, out_eph = fh.handle_publish_feedback(
+                argparse.Namespace(disposition="auto", scope="ephemeral", title="One-off debug note"),
+                contract=contract,
+                transport=transport,
+            )
+            self.assertEqual(0, rc_eph)
+            self.assertEqual("no_action", out_eph["action"])
+            self.assertEqual("ephemeral", out_eph["scope"])
+            self.assertEqual([], transport.calls)
+
+            # 2. Missing --scope on actionable disposition -> fail closed (scope_required)
+            rc_miss, out_miss = fh.handle_publish_feedback(
+                argparse.Namespace(
+                    disposition="needs_experiment",
+                    scope=None,
+                    skill_name="writing-plans",
+                    title="Missing scope check",
+                    missing_evidence="Need more trials",
+                ),
+                contract=contract,
+                transport=transport,
+            )
+            self.assertEqual(1, rc_miss)
+            self.assertEqual("scope_required", out_miss["status"])
+            self.assertEqual("blocked_missing_scope", out_miss["action"])
+            self.assertEqual([], transport.calls)
+
+            # 3. Scope/disposition mismatches fail closed with zero transport calls
+            for bad_disp in ("ready_edit", "needs_experiment"):
+                rc_bad, out_bad = fh.handle_publish_feedback(
+                    argparse.Namespace(
+                        disposition=bad_disp,
+                        scope="repo_local",
+                        title="Local fixture quirk",
+                        workspace_dir=target_repo,
+                    ),
+                    contract=contract,
+                    transport=transport,
+                )
+                self.assertEqual(1, rc_bad)
+                self.assertEqual("scope_blocked", out_bad["status"])
+                self.assertEqual("blocked_repo_local_upstream", out_bad["action"])
+
+            rc_up_loc, out_up_loc = fh.handle_publish_feedback(
+                argparse.Namespace(
+                    disposition="local_guidance",
+                    scope="upstream_general",
+                    skill_name="writing-plans",
+                    title="Mismatched scope",
+                ),
+                contract=contract,
+                transport=transport,
+            )
+            self.assertEqual(1, rc_up_loc)
+            self.assertEqual("scope_blocked", out_up_loc["status"])
+            self.assertEqual([], transport.calls)
+
+            # 4. repo_local discovers AGENTS.md + CLAUDE.md, proposes dry-run approval card without writing
+            local_args = dict(
+                disposition="auto",
+                scope="repo_local",
+                skill_name="writing-plans",
+                title="Keep synthetic fixtures under tests/fixtures",
+                finding_summary="This repo stores offline test payloads under tests/fixtures.",
+                recommendation="Put new offline test payloads under tests/fixtures rather than inline strings.",
+                scope_rationale="Specific to this repository's directory layout.",
+                workspace_dir=target_repo,
+            )
+            rc_dry, out_dry = fh.handle_publish_feedback(
+                argparse.Namespace(write_local_guidance=False, **local_args),
+                contract=contract,
+                transport=transport,
+            )
+            self.assertEqual(1, rc_dry)
+            self.assertEqual("approval_required", out_dry["status"])
+            self.assertEqual("request_local_guidance_approval", out_dry["action"])
+            self.assertTrue(out_dry["discovered_targets"]["has_paired_agents_claude"])
+            self.assertIn("AGENTS.md", out_dry["recommendation_card"])
+            self.assertIn("CLAUDE.md", out_dry["recommendation_card"])
+            self.assertIn("What we recommend:", out_dry["approval_request"])
+            self.assertFalse((target_repo / ".agents" / "local-lessons.md").exists())
+            self.assertEqual([], transport.calls)
+
+            # 5. Approved write persists lesson cleanly and repeat run deduplicates idempotently
+            rc_write, out_write = fh.handle_publish_feedback(
+                argparse.Namespace(write_local_guidance=True, **local_args),
+                contract=contract,
+                transport=transport,
+            )
+            self.assertEqual(0, rc_write)
+            self.assertEqual("recorded_local_guidance", out_write["action"])
+            lessons_file = target_repo / ".agents" / "local-lessons.md"
+            self.assertTrue(lessons_file.is_file())
+            first_content = lessons_file.read_text(encoding="utf-8")
+            self.assertIn("Keep synthetic fixtures under tests/fixtures", first_content)
+
+            rc_dup, out_dup = fh.handle_publish_feedback(
+                argparse.Namespace(write_local_guidance=True, **local_args),
+                contract=contract,
+                transport=transport,
+            )
+            self.assertEqual(0, rc_dup)
+            self.assertEqual("linked_existing_local_guidance", out_dup["action"])
+            self.assertTrue(out_dup["reused_existing"])
+            self.assertEqual(first_content, lessons_file.read_text(encoding="utf-8"))
+
+            # 6. Private content blocked without echoing raw secret values
+            sample_home = "/" + "Users" + "/demo/secret-dir"
+            rc_priv, out_priv = fh.handle_publish_feedback(
+                argparse.Namespace(
+                    write_local_guidance=True,
+                    **{**local_args, "title": "Private path test", "recommendation": f"Avoid {sample_home}"},
+                ),
+                contract=contract,
+                transport=transport,
+            )
+            self.assertEqual(1, rc_priv)
+            self.assertEqual("evidence_not_publishable", out_priv["status"])
+            self.assertNotIn(sample_home, json.dumps(out_priv))
+
+            # 7. Size cap exceeded blocked cleanly
+            small_contract = json.loads(json.dumps(contract))
+            small_contract["local_guidance"]["max_bytes"] = 200
+            rc_cap, out_cap = fh.handle_publish_feedback(
+                argparse.Namespace(
+                    write_local_guidance=True,
+                    **{**local_args, "title": "Oversized entry", "recommendation": "word " * 80},
+                ),
+                contract=small_contract,
+                transport=transport,
+            )
+            self.assertEqual(1, rc_cap)
+            self.assertEqual("blocked_local_guidance_size_cap", out_cap["action"])
+
+            # 8. Containment, symlink escape, plugin-repo refusal, and memory_service refusal
+            with self.assertRaises(ValueError):
+                lg.MarkdownFileGuidanceStore(target_repo, "../escape.md")
+
+            outside = tmp_path / "outside.md"
+            outside.write_text("# outside\n", encoding="utf-8")
+            sym = target_repo / ".agents" / "escape-link.md"
+            os.symlink(outside, sym)
+            with self.assertRaises(ValueError):
+                lg.MarkdownFileGuidanceStore(target_repo, ".agents/escape-link.md")
+
+            plugin_repo = tmp_path / "owning-plugin-repo"
+            plugin_repo.mkdir()
+            sub_in_plugin = plugin_repo / "nested"
+            sub_in_plugin.mkdir()
+            with self.assertRaises(ValueError):
+                lg.MarkdownFileGuidanceStore(
+                    sub_in_plugin,
+                    ".agents/local-lessons.md",
+                    owning_plugin_repo_root=plugin_repo,
+                )
+
+            with self.assertRaisesRegex(ValueError, "memory_service backend is not configured"):
+                lg.resolve_guidance_store(target_repo, backend="memory_service")
+
+            cli_mem = _run_helper(
+                "publish-feedback",
+                "--scope", "repo_local",
+                "--title", "Local lesson",
+                "--workspace-dir", str(target_repo),
+                "--local-guidance-backend", "memory_service",
+            )
+            self.assertEqual(2, cli_mem.returncode)
+            self.assertIn("memory_service backend is not configured", cli_mem.stderr)
+
+    def test_eval_receipt_gate_strict_validation_downgrade_and_script_bypass(self):
+        import argparse
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "feedback_handoff_eval_gate_test", SKILL_ROOT / "scripts" / "feedback_handoff.py"
+        )
+        fh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fh)
+        contract = json.loads((SKILL_ROOT / "contract-v1.json").read_text(encoding="utf-8"))
+
+        class _Transport(fh.PublicationTransport):
+            def __init__(self):
+                self.prs = []
+                self.issues = []
+
+            def list_open_prs(self, repo):
+                return list(self.prs)
+
+            def list_open_issues(self, repo):
+                return list(self.issues)
+
+            def create_pr(self, repo, *, title, body, head, base):
+                pr = {"number": 101, "title": title, "url": f"https://github.com/{repo}/pull/101", "headRefName": head, "body": body}
+                self.prs.append(pr)
+                return pr
+
+            def create_issue(self, repo, *, title, body):
+                issue = {"number": 201, "title": title, "url": f"https://github.com/{repo}/issues/201", "body": body}
+                self.issues.append(issue)
+                return issue
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            b_sha = "a" * 64
+            a_sha = "b" * 64
+
+            def _write_gate(name: str, *, change_kind: str = "prose", markdown_changed: bool = True, delta_bytes: int = 10) -> Path:
+                p = tmp_path / name
+                p.write_text(
+                    json.dumps(
+                        {
+                            "passed": True,
+                            "scope": "upstream_general",
+                            "change_kind": change_kind,
+                            "markdown_changed": markdown_changed,
+                            "non_markdown_changed": not markdown_changed,
+                            "before_sha256": b_sha,
+                            "after_sha256": a_sha,
+                            "delta_bytes": delta_bytes,
+                            "after_bytes": 4000,
+                            "violations": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return p
+
+            def _write_eval(name: str, *, tamper: bool = False, **overrides) -> Path:
+                body = {
+                    "schema_version": 1,
+                    "receipt_kind": "checkpoint_replay_suite",
+                    "skill_name": "writing-goals",
+                    "comparison_mode": "prompt_or_skill_only",
+                    "baseline_id": "base",
+                    "candidate_id": "cand",
+                    "baseline_bundle_sha256": b_sha,
+                    "candidate_bundle_sha256": a_sha,
+                    "checkpoint_count": 3,
+                    "min_trials_per_checkpoint": 2,
+                    "min_judges_per_checkpoint": 2,
+                    "improved_checkpoints": 1,
+                    "regressed_checkpoints": 0,
+                    "tied_checkpoints": 2,
+                    "deterministic_regressions": 0,
+                    "criterion_regressions": 0,
+                    "net_mean_score_delta": 0.2,
+                    "verdict": "improved",
+                }
+                body.update(overrides)
+                body["receipt_sha256"] = ("0" * 64) if tamper else fh._sha256_json(body)
+                p = tmp_path / name
+                p.write_text(json.dumps(body), encoding="utf-8")
+                return p
+
+            prose_gate = _write_gate("prose-gate.json", delta_bytes=12)
+            compress_gate = _write_gate("compress-gate.json", delta_bytes=-24)
+            script_gate = _write_gate("script-gate.json", change_kind="script_or_contract", markdown_changed=False, delta_bytes=0)
+
+            base_kwargs = dict(
+                scope="upstream_general",
+                skill_name="writing-goals",
+                repo="org-demo/plugin-p",
+                base_branch="main",
+                title="fix(writing-goals): preserve rollback evidence",
+                finding_summary="Candidate preserved rollback evidence across checkpoints.",
+                artifact_diff="Baseline dropped failing diff before rollback; candidate captured it.",
+                regression_check="test_writing_goals.py passed",
+                publish_authorized=True,
+            )
+
+            # 1. Explicit ready_edit prose PR without --eval-receipt -> eval_gate_failed
+            t1 = _Transport()
+            rc_missing, out_missing = fh.handle_publish_feedback(
+                argparse.Namespace(disposition="ready_edit", edit_gate_receipt=prose_gate, eval_receipt=None, **base_kwargs),
+                contract=contract,
+                transport=t1,
+            )
+            self.assertEqual(1, rc_missing)
+            self.assertEqual("eval_gate_failed", out_missing["status"])
+            self.assertEqual([], t1.prs)
+
+            # 2. disposition='auto' downgrades unbenchmarked prose edit to needs_experiment issue
+            t_auto = _Transport()
+            rc_auto, out_auto = fh.handle_publish_feedback(
+                argparse.Namespace(disposition="auto", edit_gate_receipt=prose_gate, eval_receipt=None, **base_kwargs),
+                contract=contract,
+                transport=t_auto,
+            )
+            self.assertEqual(0, rc_auto)
+            self.assertEqual("opened_issue", out_auto["action"])
+            self.assertEqual("needs_experiment", out_auto["disposition"])
+            self.assertEqual(1, len(t_auto.issues))
+            self.assertEqual(0, len(t_auto.prs))
+
+            # 3. Every invalid eval receipt case fails closed with eval_gate_failed
+            bad_cases = (
+                ("tampered", _write_eval("e_tamper.json", tamper=True), prose_gate),
+                ("too_few_checkpoints", _write_eval("e_cp2.json", checkpoint_count=2), prose_gate),
+                ("too_few_trials", _write_eval("e_t1.json", min_trials_per_checkpoint=1), prose_gate),
+                ("zero_judges", _write_eval("e_j0.json", min_judges_per_checkpoint=0), prose_gate),
+                ("one_judge", _write_eval("e_j1.json", min_judges_per_checkpoint=1), prose_gate),
+                ("baseline_sha_mismatch", _write_eval("e_bsha.json", baseline_bundle_sha256="c" * 64), prose_gate),
+                ("candidate_sha_mismatch", _write_eval("e_csha.json", candidate_bundle_sha256="d" * 64), prose_gate),
+                ("regressed_checkpoint", _write_eval("e_reg.json", regressed_checkpoints=1, verdict="regressed"), prose_gate),
+                ("cross_harness_mode", _write_eval("e_mode.json", comparison_mode="cross_harness_config"), prose_gate),
+                (
+                    "non_compression_tie",
+                    _write_eval("e_tie.json", improved_checkpoints=0, net_mean_score_delta=0.0, verdict="tie"),
+                    prose_gate,
+                ),
+            )
+            for label, ev_path, gate_path in bad_cases:
+                with self.subTest(bad_eval=label):
+                    tb = _Transport()
+                    rc_b, out_b = fh.handle_publish_feedback(
+                        argparse.Namespace(disposition="ready_edit", edit_gate_receipt=gate_path, eval_receipt=ev_path, **base_kwargs),
+                        contract=contract,
+                        transport=tb,
+                    )
+                    self.assertEqual(1, rc_b, out_b)
+                    self.assertEqual("eval_gate_failed", out_b["status"])
+                    self.assertEqual([], tb.prs)
+
+            # 4. Pure compression tie (delta_bytes < 0, zero regressions) passes!
+            tie_eval = _write_eval(
+                "e_compress_tie.json",
+                improved_checkpoints=0,
+                tied_checkpoints=3,
+                regressed_checkpoints=0,
+                net_mean_score_delta=0.0,
+                verdict="tie",
+            )
+            t_comp = _Transport()
+            rc_comp, out_comp = fh.handle_publish_feedback(
+                argparse.Namespace(disposition="ready_edit", edit_gate_receipt=compress_gate, eval_receipt=tie_eval, **base_kwargs),
+                contract=contract,
+                transport=t_comp,
+            )
+            self.assertEqual(0, rc_comp, out_comp)
+            self.assertEqual("opened_pr", out_comp["action"])
+
+            # 5. script_or_contract bypasses --eval-receipt when --regression-check is given, blocks when missing
+            t_script = _Transport()
+            rc_sc_ok, out_sc_ok = fh.handle_publish_feedback(
+                argparse.Namespace(disposition="ready_edit", edit_gate_receipt=script_gate, eval_receipt=None, **base_kwargs),
+                contract=contract,
+                transport=t_script,
+            )
+            self.assertEqual(0, rc_sc_ok, out_sc_ok)
+            self.assertEqual("opened_pr", out_sc_ok["action"])
+
+            rc_sc_miss, out_sc_miss = fh.handle_publish_feedback(
+                argparse.Namespace(
+                    disposition="ready_edit",
+                    edit_gate_receipt=script_gate,
+                    eval_receipt=None,
+                    **{**base_kwargs, "regression_check": ""},
+                ),
+                contract=contract,
+                transport=_Transport(),
+            )
+            self.assertEqual(1, rc_sc_miss)
+            self.assertEqual("blocked_missing_pr_evidence", out_sc_miss["action"])
+
+            # 6. Optional --behavior-compare-receipt blocks on regression and cannot replace --eval-receipt
+            good_eval = _write_eval("e_good.json")
+            bad_beh = tmp_path / "beh_bad.json"
+            bad_beh.write_text(json.dumps({"verdict": "regressed", "pass_regressions": ["case_1"]}), encoding="utf-8")
+            good_beh = tmp_path / "beh_good.json"
+            good_beh.write_text(json.dumps({"verdict": "pareto_improved", "pass_regressions": []}), encoding="utf-8")
+
+            rc_beh_bad, out_beh_bad = fh.handle_publish_feedback(
+                argparse.Namespace(
+                    disposition="ready_edit",
+                    edit_gate_receipt=prose_gate,
+                    eval_receipt=good_eval,
+                    behavior_compare_receipt=bad_beh,
+                    **base_kwargs,
+                ),
+                contract=contract,
+                transport=_Transport(),
+            )
+            self.assertEqual(1, rc_beh_bad)
+            self.assertEqual("eval_gate_failed", out_beh_bad["status"])
+
+            rc_beh_only, out_beh_only = fh.handle_publish_feedback(
+                argparse.Namespace(
+                    disposition="ready_edit",
+                    edit_gate_receipt=prose_gate,
+                    eval_receipt=None,
+                    behavior_compare_receipt=good_beh,
+                    **base_kwargs,
+                ),
+                contract=contract,
+                transport=_Transport(),
+            )
+            self.assertEqual(1, rc_beh_only)
+            self.assertEqual("eval_gate_failed", out_beh_only["status"])
+
+    def test_find_matching_item_strict_salient_title_matching(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "feedback_handoff_matcher_test", SKILL_ROOT / "scripts" / "feedback_handoff.py"
+        )
+        fh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fh)
+
+        # 1. Body-only and generic workflow overlap must NOT produce false matches
+        unrelated_issues = [
+            {
+                "number": 35,
+                "title": "Audit sibling files before deleting",
+                "url": "https://github.com/org-demo/plugin-p/issues/35",
+                "body": "writing-goals plan check audit verify rule contract evidence scope bound stage",
+            },
+            {
+                "number": 37,
+                "title": "Isolate test fixtures from stale cache",
+                "url": "https://github.com/org-demo/plugin-p/issues/37",
+                "body": "writing-goals preserve rollback evidence before reverting failed edits in workflow",
+            },
+        ]
+        m_none = fh.find_matching_item(
+            unrelated_issues,
+            kind="issue",
+            marker_prefix="sparring-feedback-key:",
+            feedback_key="writing-goals:preserve-rollback-evidence",
+            branch_name=None,
+            skill_name="writing-goals",
+            title="fix(writing-goals): preserve rollback evidence before reverting",
+            finding_summary="Audit sibling files and isolate test fixtures during plan check verify workflow.",
+        )
+        self.assertIsNone(m_none)
+
+        # 2. Exact rational 2/3 boundary (2 shared out of 3 union salient tokens) matches; 2/4 does not
+        two_of_three = [
+            {
+                "number": 51,
+                "title": "fix(writing-goals): preserve rollback snapshots",
+                "url": "https://github.com/org-demo/plugin-p/issues/51",
+                "body": "writing-goals",
+            }
+        ]
+        m_2_3 = fh.find_matching_item(
+            two_of_three,
+            kind="issue",
+            marker_prefix="sparring-feedback-key:",
+            feedback_key="writing-goals:other",
+            branch_name=None,
+            skill_name="writing-goals",
+            title="feat(writing-goals): preserve rollback",
+            finding_summary="",
+        )
+        self.assertIsNotNone(m_2_3)
+        self.assertEqual(51, m_2_3["number"])
+        self.assertEqual("title_salient_overlap", m_2_3["match_reason"])
+
+        two_of_four = [
+            {
+                "number": 52,
+                "title": "fix(writing-goals): preserve rollback snapshots archive",
+                "url": "https://github.com/org-demo/plugin-p/issues/52",
+                "body": "writing-goals",
+            }
+        ]
+        m_2_4 = fh.find_matching_item(
+            two_of_four,
+            kind="issue",
+            marker_prefix="sparring-feedback-key:",
+            feedback_key="writing-goals:other",
+            branch_name=None,
+            skill_name="writing-goals",
+            title="feat(writing-goals): preserve rollback",
+            finding_summary="",
+        )
+        self.assertIsNone(m_2_4)
+
+        # 3. Best candidate ranking prefers higher Jaccard even with higher issue number
+        ranked_items = [
+            {
+                "number": 10,
+                "title": "fix(writing-goals): preserve rollback diagnostics extra",
+                "url": "https://github.com/org-demo/plugin-p/issues/10",
+                "body": "writing-goals",
+            },
+            {
+                "number": 99,
+                "title": "feat(writing-goals): preserve rollback diagnostics",
+                "url": "https://github.com/org-demo/plugin-p/issues/99",
+                "body": "writing-goals",
+            },
+        ]
+        m_best = fh.find_matching_item(
+            ranked_items,
+            kind="issue",
+            marker_prefix="sparring-feedback-key:",
+            feedback_key="writing-goals:other",
+            branch_name=None,
+            skill_name="writing-goals",
+            title="chore(writing-goals): preserve rollback diagnostics",
+            finding_summary="",
+        )
+        self.assertIsNotNone(m_best)
+        self.assertEqual(99, m_best["number"])
+        self.assertEqual("exact_title", m_best["match_reason"])
+
+        # 4. Ranking among non-exact title_salient_overlap candidates picks highest Jaccard
+        m_rank = fh.find_matching_item(
+            [
+                {
+                    "number": 12,
+                    "title": "fix(writing-goals): preserve rollback diagnostics archive",
+                    "url": "https://github.com/org-demo/plugin-p/issues/12",
+                    "body": "writing-goals",
+                },
+                {
+                    "number": 88,
+                    "title": "fix(writing-goals): preserve rollback diagnostics",
+                    "url": "https://github.com/org-demo/plugin-p/issues/88",
+                    "body": "writing-goals",
+                },
+            ],
+            kind="issue",
+            marker_prefix="sparring-feedback-key:",
+            feedback_key="writing-goals:other",
+            branch_name=None,
+            skill_name="writing-goals",
+            title="fix(writing-goals): preserve rollback diagnostics bundle",
+            finding_summary="",
+        )
+        self.assertIsNotNone(m_rank)
+        self.assertEqual(88, m_rank["number"])
+        self.assertEqual("title_salient_overlap", m_rank["match_reason"])
+
+        # 5. Exact headRefName match still works for PRs
+        m_branch = fh.find_matching_item(
+            [
+                {
+                    "number": 77,
+                    "title": "Unrelated title",
+                    "url": "https://github.com/org-demo/plugin-p/pull/77",
+                    "headRefName": "skill-feedback/writing-goals/rollback",
+                    "body": "",
+                }
+            ],
+            kind="pr",
+            marker_prefix="sparring-feedback-key:",
+            feedback_key="writing-goals:other",
+            branch_name="skill-feedback/writing-goals/rollback",
+            skill_name="writing-goals",
+            title="Something else",
+            finding_summary="",
+        )
+        self.assertIsNotNone(m_branch)
+        self.assertEqual(77, m_branch["number"])
+        self.assertEqual("head_branch", m_branch["match_reason"])
 
 
 if __name__ == "__main__":
