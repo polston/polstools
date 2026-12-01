@@ -140,7 +140,7 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
 
                 cache_path = write_nudge_cache(store, now="2026-12-01T12:00:00Z")
                 self.assertIsNotNone(cache_path)
-                self.assertEqual(store_dir / NUDGE_FILENAME, cache_path)
+                self.assertEqual((store_dir / NUDGE_FILENAME).resolve(), cache_path.resolve())
             finally:
                 store.close()
 
