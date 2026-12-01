@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.29.0]
+
+- feat(adequacy-review): improve distilled report readability and cap noise (#48)
+
 ## [1.28.0]
 
 - feat(sparring-skills): enforce scope routing, eval-gated PRs, and structural skill tests (#47)
