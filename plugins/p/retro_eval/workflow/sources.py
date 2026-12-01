@@ -81,6 +81,8 @@ def _open_checked(path):
     a link at any moment before the open therefore cannot redirect the read.
     """
     parts = path.parts
+    if len(parts) < 2:
+        raise PolicyDenied('source capture requires a regular file')
     for index in range(2, len(parts) + 1):
         info = os.lstat(Path(*parts[:index]))
         if _is_link_like(info):
@@ -107,6 +109,8 @@ def _open_anchored(path):
         if CHECKED_OPEN_SUPPORTED:
             return _open_checked(path)
         raise PolicyDenied('source capture requires directory-relative no-follow opens on this platform')
+    if not path.name:
+        raise PolicyDenied('source capture requires a regular file')
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(path.anchor, directory_flags)
     try:
@@ -333,9 +337,11 @@ def _schema_diagnostics(source, rows):
     known = {
         'claude': {'user', 'assistant', 'system', 'summary', 'progress',
                    'file-history-snapshot', 'queue-operation', 'last-prompt',
-                   'custom-title', 'agent-name', 'pr-link'},
+                   'custom-title', 'agent-name', 'pr-link',
+                   'api-request', 'api-request-blob', 'api-request-shape',
+                   'data-flow-records'},
         'codex': {'session_meta', 'response_item', 'event_msg', 'turn_context',
-                  'compacted'},
+                  'compacted', 'inter_agent_communication_metadata'},
         'antigravity': {'USER_INPUT', 'PLANNER_RESPONSE', 'ERROR_MESSAGE',
                        'GENERIC', 'CHECKPOINT', 'TASK_BOUNDARY', 'CODE_ACTION',
                        'TOOL_RESPONSE'},

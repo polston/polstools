@@ -273,6 +273,12 @@ def import_legacy_turn_labels(source: Path, target: Path,
                               prediction_target: Path | None = None,
                               predictor=None):
     """Import prior human marks without carrying redacted transcript text."""
+    target_store = LabelStore(target)
+    prediction_store = LabelStore(prediction_target) if prediction_target is not None else None
+    try:
+        lines = source.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise ValueError("legacy label source is unreadable") from exc
     salt_path = target.parent / ".label-id-salt"
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -284,10 +290,6 @@ def import_legacy_turn_labels(source: Path, target: Path,
             handle.write(salt)
     human = []
     predicted = []
-    try:
-        lines = source.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise ValueError("legacy label source is unreadable") from exc
     for line in lines:
         try:
             raw = json.loads(line)
@@ -318,8 +320,8 @@ def import_legacy_turn_labels(source: Path, target: Path,
     total_weight = sum(item.sampling_weight for item in human)
     if not _finite_number(total_weight):
         raise ValueError("sampling weight total exceeds supported numeric range")
-    LabelStore(target).write(human)
-    if prediction_target is not None:
-        LabelStore(prediction_target).write(predicted)
+    target_store.write(human)
+    if prediction_store is not None:
+        prediction_store.write(predicted)
     return {"imported": len(human),
             "total_weight": total_weight}
