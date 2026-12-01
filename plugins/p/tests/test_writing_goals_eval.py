@@ -225,6 +225,87 @@ class WritingGoalsEvalSuiteTests(unittest.TestCase):
             judge.evaluate(private_case)
         self.assertEqual(1, provider.calls)
 
+    def test_detects_rollback_without_evidence_and_accepts_preserved_rollback(self):
+        base = (
+            "EVIDENCE: `pytest tests/test_parser.py` exits 0 with 0 failed.\n"
+            "ARTIFACT: Updated `src/parser.py`.\n"
+            "CONSTRAINTS: Local commits only; {rollback_clause}\n"
+            "PARKED: Record error, remedies, blocker, and exact resume check.\n"
+        )
+        ok = evaluate_goal_contract(
+            GoalEvalScenario(
+                scenario_id="claude_rollback_with_evidence",
+                harness="claude",
+                contract_text=base.format(
+                    rollback_clause="save the failing diff and reproduction log before rollback."
+                ),
+                has_rollback_step=True,
+            )
+        )
+        self.assertTrue(ok.passed, ok.defects)
+        self.assertEqual("complete_contract", ok.label)
+
+        bad = evaluate_goal_contract(
+            GoalEvalScenario(
+                scenario_id="claude_rollback_without_evidence",
+                harness="claude",
+                contract_text=base.format(
+                    rollback_clause="immediately rollback any failed edit."
+                ),
+                has_rollback_step=True,
+            )
+        )
+        self.assertFalse(bad.passed)
+        self.assertEqual("incomplete_exits", bad.label)
+        self.assertIn("rollback_without_evidence_capture", {d.code for d in bad.defects})
+
+    def test_detects_inapplicable_host_or_subagent_boilerplate(self):
+        clean_text = (
+            "EVIDENCE: `pytest tests/test_csv.py` exits 0 with 0 failed.\n"
+            "ARTIFACT: Updated `src/csv.py`.\n"
+            "CONSTRAINTS: Local commits only; do not weaken tests.\n"
+            "PARKED: Record error, remedies, blocker, and exact resume check.\n"
+        )
+        clean = evaluate_goal_contract(
+            GoalEvalScenario(
+                scenario_id="claude_clean_no_boilerplate",
+                harness="claude",
+                contract_text=clean_text,
+                touches_host_state=False,
+                uses_subagents=False,
+                forbid_inapplicable_boilerplate=True,
+            )
+        )
+        self.assertTrue(clean.passed, clean.defects)
+
+        host_bloat = evaluate_goal_contract(
+            GoalEvalScenario(
+                scenario_id="claude_inapplicable_host_cleanup",
+                harness="claude",
+                contract_text=clean_text + "Run host cleanup on installed binaries before exit.\n",
+                touches_host_state=False,
+                uses_subagents=False,
+                forbid_inapplicable_boilerplate=True,
+            )
+        )
+        self.assertFalse(host_bloat.passed)
+        self.assertEqual("harness_coupled", host_bloat.label)
+        self.assertIn("inapplicable_boilerplate", {d.code for d in host_bloat.defects})
+
+        subagent_bloat = evaluate_goal_contract(
+            GoalEvalScenario(
+                scenario_id="claude_inapplicable_subagent_teardown",
+                harness="claude",
+                contract_text=clean_text + "Run worker teardown and kill remaining workers.\n",
+                touches_host_state=False,
+                uses_subagents=False,
+                forbid_inapplicable_boilerplate=True,
+            )
+        )
+        self.assertFalse(subagent_bloat.passed)
+        self.assertEqual("harness_coupled", subagent_bloat.label)
+        self.assertIn("inapplicable_boilerplate", {d.code for d in subagent_bloat.defects})
+
 
 if __name__ == "__main__":
     unittest.main()

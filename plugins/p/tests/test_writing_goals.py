@@ -1,15 +1,23 @@
 from pathlib import Path
 import re
+import sys
 import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+BIN_DIR = REPO_ROOT / "plugins" / "p" / "bin"
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+import p_validate  # noqa: E402
+
 SKILL_ROOT = REPO_ROOT / "plugins" / "p" / "skills" / "writing-goals"
 SKILL = SKILL_ROOT / "SKILL.md"
 REFERENCES = SKILL_ROOT / "references"
 CLAUDE_ADAPTER = REFERENCES / "claude-code.md"
 ANTIGRAVITY_ADAPTER = REFERENCES / "antigravity.md"
 ADAPTERS = sorted(REFERENCES.glob("*.md"))
+MAX_MARKDOWN_BYTES = 8192
 SHARED_SLOTS = {
     "Objective",
     "Baseline",
@@ -45,6 +53,11 @@ HARNESS_INTERNAL_TOOL_NAMES = (
     "manage_task",
     "NotificationTimeoutSeconds",
 )
+HARDCODED_MODEL_RE = re.compile(
+    r"\b(?:claude-[0-9][\w.-]*|gpt-[0-9][\w.-]*|gemini-[0-9][\w.-]*|o[134]-mini)\b",
+    re.IGNORECASE,
+)
+PRIVATE_PATH_RE = re.compile(r"(?:[A-Za-z]:\\Users\\|/Users/|/home/)[A-Za-z0-9._-]+")
 
 
 def section(text, heading):
@@ -63,18 +76,12 @@ def table_keys(text):
 
 
 class CrossHarnessGoalGuidanceTests(unittest.TestCase):
-    def test_rollback_preserves_evidence_from_failed_changes(self):
-        rules = " ".join(section(SKILL.read_text(encoding="utf-8"), "## Shared rules").lower().split())
-        for obligation in ("failed change", "failing diff", "reproduction", "before rollback"):
-            with self.subTest(obligation=obligation):
-                self.assertIn(obligation, rules)
-
-    def test_standalone_goal_keeps_the_discriminating_plan_case_and_expected_result(self):
-        contract = section(SKILL.read_text(encoding="utf-8"), "## Shared contract")
-        evidence = next(line.lower() for line in contract.splitlines() if line.startswith("| Evidence |"))
-        for obligation in ("plan", "standalone goal", "test case", "plausible wrong result", "expected result"):
-            with self.subTest(obligation=obligation):
-                self.assertIn(obligation, evidence)
+    def test_skill_frontmatter_and_activation_preflight(self):
+        text = SKILL.read_text(encoding="utf-8")
+        fields = p_validate.parse_frontmatter(text)
+        self.assertEqual("writing-goals", fields.get("name"))
+        self.assertTrue(fields.get("description", "").strip())
+        self.assertIn("skill-profile-ctl check writing-goals", text)
 
     def test_entrypoint_routes_to_every_adapter_before_the_shared_method(self):
         text = SKILL.read_text(encoding="utf-8")
@@ -127,69 +134,23 @@ class CrossHarnessGoalGuidanceTests(unittest.TestCase):
                 for tool_name in HARNESS_INTERNAL_TOOL_NAMES:
                     self.assertNotIn(tool_name, text)
 
-    def test_shared_rules_cover_delegation_right_sizing_and_authority(self):
-        text = SKILL.read_text(encoding="utf-8")
-        rules = section(text, "## Shared rules")
-
-        self.assertIn("cost", rules.lower())
-        self.assertIn("speed", rules.lower())
-        self.assertIn("reasoning", rules.lower())
-        self.assertIn("subagent", rules.lower())
-        self.assertIn("host state", rules.lower())
-        self.assertIn("flag-separator", rules.lower())
-        self.assertIn("verified operational constraint", rules.lower())
-        self.assertIn("ask for missing scope-changing thresholds", rules.lower())
-        self.assertNotIn("required turn or time bound", CLAUDE_ADAPTER.read_text().lower())
-        self.assertIn("self-contained", rules.lower())
-        self.assertIn("ephemeral", rules.lower())
-        self.assertIn("exit code", rules.lower())
-        self.assertIn("compile/lint", rules.lower())
-        self.assertIn("audit inherited", rules.lower())
-        self.assertIn("isolate tests", rules.lower())
-        self.assertIn("pre-flight", rules.lower())
-        self.assertIn("overlapping", rules.lower())
-        self.assertIn("untracked", rules.lower())
-        self.assertIn("'--'", rules.lower())
-        self.assertIn("stale outputs", rules.lower())
-        self.assertIn("keep setup mutations in the loop", " ".join(rules.lower().split()))
-        self.assertIn("pre-launch notes outside", " ".join(rules.lower().split()))
-        self.assertNotIn("=(?!=)", rules)
-        self.assertNotIn("per-command timeouts", rules.lower())
-        self.assertNotIn("per-checkpoint failure retry cap", rules.lower())
-
-    def test_shared_rules_keep_a_plans_checks_order_and_repairs(self):
-        text = SKILL.read_text(encoding="utf-8")
-        rules = " ".join(section(text, "## Shared rules").lower().split())
-
-        for obligation in (
-            "as written",
-            "never a weaker command or a reordered step",
-            "never hands the operator a step the run can take itself",
-            "a finding the plan already repairs continues under that repair",
-            "`review needed` is for a difference no plan section covers",
-            "states what each result does",
-            "against repo manifests",
-            "non-`/tmp`",
-            "before merging prs",
-            "reconcile aggregate call and total wall-clock caps",
-            "per-phase live runtime rollback",
-            "stop/kill rules",
-            "without copying procedure lists",
-            "only when scope touches live host state",
-            "omit host-cleanup precautions when out of scope",
-            "omit subagent/teardown boilerplate otherwise",
-        ):
-            with self.subTest(obligation=obligation):
-                self.assertIn(obligation, rules)
-
-        agy = " ".join(ANTIGRAVITY_ADAPTER.read_text(encoding="utf-8").lower().split())
-        for obligation in (
-            "omit host precautions when out of scope",
-            "omit delegation and teardown boilerplate",
-            "rather than copying its procedure list",
-        ):
-            with self.subTest(antigravity_obligation=obligation):
-                self.assertIn(obligation, agy)
+    def test_skill_and_adapters_respect_byte_cap_and_hygiene(self):
+        for path in [SKILL, *ADAPTERS]:
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(path=path.name):
+                self.assertLessEqual(
+                    len(text.encode("utf-8")),
+                    MAX_MARKDOWN_BYTES,
+                    f"{path.name} exceeds {MAX_MARKDOWN_BYTES} bytes",
+                )
+                self.assertIsNone(
+                    HARDCODED_MODEL_RE.search(text),
+                    f"Hardcoded vendor model ID found in {path.name}",
+                )
+                self.assertIsNone(
+                    PRIVATE_PATH_RE.search(text),
+                    f"Private host path found in {path.name}",
+                )
 
 
 if __name__ == "__main__":

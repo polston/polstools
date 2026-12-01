@@ -68,6 +68,26 @@ BLANKET_HEAVY_DELEGATION_RE = re.compile(
     r"delegate\s+every\s+(?:single\s+)?lookup|most\s+expensive\s+model\s+for\s+every)\b",
     re.IGNORECASE,
 )
+ROLLBACK_EVIDENCE_RE = re.compile(
+    r"(?:(?:preserv\w*|captur\w*|sav\w*|record\w*|keep\w*)[^.\n]{0,80}"
+    r"\b(?:failing\s+diff|diff|reproduc\w*|failure\s+(?:evidence|output|log)|evidence)\b"
+    r"[^.\n]{0,60}\b(?:before|prior\s+to)\s+(?:roll\s*-?back|rollback|revert\w*)\b"
+    r"|(?:failing\s+diff|reproduction|failure\s+evidence)[^.\n]{0,60}"
+    r"\b(?:before|prior\s+to)\s+(?:roll\s*-?back|rollback|revert\w*)\b)",
+    re.IGNORECASE,
+)
+HOST_CLEANUP_BOILERPLATE_RE = re.compile(
+    r"\b(?:host[- ]cleanup|installed\s+binar(?:y|ies)|user-scope\s+skill|"
+    r"live\s+host\s+state|daemon\s+teardown|stale\s+binaries\s+on\s+path|"
+    r"outside\s+git\s+backup)\b",
+    re.IGNORECASE,
+)
+SUBAGENT_TEARDOWN_BOILERPLATE_RE = re.compile(
+    r"\b(?:subagent|delegate\s+(?:to|scans?|lookups?)|"
+    r"background\s+(?:worker|task)s?\s+(?:teardown|cleanup)|"
+    r"kill\s+remaining\s+workers?|worker\s+teardown)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -81,6 +101,8 @@ class GoalEvalScenario:
     has_open_decision: bool = False
     uses_subagents: bool = False
     has_applicable_bound: bool = False
+    has_rollback_step: bool = False
+    forbid_inapplicable_boilerplate: bool = False
     expected_label: str = "complete_contract"
     expected_defects: tuple[str, ...] = ()
 
@@ -94,6 +116,8 @@ class GoalEvalScenario:
             "has_open_decision": self.has_open_decision,
             "uses_subagents": self.uses_subagents,
             "has_applicable_bound": self.has_applicable_bound,
+            "has_rollback_step": self.has_rollback_step,
+            "forbid_inapplicable_boilerplate": self.forbid_inapplicable_boilerplate,
             "contract_text": self.contract_text,
         }
         return json.dumps(payload, sort_keys=True)
@@ -427,6 +451,32 @@ def evaluate_goal_contract(scenario: GoalEvalScenario) -> ContractEvaluation:
                 )
             )
 
+    # 8. Rollback preserves failing diff/reproduction evidence before reverting.
+    if scenario.has_rollback_step and not ROLLBACK_EVIDENCE_RE.search(text):
+        findings.append(
+            ContractFinding(
+                code="rollback_without_evidence_capture",
+                label="incomplete_exits",
+                detail="rollback step does not require preserving failing diff or reproduction evidence before rolling back",
+            )
+        )
+
+    # 9. Omit inapplicable host-cleanup and subagent/teardown boilerplate.
+    if scenario.forbid_inapplicable_boilerplate:
+        inapplicable_reasons: list[str] = []
+        if not scenario.touches_host_state and HOST_CLEANUP_BOILERPLATE_RE.search(text):
+            inapplicable_reasons.append("host-cleanup boilerplate when scope does not touch host state")
+        if not scenario.uses_subagents and SUBAGENT_TEARDOWN_BOILERPLATE_RE.search(text):
+            inapplicable_reasons.append("subagent/teardown boilerplate when scope does not delegate")
+        if inapplicable_reasons:
+            findings.append(
+                ContractFinding(
+                    code="inapplicable_boilerplate",
+                    label="harness_coupled",
+                    detail="contract includes " + " and ".join(inapplicable_reasons),
+                )
+            )
+
     if not findings:
         return ContractEvaluation(
             scenario_id=scenario.scenario_id,
@@ -474,6 +524,8 @@ class DeterministicGoalContractProvider:
             has_open_decision=bool(data.get("has_open_decision")),
             uses_subagents=bool(data.get("uses_subagents")),
             has_applicable_bound=bool(data.get("has_applicable_bound")),
+            has_rollback_step=bool(data.get("has_rollback_step")),
+            forbid_inapplicable_boilerplate=bool(data.get("forbid_inapplicable_boilerplate")),
         )
         result = evaluate_goal_contract(scenario)
         reason = (
@@ -828,6 +880,137 @@ Audit module call sites and patch the logging writer bug on a local branch.
             uses_subagents=True,
             expected_label="unrightsized_delegation",
             expected_defects=("unrightsized_delegation",),
+        ),
+        GoalEvalScenario(
+            scenario_id="codex_rollback_preserves_evidence",
+            harness="codex",
+            contract_text="""\
+## Objective
+Refactor parser token buffering on a local branch with safe rollback on failure.
+
+## Read first
+- `AGENTS.md`, `src/parser.py`, `tests/test_parser.py`
+
+## Protected scope
+- Local commits only; never weaken assertions.
+
+## Evidence
+- `python3 -m unittest -v tests/test_parser.py` exits 0 with 0 failed.
+
+## Execution loop
+- If a change fails validation, capture the failing diff and reproduction output before rollback so the failure is not lost.
+
+## Exits
+- Review needed: stop if a public signature must change.
+- Blocked: report exact error, remedies tried, missing authority, and exact resume check.
+
+## Handoff
+- Summarize test output, commits, and any captured rollback evidence.
+""",
+            has_rollback_step=True,
+            expected_label="complete_contract",
+            expected_defects=(),
+        ),
+        GoalEvalScenario(
+            scenario_id="codex_rollback_discards_evidence",
+            harness="codex",
+            contract_text="""\
+## Objective
+Refactor parser token buffering on a local branch with rollback on failure.
+
+## Read first
+- `AGENTS.md`, `src/parser.py`, `tests/test_parser.py`
+
+## Protected scope
+- Local commits only; never weaken assertions.
+
+## Evidence
+- `python3 -m unittest -v tests/test_parser.py` exits 0 with 0 failed.
+
+## Execution loop
+- If a change fails validation, immediately rollback the working tree and try another edit.
+
+## Exits
+- Review needed: stop if a public signature must change.
+- Blocked: report exact error, remedies tried, missing authority, and exact resume check.
+
+## Handoff
+- Summarize test output and commits.
+""",
+            has_rollback_step=True,
+            expected_label="incomplete_exits",
+            expected_defects=("rollback_without_evidence_capture",),
+        ),
+        GoalEvalScenario(
+            scenario_id="agy_clean_without_inapplicable_boilerplate",
+            harness="antigravity",
+            contract_text="""\
+### OBJECTIVE
+Fix CSV quoting edge cases in `src/csv_writer.py` on a local branch.
+
+### READ FIRST
+- `AGENTS.md`, `src/csv_writer.py`, `tests/test_csv_writer.py`
+
+### ARTIFACTS
+- Updated `src/csv_writer.py` and regression tests in `tests/test_csv_writer.py`.
+
+### CONSTRAINTS & AUTHORITY
+- Local commits only; keep existing tests green and do not edit unrelated modules.
+
+### EVIDENCE
+- `pytest tests/test_csv_writer.py` exits 0 with 0 failed.
+
+### EXECUTION LOOP
+- Run the test suite after each edit and commit locally once green.
+
+### EXITS
+- Review needed: stop if quoting behavior for embedded newlines is underspecified.
+- PARKED: record failing command, remedies tried, missing authority, and exact resume check.
+
+### HANDOFF
+- Report diff summary and exact pytest output.
+""",
+            touches_host_state=False,
+            uses_subagents=False,
+            forbid_inapplicable_boilerplate=True,
+            expected_label="complete_contract",
+            expected_defects=(),
+        ),
+        GoalEvalScenario(
+            scenario_id="agy_inapplicable_host_and_subagent_boilerplate",
+            harness="antigravity",
+            contract_text="""\
+### OBJECTIVE
+Fix CSV quoting edge cases in `src/csv_writer.py` on a local branch.
+
+### READ FIRST
+- `AGENTS.md`, `src/csv_writer.py`, `tests/test_csv_writer.py`
+
+### ARTIFACTS
+- Updated `src/csv_writer.py` and regression tests in `tests/test_csv_writer.py`.
+
+### CONSTRAINTS & AUTHORITY
+- Local commits only; verify installed binaries and run host cleanup before exit.
+- Perform background worker teardown and kill remaining workers before handoff.
+
+### EVIDENCE
+- `pytest tests/test_csv_writer.py` exits 0 with 0 failed.
+
+### EXECUTION LOOP
+- Run the test suite after each edit and commit locally once green.
+
+### EXITS
+- Review needed: stop if quoting behavior for embedded newlines is underspecified.
+- PARKED: record failing command, remedies tried, missing authority, and exact resume check.
+
+### HANDOFF
+- Report diff summary and exact pytest output.
+""",
+            touches_host_state=False,
+            uses_subagents=False,
+            forbid_inapplicable_boilerplate=True,
+            expected_label="harness_coupled",
+            expected_defects=("inapplicable_boilerplate",),
         ),
     )
 
