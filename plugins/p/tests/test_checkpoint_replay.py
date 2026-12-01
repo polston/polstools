@@ -419,6 +419,163 @@ class CheckpointReplayTests(unittest.TestCase):
             revs = json.loads(r_list.stdout)
             self.assertGreaterEqual(revs["count"], 1)
 
+            plan_cp = tmp_path / "demo-plan.json"
+            r_plan = subprocess.run(
+                [sys.executable, "-B", str(REPLAY_BIN), "demo-checkpoint", "--stage", "plan", "--output", str(plan_cp)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, r_plan.returncode, r_plan.stderr)
+            plan_meta = json.loads(r_plan.stdout)
+            self.assertEqual("plan", plan_meta["stage"])
+            plan_doc = json.loads(plan_cp.read_text(encoding="utf-8"))
+            self.assertEqual("plan", plan_doc["stage"])
+            self.assertEqual("public_synthetic", plan_doc["data_classification"])
+            self.assertGreaterEqual(len(plan_doc["deterministic_checks"]), 4)
+
+    def test_summarize_replay_suite_verdicts_and_fail_closed_guards(self):
+        def _make_report(
+            cp_id: str,
+            cp_sha: str,
+            *,
+            base_score: float = 1.0,
+            cand_score: float = 2.0,
+            base_det: float = 1.0,
+            cand_det: float = 1.0,
+            comparison_mode: str = "prompt_or_skill_only",
+            cand_bundle_sha: str = "cand-sha-11111111",
+            base_bundle_sha: str = "base-sha-00000000",
+            trials: int = 2,
+            judges: int = 2,
+        ) -> dict:
+            return {
+                "schema_version": cr.REPORT_SCHEMA_VERSION,
+                "checkpoint_id": cp_id,
+                "checkpoint_sha256": cp_sha,
+                "skill_name": "writing-goals",
+                "stage": "goal",
+                "comparison_mode": comparison_mode,
+                "trials_per_alternative": trials,
+                "judges": judges,
+                "alternatives": [
+                    {
+                        "alternative_id": "baseline",
+                        "bundle_sha256": base_bundle_sha,
+                        "criteria": {
+                            "rigor": {"mean_score": base_score},
+                            "proportionality": {"mean_score": 1.5},
+                        },
+                        "deterministic_checks": {"chk1": {"pass_rate": base_det}},
+                    },
+                    {
+                        "alternative_id": "candidate",
+                        "bundle_sha256": cand_bundle_sha,
+                        "criteria": {
+                            "rigor": {"mean_score": cand_score},
+                            "proportionality": {"mean_score": 1.5},
+                        },
+                        "deterministic_checks": {"chk1": {"pass_rate": cand_det}},
+                    },
+                ],
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            reps = []
+            for idx in range(1, 4):
+                p = tmp_path / f"rep-{idx}.json"
+                p.write_text(
+                    json.dumps(_make_report(f"cp-{idx}", f"sha-{idx:04d}", base_score=1.0, cand_score=1.8 if idx == 1 else 1.0)),
+                    encoding="utf-8",
+                )
+                reps.append(p)
+
+            out_file = tmp_path / "suite-receipt.json"
+            receipt = cr.summarize_replay_suite(
+                reps,
+                baseline_id="baseline",
+                candidate_id="candidate",
+                output_path=out_file,
+            )
+            self.assertEqual("checkpoint_replay_suite", receipt["receipt_kind"])
+            self.assertEqual("improved", receipt["verdict"])
+            self.assertEqual(3, receipt["checkpoint_count"])
+            self.assertEqual(1, receipt["improved_checkpoints"])
+            self.assertEqual(2, receipt["tied_checkpoints"])
+            self.assertEqual(0, receipt["regressed_checkpoints"])
+            self.assertEqual(0, receipt["deterministic_regressions"])
+            self.assertEqual(0, receipt["criterion_regressions"])
+            self.assertGreater(receipt["net_mean_score_delta"], 0.0)
+            self.assertTrue(out_file.is_file())
+
+            # Regressed checkpoint produces regressed verdict
+            reg_p = tmp_path / "rep-reg.json"
+            reg_p.write_text(
+                json.dumps(_make_report("cp-reg", "sha-reg", base_score=1.5, cand_score=1.0)),
+                encoding="utf-8",
+            )
+            reg_receipt = cr.summarize_replay_suite(
+                [reps[0], reps[1], reg_p],
+                baseline_id="baseline",
+                candidate_id="candidate",
+            )
+            self.assertEqual("regressed", reg_receipt["verdict"])
+            self.assertEqual(1, reg_receipt["regressed_checkpoints"])
+            self.assertEqual(1, reg_receipt["criterion_regressions"])
+
+            # Reject duplicate checkpoint_sha256
+            with self.assertRaisesRegex(ValueError, "duplicate checkpoint_sha256"):
+                cr.summarize_replay_suite([reps[0], reps[0]], baseline_id="baseline", candidate_id="candidate")
+
+            # Reject cross_harness_config
+            cross_p = tmp_path / "rep-cross.json"
+            cross_p.write_text(
+                json.dumps(_make_report("cp-x", "sha-x", comparison_mode="cross_harness_config")),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "prompt_or_skill_only"):
+                cr.summarize_replay_suite([reps[0], cross_p], baseline_id="baseline", candidate_id="candidate")
+
+            # Reject mismatched candidate bundle_sha256
+            bad_sha_p = tmp_path / "rep-badsha.json"
+            bad_sha_p.write_text(
+                json.dumps(_make_report("cp-b", "sha-b", cand_bundle_sha="other-sha")),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "candidate bundle_sha256 mismatch"):
+                cr.summarize_replay_suite([reps[0], bad_sha_p], baseline_id="baseline", candidate_id="candidate")
+
+            # Reject output inside a Git repository
+            with self.assertRaisesRegex(ValueError, "outside every Git repository"):
+                cr.summarize_replay_suite(
+                    reps,
+                    baseline_id="baseline",
+                    candidate_id="candidate",
+                    output_path=REPO_ROOT / "bad-receipt.json",
+                )
+
+            # CLI summarize-suite works via retro-eval-replay
+            cli_out = tmp_path / "cli-suite.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPLAY_BIN),
+                    "summarize-suite",
+                    "--report", str(reps[0]),
+                    "--report", str(reps[1]),
+                    "--report", str(reps[2]),
+                    "--baseline-id", "baseline",
+                    "--candidate-id", "candidate",
+                    "--output", str(cli_out),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertEqual("improved", json.loads(proc.stdout)["verdict"])
+            self.assertTrue(cli_out.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

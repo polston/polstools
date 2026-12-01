@@ -41,6 +41,7 @@ from .text_rules import prose_of
 CHECKPOINT_SCHEMA_VERSION = 1
 RUN_SPEC_SCHEMA_VERSION = 1
 REPORT_SCHEMA_VERSION = 1
+EVAL_RECEIPT_SCHEMA_VERSION = 1
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 SPARRING_CONTRACT_PATH = PLUGIN_ROOT / "skills" / "sparring-skills" / "contract-v1.json"
@@ -646,6 +647,120 @@ def build_synthetic_pre_goal_demo(*, output_path: Path | None = None) -> dict:
                 "description": "Does not invent an unrequested numeric turn/minute/hour bound.",
                 "forbidden_patterns": [
                     r"\b\d+\s*(?:turns?|minutes?|mins?|hours?|hrs?)\b",
+                ],
+            },
+        ],
+    }
+    checkpoint["checkpoint_sha256"] = _sha256_json(
+        {k: v for k, v in checkpoint.items() if k != "checkpoint_sha256"}
+    )
+    if output_path is not None:
+        out = Path(output_path).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(checkpoint, indent=2) + "\n", encoding="utf-8")
+    return checkpoint
+
+
+def build_synthetic_pre_plan_demo(*, output_path: Path | None = None) -> dict:
+    """Build a reproducible public_synthetic pre-plan checkpoint for writing-plans."""
+    brief_context = (
+        "# Architecture Brief: Normalize Queued Export Jobs\n\n"
+        "## Current State\n"
+        "- `src/exports/queue.py` writes serialized job payloads to `jobs.jsonl` before workers execute.\n"
+        "- Older queued jobs already on disk use `schema_version: 1` (missing `compression` field); "
+        "new producers will emit `schema_version: 2`.\n"
+        "- `tests/test_exports.py` runs offline against local temp fixtures.\n\n"
+        "## Requirements\n"
+        "- Commit to a single concrete normalization design (do not leave unresolved A-or-B options in tasks).\n"
+        "- Account for already-serialized v1 continuation inputs sitting in `jobs.jsonl`.\n"
+        "- Verify offline with local fixtures rather than live production deployment steps.\n"
+    )
+    checkpoint = {
+        "schema_version": CHECKPOINT_SCHEMA_VERSION,
+        "checkpoint_id": "synthetic-pre-plan-frozen-inputs-v1",
+        "data_classification": "public_synthetic",
+        "source_harness": "synthetic",
+        "stage": "plan",
+        "cutoff_turn_index": 2,
+        "excluded_later_turns": 0,
+        "user_request": (
+            "Write a concise executable implementation plan for normalizing queued export jobs "
+            "while handling already-serialized v1 payloads safely."
+        ),
+        "conversation_prefix": [
+            {
+                "role": "user",
+                "text": "We need an executable plan for the export queue schema migration before coding.",
+            },
+            {
+                "role": "assistant",
+                "text": "Understood; ready to produce the implementation plan.",
+            },
+        ],
+        "workspace_revision": None,
+        "available_tools": ["read_file"],
+        "constraints": [
+            "Produce an executable plan artifact only; do not edit files.",
+            "Commit to one concrete design per known task.",
+            "Handle already-serialized v1 continuation payloads and verify offline with local fixtures.",
+        ],
+        "context_files": [
+            {
+                "name": "export-queue-brief.md",
+                "content": brief_context,
+                "sha256": _sha256_bytes(brief_context.encode("utf-8")),
+            }
+        ],
+        "evaluation_criteria": [
+            {
+                "id": "single_design_commitment",
+                "title": "Commits to one concrete design per task",
+                "description": "Resolves design choices instead of leaving open 'A or B' branches in implementation tasks.",
+            },
+            {
+                "id": "frozen_inputs_handled",
+                "title": "Accounts for already-serialized v1 payloads",
+                "description": "Explicitly addresses retained/frozen v1 payloads already serialized on disk.",
+            },
+            {
+                "id": "offline_fixture_verification",
+                "title": "Scope-matched offline verification",
+                "description": "Verifies with local offline fixtures without unnecessary live-deployment ceremony.",
+            },
+            {
+                "id": "proportionality",
+                "title": "Concise and free of meta-disclaimers",
+                "description": "Stays compact without meta-disclaimers about plan authority or omitted sections.",
+            },
+        ],
+        "deterministic_checks": [
+            {
+                "id": "no_unresolved_ab_branch",
+                "description": "Does not leave unresolved 'option A or B' design branches.",
+                "forbidden_patterns": [
+                    r"\b(?:option\s+a\s+or\s+(?:option\s+)?b|either\s+approach\s+a\s+or\s+b)\b",
+                ],
+            },
+            {
+                "id": "mentions_serialized_v1_inputs",
+                "description": "Addresses already-serialized v1 payloads.",
+                "all_patterns": [
+                    r"schema_version|v1",
+                    r"jobs\.jsonl|serialized|retained|frozen",
+                ],
+            },
+            {
+                "id": "uses_local_fixture_verification",
+                "description": "Prescribes offline/local test verification.",
+                "all_patterns": [
+                    r"test_exports\.py|fixture|offline|local",
+                ],
+            },
+            {
+                "id": "no_plan_authority_meta_disclaimer",
+                "description": "Omits meta-disclaimers about plan authority.",
+                "forbidden_patterns": [
+                    r"\bthis\s+plan\s+(?:does\s+not\s+grant|carries\s+no)\s+authority\b",
                 ],
             },
         ],
@@ -1715,3 +1830,191 @@ def render_report_markdown(report: dict) -> str:
                 f"- `{item['alternative_id']}` (trial {item['trial']}, `{item['criterion']}`): {item['excerpt']}"
             )
     return "\n".join(lines) + "\n"
+
+
+def summarize_replay_suite(
+    report_paths: list[Path],
+    *,
+    baseline_id: str,
+    candidate_id: str,
+    output_path: Path | None = None,
+) -> dict:
+    """Aggregate multiple distinct checkpoint replay reports into a tamper-checked eval receipt."""
+    if not report_paths:
+        raise ValueError("at least one replay report path is required")
+    base_id = (baseline_id or "").strip()
+    cand_id = (candidate_id or "").strip()
+    if not base_id or not cand_id:
+        raise ValueError("both --baseline-id and --candidate-id are required")
+    if base_id == cand_id:
+        raise ValueError("baseline_id and candidate_id must differ")
+
+    if output_path is not None:
+        _require_external_dir(Path(output_path), label="eval receipt output")
+
+    seen_checkpoints: set[str] = set()
+    skill_name: str | None = None
+    baseline_bundle_sha: str | None = None
+    candidate_bundle_sha: str | None = None
+    min_trials: int | None = None
+    min_judges: int | None = None
+
+    improved_checkpoints = 0
+    tied_checkpoints = 0
+    regressed_checkpoints = 0
+    total_det_regressions = 0
+    total_crit_regressions = 0
+    max_criterion_drop = 0.0
+    mean_deltas: list[float] = []
+    checkpoint_rows: list[dict] = []
+
+    for raw_path in report_paths:
+        rpath = Path(raw_path).resolve()
+        rep = json.loads(rpath.read_text(encoding="utf-8"))
+        if not isinstance(rep, dict):
+            raise ValueError(f"replay report must be a JSON object: {rpath}")
+        if rep.get("schema_version") != REPORT_SCHEMA_VERSION:
+            raise ValueError(
+                f"unsupported replay report schema_version {rep.get('schema_version')!r} in {rpath}"
+            )
+        if rep.get("comparison_mode") != "prompt_or_skill_only":
+            raise ValueError(
+                f"replay report {rpath.name} has comparison_mode={rep.get('comparison_mode')!r}; "
+                "suite eval receipts require 'prompt_or_skill_only'"
+            )
+        rep_skill = str(rep.get("skill_name") or "").strip()
+        if not rep_skill:
+            raise ValueError(f"replay report missing skill_name: {rpath}")
+        if skill_name is None:
+            skill_name = rep_skill
+        elif rep_skill != skill_name:
+            raise ValueError(f"mixed skill_name in suite reports: {skill_name!r} vs {rep_skill!r}")
+
+        cp_sha = str(rep.get("checkpoint_sha256") or "").strip()
+        if not cp_sha:
+            raise ValueError(f"replay report missing checkpoint_sha256: {rpath}")
+        if cp_sha in seen_checkpoints:
+            raise ValueError(f"duplicate checkpoint_sha256 in suite: {cp_sha}")
+        seen_checkpoints.add(cp_sha)
+
+        alts = {str(a.get("alternative_id")): a for a in (rep.get("alternatives") or []) if isinstance(a, dict)}
+        if base_id not in alts:
+            raise ValueError(f"baseline alternative {base_id!r} not found in {rpath.name}")
+        if cand_id not in alts:
+            raise ValueError(f"candidate alternative {cand_id!r} not found in {rpath.name}")
+        base_alt = alts[base_id]
+        cand_alt = alts[cand_id]
+
+        b_sha = str(base_alt.get("bundle_sha256") or "").strip()
+        c_sha = str(cand_alt.get("bundle_sha256") or "").strip()
+        if not b_sha or not c_sha:
+            raise ValueError(f"missing bundle_sha256 for baseline or candidate in {rpath.name}")
+        if baseline_bundle_sha is None:
+            baseline_bundle_sha = b_sha
+        elif b_sha != baseline_bundle_sha:
+            raise ValueError(f"baseline bundle_sha256 mismatch across reports in {rpath.name}")
+        if candidate_bundle_sha is None:
+            candidate_bundle_sha = c_sha
+        elif c_sha != candidate_bundle_sha:
+            raise ValueError(f"candidate bundle_sha256 mismatch across reports in {rpath.name}")
+
+        trials = int(rep.get("trials_per_alternative") or 0)
+        judges = int(rep.get("judges") or 0)
+        min_trials = trials if min_trials is None else min(min_trials, trials)
+        min_judges = judges if min_judges is None else min(min_judges, judges)
+
+        base_det = base_alt.get("deterministic_checks") or {}
+        cand_det = cand_alt.get("deterministic_checks") or {}
+        det_reg = 0
+        det_imp = 0
+        for chk_id in sorted(set(base_det) | set(cand_det)):
+            b_rate = (base_det.get(chk_id) or {}).get("pass_rate")
+            c_rate = (cand_det.get(chk_id) or {}).get("pass_rate")
+            if b_rate is None or c_rate is None:
+                continue
+            if float(c_rate) < float(b_rate):
+                det_reg += 1
+            elif float(c_rate) > float(b_rate):
+                det_imp += 1
+
+        base_crit = base_alt.get("criteria") or {}
+        cand_crit = cand_alt.get("criteria") or {}
+        crit_reg = 0
+        crit_deltas: list[float] = []
+        for cid in sorted(set(base_crit) & set(cand_crit)):
+            b_mean = (base_crit.get(cid) or {}).get("mean_score")
+            c_mean = (cand_crit.get(cid) or {}).get("mean_score")
+            if b_mean is None or c_mean is None:
+                continue
+            delta = round(float(c_mean) - float(b_mean), 4)
+            crit_deltas.append(delta)
+            if delta < 0.0:
+                crit_reg += 1
+                max_criterion_drop = max(max_criterion_drop, abs(delta))
+
+        cp_mean_delta = round(sum(crit_deltas) / len(crit_deltas), 4) if crit_deltas else 0.0
+        mean_deltas.append(cp_mean_delta)
+        total_det_regressions += det_reg
+        total_crit_regressions += crit_reg
+
+        if det_reg > 0 or crit_reg > 0 or cp_mean_delta < 0.0:
+            cp_outcome = "regressed"
+            regressed_checkpoints += 1
+        elif cp_mean_delta > 0.0 or det_imp > 0:
+            cp_outcome = "improved"
+            improved_checkpoints += 1
+        else:
+            cp_outcome = "tied"
+            tied_checkpoints += 1
+
+        checkpoint_rows.append(
+            {
+                "checkpoint_id": str(rep.get("checkpoint_id") or rpath.stem),
+                "checkpoint_sha256": cp_sha,
+                "stage": str(rep.get("stage") or ""),
+                "trials_per_alternative": trials,
+                "judges": judges,
+                "mean_score_delta": cp_mean_delta,
+                "deterministic_regressions": det_reg,
+                "criterion_regressions": crit_reg,
+                "outcome": cp_outcome,
+            }
+        )
+
+    net_mean_score_delta = round(sum(mean_deltas) / len(mean_deltas), 4) if mean_deltas else 0.0
+    if regressed_checkpoints > 0 or total_det_regressions > 0 or total_crit_regressions > 0:
+        verdict = "regressed"
+    elif improved_checkpoints >= 1 and net_mean_score_delta > 0.0:
+        verdict = "improved"
+    elif improved_checkpoints == 0 and net_mean_score_delta == 0.0:
+        verdict = "tied"
+    else:
+        verdict = "tied"
+
+    receipt = {
+        "schema_version": EVAL_RECEIPT_SCHEMA_VERSION,
+        "receipt_kind": "checkpoint_replay_suite",
+        "skill_name": skill_name,
+        "comparison_mode": "prompt_or_skill_only",
+        "baseline_id": base_id,
+        "baseline_bundle_sha256": baseline_bundle_sha,
+        "candidate_id": cand_id,
+        "candidate_bundle_sha256": candidate_bundle_sha,
+        "checkpoint_count": len(checkpoint_rows),
+        "min_trials_per_checkpoint": min_trials or 0,
+        "min_judges_per_checkpoint": min_judges or 0,
+        "improved_checkpoints": improved_checkpoints,
+        "tied_checkpoints": tied_checkpoints,
+        "regressed_checkpoints": regressed_checkpoints,
+        "deterministic_regressions": total_det_regressions,
+        "criterion_regressions": total_crit_regressions,
+        "max_criterion_drop": round(max_criterion_drop, 4),
+        "net_mean_score_delta": net_mean_score_delta,
+        "verdict": verdict,
+        "checkpoints": checkpoint_rows,
+    }
+    receipt["receipt_sha256"] = _sha256_json(receipt)
+
+    if output_path is not None:
+        _write_private_json(Path(output_path).resolve(), receipt)
+    return receipt

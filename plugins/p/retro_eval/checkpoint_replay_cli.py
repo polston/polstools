@@ -13,11 +13,13 @@ from .checkpoint_replay import (
     blind_outputs,
     build_score_packets,
     build_synthetic_pre_goal_demo,
+    build_synthetic_pre_plan_demo,
     discover_skill_revisions,
     extract_checkpoint_from_transcript,
     parse_alternative_spec,
     prepare_replay,
     reconstruct_replay,
+    summarize_replay_suite,
 )
 
 
@@ -56,10 +58,15 @@ def _cmd_extract(args) -> int:
 
 
 def _cmd_demo(args) -> int:
-    cp = build_synthetic_pre_goal_demo(output_path=args.output)
+    stage = getattr(args, "stage", "goal") or "goal"
+    if stage == "plan":
+        cp = build_synthetic_pre_plan_demo(output_path=args.output)
+    else:
+        cp = build_synthetic_pre_goal_demo(output_path=args.output)
     out = {
         "checkpoint_id": cp["checkpoint_id"],
         "checkpoint_sha256": cp["checkpoint_sha256"],
+        "stage": cp["stage"],
         "data_classification": cp["data_classification"],
         "criteria": [c["id"] for c in cp["evaluation_criteria"]],
     }
@@ -139,6 +146,17 @@ def _cmd_aggregate(args) -> int:
     return 0
 
 
+def _cmd_summarize_suite(args) -> int:
+    receipt = summarize_replay_suite(
+        report_paths=list(args.report or []),
+        baseline_id=args.baseline_id,
+        candidate_id=args.candidate_id,
+        output_path=args.output,
+    )
+    print(json.dumps(receipt, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     fmt = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(
@@ -170,7 +188,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--context-file", action="append", default=[], help="Context file active at checkpoint (repeatable).")
     p_ext.add_argument("--checkpoint-id", help="Optional stable checkpoint identifier.")
 
-    p_demo = sub.add_parser("demo-checkpoint", help="Write the built-in public synthetic pre-goal demo checkpoint.")
+    p_demo = sub.add_parser("demo-checkpoint", help="Write a built-in public synthetic demo checkpoint.")
+    p_demo.add_argument("--stage", choices=("goal", "plan"), default="goal", help="Demo checkpoint stage (default: goal).")
     p_demo.add_argument("--output", type=Path, help="Output JSON path for the synthetic checkpoint.")
 
     p_rev = sub.add_parser("list-revisions", help="Discover historical Git revisions of a skill.")
@@ -225,6 +244,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_agg.add_argument("--run-dir", type=Path, required=True, help="Replay run directory.")
     p_agg.add_argument("--responses-file", type=Path, help="Optional JSON array of judge responses in request order.")
 
+    p_suite = sub.add_parser("summarize-suite", help="Summarize multiple distinct checkpoint replay reports into a tamper-checked eval receipt.")
+    p_suite.add_argument("--report", action="append", type=Path, required=True, help="Repeatable replay report.json path (distinct checkpoints).")
+    p_suite.add_argument("--baseline-id", required=True, help="Baseline alternative_id present in every report.")
+    p_suite.add_argument("--candidate-id", required=True, help="Candidate alternative_id present in every report.")
+    p_suite.add_argument("--output", type=Path, help="Optional external output path (must be outside every Git repo).")
+
     return parser
 
 
@@ -240,6 +265,7 @@ def main(argv: list[str] | None = None) -> int:
         "blind": _cmd_blind,
         "score-packets": _cmd_score_packets,
         "aggregate": _cmd_aggregate,
+        "summarize-suite": _cmd_summarize_suite,
     }
     try:
         return dispatch[args.cmd](args)
