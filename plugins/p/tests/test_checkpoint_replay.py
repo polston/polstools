@@ -576,6 +576,42 @@ class CheckpointReplayTests(unittest.TestCase):
             self.assertEqual("improved", json.loads(proc.stdout)["verdict"])
             self.assertTrue(cli_out.is_file())
 
+            # Deterministic-only improvement (tied judge scores, zero regressions) yields verdict='improved'
+            det_only_rep = _make_report("cp-det", "sha-det", base_score=2.0, cand_score=2.0)
+            det_only_rep["alternatives"][0]["deterministic_checks"] = {"c1": {"pass_rate": 0.5}}
+            det_only_rep["alternatives"][1]["deterministic_checks"] = {"c1": {"pass_rate": 1.0}}
+            det_p = tmp_path / "rep-det.json"
+            det_p.write_text(json.dumps(det_only_rep), encoding="utf-8")
+            tie_a = tmp_path / "rep-tie-a.json"
+            tie_a.write_text(json.dumps(_make_report("cp-ta", "sha-ta", base_score=2.0, cand_score=2.0)), encoding="utf-8")
+            tie_b = tmp_path / "rep-tie-b.json"
+            tie_b.write_text(json.dumps(_make_report("cp-tb", "sha-tb", base_score=2.0, cand_score=2.0)), encoding="utf-8")
+            det_receipt = cr.summarize_replay_suite(
+                [det_p, tie_a, tie_b],
+                baseline_id="baseline",
+                candidate_id="candidate",
+            )
+            self.assertEqual("improved", det_receipt["verdict"])
+            self.assertEqual(1, det_receipt["improved_checkpoints"])
+            self.assertEqual(1, det_receipt["deterministic_improvements"])
+            self.assertEqual(0.0, det_receipt["net_mean_score_delta"])
+
+    def test_hash_instruction_source_ignores_pycache_and_bytecode(self):
+        from retro_eval.instruction_manifest import hash_instruction_source
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            clean_dir = tmp_path / "clean"
+            live_dir = tmp_path / "live"
+            (clean_dir / "scripts").mkdir(parents=True)
+            (live_dir / "scripts" / "__pycache__").mkdir(parents=True)
+            for root in (clean_dir, live_dir):
+                (root / "SKILL.md").write_text("---\nname: demo\ndescription: Demo.\n---\n", encoding="utf-8")
+                (root / "scripts" / "helper.py").write_text("X = 1\n", encoding="utf-8")
+            (live_dir / "scripts" / "__pycache__" / "helper.cpython-312.pyc").write_bytes(b"\x00\x01\x02")
+            (live_dir / "scripts" / "helper.pyo").write_bytes(b"\x03\x04")
+            self.assertEqual(hash_instruction_source(clean_dir), hash_instruction_source(live_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -980,22 +980,13 @@ def cmd_unblind_score(args) -> int:
     return 0
 
 
-def _diff_mentions_path(diff_text: str, rel_or_name: str) -> bool:
-    norm = rel_or_name.replace("\\", "/").lstrip("./")
-    for line in diff_text.splitlines():
-        if line.startswith("+++ b/") or line.startswith("diff --git "):
-            if norm in line:
-                return True
-    return False
-
-
 def _file_hash_map(skill_dir: Path) -> dict[str, str]:
     """Hash every non-bytecode file under skill_dir keyed by POSIX relative path."""
     root = Path(skill_dir).resolve()
     result: dict[str, str] = {}
     for p in sorted(root.rglob("*")):
         rel = p.relative_to(root)
-        if "__pycache__" in rel.parts or p.suffix == ".pyc" or not p.is_file():
+        if _is_ignored_cache_path(rel) or not p.is_file():
             continue
         result[rel.as_posix()] = _sha256_bytes(p.read_bytes())
     return result
@@ -1200,6 +1191,8 @@ def cmd_self_check(_args) -> int:
         "blinding_leak_patterns",
         "judge_schema",
         "edit_gate",
+        "local_guidance",
+        "eval_gate",
         "feedback_handoff",
         "checkpoint_replay",
     ):
@@ -1607,7 +1600,7 @@ def main(argv: list[str] | None = None) -> int:
             "  4. judge-packet --round-dir <tmp>/<round> [--judges 2] [--inline] [--context-file <path>]\n"
             "  5. unblind-score --round-dir <tmp>/<round> --responses-file <responses.json>\n"
             "  6. chain-advance --work-dir <tmp> --stage plan --next-stage goal --selected-arm <arm> --promoted-artifact <path>\n"
-            "  7. publish-feedback --disposition ready_edit|needs_experiment|none --skill-name <skill> ...\n"
+            "  7. publish-feedback --scope ephemeral|repo_local|upstream_general --disposition auto|local_guidance|ready_edit|needs_experiment|none ...\n"
         ),
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1742,9 +1735,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Carry actionable sparring feedback to an owning-repo PR, existing link, issue, or single approval request.",
         formatter_class=fmt,
         epilog=(
-            "Exit 0: no_action, opened_pr, linked_existing_pr, opened_issue, or linked_existing_issue.\n"
-            "Exit 1: approval_required (skill_publication, separate from application-goal approval), edit_gate_failed, or evidence_not_publishable.\n"
-            "Exit 2: invalid arguments, unresolved owning repo, or transport error."
+            "Exit 0: no_action, recorded_local_guidance, linked_existing_local_guidance, opened_pr, linked_existing_pr, opened_issue, or linked_existing_issue.\n"
+            "Exit 1: approval_required (local_guidance or skill_publication), scope_required, scope_blocked, edit_gate_failed, eval_gate_failed, or evidence_not_publishable.\n"
+            "Exit 2: invalid arguments, unresolved owning repo, unconfigured backend, or transport error."
         ),
     )
     p_pub.add_argument(

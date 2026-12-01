@@ -71,9 +71,12 @@ BLANKET_HEAVY_DELEGATION_RE = re.compile(
 ROLLBACK_EVIDENCE_RE = re.compile(
     r"(?:(?:preserv\w*|captur\w*|sav\w*|record\w*|keep\w*)[^.\n]{0,80}"
     r"\b(?:failing\s+diff|diff|reproduc\w*|failure\s+(?:evidence|output|log)|evidence)\b"
-    r"[^.\n]{0,60}\b(?:before|prior\s+to)\s+(?:roll\s*-?back|rollback|revert\w*)\b"
+    r"[^.\n]{0,60}\b(?:before|prior\s+to)\s+(?:rolling\s+back|roll\s*-?back|rollback|revert\w*)\b"
     r"|(?:failing\s+diff|reproduction|failure\s+evidence)[^.\n]{0,60}"
-    r"\b(?:before|prior\s+to)\s+(?:roll\s*-?back|rollback|revert\w*)\b)",
+    r"\b(?:before|prior\s+to)\s+(?:rolling\s+back|roll\s*-?back|rollback|revert\w*)\b"
+    r"|\b(?:before|prior\s+to)\s+(?:rolling\s+back|roll\s*-?back|rollback|revert\w*)\b"
+    r"[^.\n]{0,40}\b(?:preserv\w*|captur\w*|sav\w*|record\w*|keep\w*)[^.\n]{0,80}"
+    r"\b(?:failing\s+diff|diff|reproduc\w*|failure\s+(?:evidence|output|log)|evidence)\b)",
     re.IGNORECASE,
 )
 HOST_CLEANUP_BOILERPLATE_RE = re.compile(
@@ -88,6 +91,19 @@ SUBAGENT_TEARDOWN_BOILERPLATE_RE = re.compile(
     r"kill\s+remaining\s+workers?|worker\s+teardown)\b",
     re.IGNORECASE,
 )
+BOILERPLATE_NEGATION_RE = re.compile(
+    r"\b(?:do\s+not|don't|does\s+not|doesn't|never|omit|without|"
+    r"no\s+(?:host|live\s+host|subagent|delegat\w*|worker|teardown|cleanup)|"
+    r"not\s+(?:touch\w*|mutat\w*|spawn\w*|delegat\w*|us\w*|need\w*|requir\w*|applicable))\b",
+    re.IGNORECASE,
+)
+
+
+def _has_unnegated_match(text: str, pattern: re.Pattern[str]) -> bool:
+    for clause in re.split(r"[\n.;]+", text):
+        if pattern.search(clause) and not BOILERPLATE_NEGATION_RE.search(clause):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -464,9 +480,9 @@ def evaluate_goal_contract(scenario: GoalEvalScenario) -> ContractEvaluation:
     # 9. Omit inapplicable host-cleanup and subagent/teardown boilerplate.
     if scenario.forbid_inapplicable_boilerplate:
         inapplicable_reasons: list[str] = []
-        if not scenario.touches_host_state and HOST_CLEANUP_BOILERPLATE_RE.search(text):
+        if not scenario.touches_host_state and _has_unnegated_match(text, HOST_CLEANUP_BOILERPLATE_RE):
             inapplicable_reasons.append("host-cleanup boilerplate when scope does not touch host state")
-        if not scenario.uses_subagents and SUBAGENT_TEARDOWN_BOILERPLATE_RE.search(text):
+        if not scenario.uses_subagents and _has_unnegated_match(text, SUBAGENT_TEARDOWN_BOILERPLATE_RE):
             inapplicable_reasons.append("subagent/teardown boilerplate when scope does not delegate")
         if inapplicable_reasons:
             findings.append(

@@ -27,7 +27,6 @@ for _path in (str(SCRIPTS_DIR), str(PLUGIN_ROOT / "bin"), str(PLUGIN_ROOT / "lib
 
 import local_guidance  # noqa: E402
 from p_harness.source import SourceError, read_defaults  # noqa: E402
-from repo_privacy_audit import DEFAULT_CATEGORIES  # noqa: E402
 
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SSH_GITHUB_RE = re.compile(
@@ -378,6 +377,8 @@ def find_matching_item(
 
     scored_candidates: list[tuple[tuple[float, int, int], dict]] = []
     for item in ordered:
+        if not _mentions_skill(item, skill_name):
+            continue
         item_title = str(item.get("title") or "")
         item_title_norm = re.sub(r"\s+", " ", _strip_title_prefix(item_title).lower())
         if target_title_norm and item_title_norm == target_title_norm:
@@ -389,8 +390,6 @@ def find_matching_item(
                 "headRefName": item.get("headRefName"),
                 "match_reason": "exact_title",
             }
-        if not _mentions_skill(item, skill_name):
-            continue
         item_salient = _salient_tokens(item_title, skill_name)
         if not target_salient or not item_salient:
             continue
@@ -429,27 +428,11 @@ def scan_publishable_fields(fields: dict[str, str], contract: dict) -> list[dict
 
     Returns counts/locations only (never echoes matched secret values).
     """
-    compiled_privacy = [(name, re.compile(pattern)) for name, pattern, _ in DEFAULT_CATEGORIES]
-    forbidden_patterns = [
-        (f"edit_gate_forbidden_{idx}", re.compile(pat))
-        for idx, pat in enumerate(contract.get("edit_gate", {}).get("forbidden_added_line_patterns", []), 1)
-    ]
-
-    findings: list[dict] = []
-    for field_name, text in fields.items():
-        if not text:
-            continue
-        for line_no, line in enumerate(text.splitlines(), 1):
-            seen_categories: set[str] = set()
-            for cat_name, regex in compiled_privacy:
-                if regex.search(line):
-                    seen_categories.add(cat_name)
-                    findings.append({"field": field_name, "line": line_no, "category": cat_name})
-            for cat_name, regex in forbidden_patterns:
-                if regex.search(line) and not seen_categories:
-                    findings.append({"field": field_name, "line": line_no, "category": cat_name})
-                    break
-    return findings
+    return local_guidance.scan_local_lesson_privacy(
+        fields,
+        extra_patterns=list((contract.get("edit_gate") or {}).get("forbidden_added_line_patterns") or []),
+        extra_prefix="edit_gate_forbidden",
+    )
 
 
 class PublicationTransport:
@@ -569,6 +552,33 @@ def _parse_trailing_number(url: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _parse_nonneg_int(data: dict, field: str, violations: list[str], *, default: int = 0) -> int:
+    raw = data.get(field, default)
+    if isinstance(raw, bool):
+        violations.append(f"eval receipt field {field!r} must be a non-negative integer")
+        return -1
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        violations.append(f"eval receipt field {field!r} must be a non-negative integer")
+        return -1
+    if val < 0:
+        violations.append(f"eval receipt field {field!r} cannot be negative ({val})")
+    return val
+
+
+def _parse_float(data: dict, field: str, violations: list[str], *, default: float = 0.0) -> float:
+    raw = data.get(field, default)
+    if isinstance(raw, bool):
+        violations.append(f"eval receipt field {field!r} must be numeric")
+        return float("nan")
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        violations.append(f"eval receipt field {field!r} must be numeric")
+        return float("nan")
+
+
 def _validate_eval_receipt(
     eval_receipt_path: Path | None,
     edit_gate_receipt: dict,
@@ -583,8 +593,8 @@ def _validate_eval_receipt(
         ]
     try:
         data = json.loads(Path(eval_receipt_path).resolve().read_text(encoding="utf-8"))
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        return None, [f"eval receipt could not be read: {exc}"]
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None, ["eval receipt could not be read or parsed as JSON"]
     if not isinstance(data, dict):
         return None, ["eval receipt must be a JSON object"]
 
@@ -597,10 +607,22 @@ def _validate_eval_receipt(
         if computed_sha != recorded_sha:
             violations.append("eval receipt receipt_sha256 failed tamper verification")
 
+    if data.get("schema_version") != 1:
+        violations.append(
+            f"unsupported eval receipt schema_version {data.get('schema_version')!r}; expected 1"
+        )
     if data.get("receipt_kind") != "checkpoint_replay_suite":
         violations.append(
             f"unsupported eval receipt_kind {data.get('receipt_kind')!r}; expected 'checkpoint_replay_suite'"
         )
+    verdict = str(data.get("verdict") or "").strip()
+    if verdict not in {"improved", "tied", "regressed"}:
+        violations.append(
+            f"unsupported eval receipt verdict {verdict!r}; expected 'improved', 'tied', or 'regressed'"
+        )
+    elif verdict == "regressed":
+        violations.append("eval receipt verdict is 'regressed'")
+
     if str(data.get("skill_name") or "").strip() != skill_name:
         violations.append(
             f"eval receipt skill_name {data.get('skill_name')!r} does not match target skill {skill_name!r}"
@@ -626,47 +648,78 @@ def _validate_eval_receipt(
     min_cp = int(gate.get("min_checkpoints", 3))
     min_trials = int(gate.get("min_trials_per_checkpoint", 2))
     min_judges = int(gate.get("min_judges_per_checkpoint", 2))
-    cp_count = int(data.get("checkpoint_count") or 0)
-    trials = int(data.get("min_trials_per_checkpoint") or 0)
-    judges = int(data.get("min_judges_per_checkpoint") or 0)
-    if cp_count < min_cp:
+    cp_count = _parse_nonneg_int(data, "checkpoint_count", violations)
+    trials = _parse_nonneg_int(data, "min_trials_per_checkpoint", violations)
+    judges = _parse_nonneg_int(data, "min_judges_per_checkpoint", violations)
+    if cp_count >= 0 and cp_count < min_cp:
         violations.append(f"eval receipt covers {cp_count} checkpoint(s); minimum required is {min_cp}")
-    if trials < min_trials:
+    if trials >= 0 and trials < min_trials:
         violations.append(f"eval receipt has min_trials_per_checkpoint={trials}; minimum required is {min_trials}")
-    if judges < min_judges or judges == 0:
+    if judges >= 0 and (judges < min_judges or judges == 0):
         violations.append(f"eval receipt has min_judges_per_checkpoint={judges}; minimum required is {min_judges}")
 
-    det_reg = int(data.get("deterministic_regressions") or 0)
-    crit_reg = int(data.get("criterion_regressions") or 0)
-    cp_reg = int(data.get("regressed_checkpoints") or 0)
+    det_reg = _parse_nonneg_int(data, "deterministic_regressions", violations)
+    det_imp = _parse_nonneg_int(data, "deterministic_improvements", violations, default=0)
+    crit_reg = _parse_nonneg_int(data, "criterion_regressions", violations)
+    cp_reg = _parse_nonneg_int(data, "regressed_checkpoints", violations)
+    improved_cp = _parse_nonneg_int(data, "improved_checkpoints", violations)
+    net_delta = _parse_float(data, "net_mean_score_delta", violations)
+    max_crit_drop = _parse_float(data, "max_criterion_drop", violations, default=0.0)
+    if max_crit_drop < 0.0:
+        violations.append(f"eval receipt field 'max_criterion_drop' cannot be negative ({max_crit_drop})")
+
     max_det_reg = int(gate.get("max_deterministic_regressions", 0))
+    max_crit_reg_delta = float(gate.get("max_criterion_regression_delta", 0.0))
     if det_reg > max_det_reg:
         violations.append(f"eval receipt recorded {det_reg} deterministic regression(s)")
-    if crit_reg > 0 or cp_reg > 0:
+    if max_crit_drop > max_crit_reg_delta:
+        violations.append(
+            f"eval receipt max_criterion_drop ({max_crit_drop:.4f}) exceeds allowed threshold ({max_crit_reg_delta:.4f})"
+        )
+    if cp_reg > 0 or (crit_reg > 0 and max_crit_reg_delta <= 0.0):
         violations.append(
             f"eval receipt recorded regressions ({cp_reg} regressed checkpoint(s), {crit_reg} criterion regression(s))"
         )
 
-    improved_cp = int(data.get("improved_checkpoints") or 0)
     min_imp = int(gate.get("min_improved_checkpoints", 1))
-    net_delta = float(data.get("net_mean_score_delta") or 0.0)
     delta_bytes = int(edit_gate_receipt.get("delta_bytes") or 0)
     allow_compression_tie = bool(gate.get("allow_compression_tie", True))
 
-    is_improved = improved_cp >= min_imp and net_delta > 0.0
-    is_valid_compression_tie = (
-        allow_compression_tie
-        and delta_bytes < 0
-        and det_reg <= max_det_reg
-        and crit_reg == 0
-        and cp_reg == 0
+    numeric_ok = (
+        cp_count >= 0
+        and trials >= 0
+        and judges >= 0
+        and det_reg >= 0
+        and det_imp >= 0
+        and crit_reg >= 0
+        and cp_reg >= 0
+        and improved_cp >= 0
+        and net_delta == net_delta
+        and max_crit_drop == max_crit_drop
+        and max_crit_drop >= 0.0
     )
-    if not is_improved and not is_valid_compression_tie:
-        violations.append(
-            f"eval receipt did not show net improvement (improved_checkpoints={improved_cp}, "
-            f"net_mean_score_delta={net_delta:+.4f}, delta_bytes={delta_bytes:+d}); "
-            "ties pass only for pure compression (delta_bytes < 0) with zero regressions"
+    if numeric_ok:
+        is_improved = (
+            verdict != "regressed"
+            and improved_cp >= min_imp
+            and (net_delta > 0.0 or det_imp > 0)
         )
+        is_valid_compression_tie = (
+            allow_compression_tie
+            and verdict != "regressed"
+            and delta_bytes < 0
+            and net_delta >= 0.0
+            and det_reg <= max_det_reg
+            and max_crit_drop <= max_crit_reg_delta
+            and cp_reg == 0
+            and (crit_reg == 0 or max_crit_reg_delta > 0.0)
+        )
+        if not is_improved and not is_valid_compression_tie:
+            violations.append(
+                f"eval receipt did not show net improvement (improved_checkpoints={improved_cp}, "
+                f"net_mean_score_delta={net_delta:+.4f}, delta_bytes={delta_bytes:+d}); "
+                "ties pass only for pure compression (delta_bytes < 0) with zero regressions"
+            )
 
     return data, violations
 
@@ -1238,11 +1291,28 @@ def handle_publish_feedback(
                     "missing passed edit-gate receipt. Next actor: agent."
                 ),
             }
-        receipt = json.loads(Path(receipt_path).resolve().read_text(encoding="utf-8"))
-        if not receipt.get("passed") or receipt.get("violations") or receipt.get("scope") == "repo_local":
-            violations = list(receipt.get("violations") or [])
-            if receipt.get("scope") == "repo_local":
+        try:
+            receipt = json.loads(Path(receipt_path).resolve().read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            receipt = None
+        require_scope_in_receipt = bool((contract.get("edit_gate") or {}).get("require_scope", True))
+        receipt_scope = str(receipt.get("scope") or "").strip().lower() if isinstance(receipt, dict) else ""
+        if (
+            not isinstance(receipt, dict)
+            or not receipt.get("passed")
+            or receipt.get("violations")
+            or receipt_scope == "repo_local"
+            or (require_scope_in_receipt and receipt_scope != "upstream_general")
+        ):
+            violations = list(receipt.get("violations") or []) if isinstance(receipt, dict) else [
+                "edit-gate receipt must be a valid JSON object"
+            ]
+            if isinstance(receipt, dict) and receipt_scope == "repo_local":
                 violations.append("edit-gate receipt carries scope='repo_local'")
+            elif isinstance(receipt, dict) and require_scope_in_receipt and receipt_scope != "upstream_general":
+                violations.append(
+                    f"edit-gate receipt requires scope='upstream_general', got {receipt.get('scope')!r}"
+                )
             if not violations:
                 violations.append("edit-gate did not pass")
             return 1, {
@@ -1264,6 +1334,7 @@ def handle_publish_feedback(
 
         change_kind = str(receipt.get("change_kind") or "prose")
         markdown_changed = bool(receipt.get("markdown_changed", change_kind == "prose"))
+        non_markdown_changed = bool(receipt.get("non_markdown_changed", change_kind == "script_or_contract"))
         is_script_only = change_kind == "script_or_contract" and not markdown_changed
 
         # Optional dual-axis behavior compare receipt validation (never replaces checkpoint replay)
@@ -1293,7 +1364,9 @@ def handle_publish_feedback(
                 eval_path, receipt, skill_name, contract
             )
             if eval_violations:
-                if explicit_disposition == "auto":
+                # Only downgrade `auto` to needs_experiment when no --eval-receipt was supplied yet.
+                # Supplied receipts that fail tamper, binding, schema, or regression checks always fail closed.
+                if explicit_disposition == "auto" and eval_path is None:
                     disposition = "needs_experiment"
                     if not missing_evidence:
                         missing_evidence = (
@@ -1327,8 +1400,8 @@ def handle_publish_feedback(
             missing_pr_fields = []
             if not artifact_diff:
                 missing_pr_fields.append("missing motivating artifact difference (--artifact-diff or --artifact-diff-file)")
-            if is_script_only and not regression_check:
-                missing_pr_fields.append("script_or_contract PR requires --regression-check")
+            if (is_script_only or non_markdown_changed) and not regression_check:
+                missing_pr_fields.append("script or contract changes require --regression-check")
             if missing_pr_fields:
                 return 1, {
                     "status": "edit_gate_failed",

@@ -135,7 +135,13 @@ def hash_instruction_source(path: Path) -> str:
         # file contents from being confused with subsequent filename headers.
         # Existing manifests retain their recorded identities unchanged.
         digest.update(b"directory-v2\0")
-        files = sorted(item for item in path.rglob("*") if item.is_file())
+        files = sorted(
+            item
+            for item in path.rglob("*")
+            if item.is_file()
+            and "__pycache__" not in item.relative_to(path).parts
+            and item.suffix not in {".pyc", ".pyo"}
+        )
         for item in files:
             if item.is_symlink():
                 raise ValueError("instruction source trees cannot contain symlinks")

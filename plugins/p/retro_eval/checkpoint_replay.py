@@ -1863,6 +1863,7 @@ def summarize_replay_suite(
     tied_checkpoints = 0
     regressed_checkpoints = 0
     total_det_regressions = 0
+    total_det_improvements = 0
     total_crit_regressions = 0
     max_criterion_drop = 0.0
     mean_deltas: list[float] = []
@@ -1955,6 +1956,7 @@ def summarize_replay_suite(
         cp_mean_delta = round(sum(crit_deltas) / len(crit_deltas), 4) if crit_deltas else 0.0
         mean_deltas.append(cp_mean_delta)
         total_det_regressions += det_reg
+        total_det_improvements += det_imp
         total_crit_regressions += crit_reg
 
         if det_reg > 0 or crit_reg > 0 or cp_mean_delta < 0.0:
@@ -1975,6 +1977,7 @@ def summarize_replay_suite(
                 "trials_per_alternative": trials,
                 "judges": judges,
                 "mean_score_delta": cp_mean_delta,
+                "deterministic_improvements": det_imp,
                 "deterministic_regressions": det_reg,
                 "criterion_regressions": crit_reg,
                 "outcome": cp_outcome,
@@ -1984,10 +1987,8 @@ def summarize_replay_suite(
     net_mean_score_delta = round(sum(mean_deltas) / len(mean_deltas), 4) if mean_deltas else 0.0
     if regressed_checkpoints > 0 or total_det_regressions > 0 or total_crit_regressions > 0:
         verdict = "regressed"
-    elif improved_checkpoints >= 1 and net_mean_score_delta > 0.0:
+    elif improved_checkpoints >= 1 and (net_mean_score_delta > 0.0 or total_det_improvements > 0):
         verdict = "improved"
-    elif improved_checkpoints == 0 and net_mean_score_delta == 0.0:
-        verdict = "tied"
     else:
         verdict = "tied"
 
@@ -2006,6 +2007,7 @@ def summarize_replay_suite(
         "improved_checkpoints": improved_checkpoints,
         "tied_checkpoints": tied_checkpoints,
         "regressed_checkpoints": regressed_checkpoints,
+        "deterministic_improvements": total_det_improvements,
         "deterministic_regressions": total_det_regressions,
         "criterion_regressions": total_crit_regressions,
         "max_criterion_drop": round(max_criterion_drop, 4),

@@ -1669,7 +1669,7 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertTrue(out_dup["reused_existing"])
             self.assertEqual(first_content, lessons_file.read_text(encoding="utf-8"))
 
-            # 6. Private content blocked without echoing raw secret values
+            # 6. Private content blocked without echoing raw secret values (including direct store API, skill_name, lesson_id)
             sample_home = "/" + "Users" + "/demo/secret-dir"
             rc_priv, out_priv = fh.handle_publish_feedback(
                 argparse.Namespace(
@@ -1683,7 +1683,69 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertEqual("evidence_not_publishable", out_priv["status"])
             self.assertNotIn(sample_home, json.dumps(out_priv))
 
-            # 7. Size cap exceeded blocked cleanly
+            direct_store = lg.MarkdownFileGuidanceStore(target_repo)
+            synthetic_uuid = "-".join(("123e4567", "e89b", "12d3", "a456", "426614174000"))
+            direct_priv = direct_store.record_lesson(
+                lg.LocalLessonEntry(
+                    lesson_id=synthetic_uuid,
+                    title="UUID key leak check",
+                    applies_when="Always",
+                    guidance="Clean guidance body.",
+                    skill_name="writing-plans",
+                ),
+                dry_run=True,
+            )
+            self.assertEqual("blocked_private_content", direct_priv["status"])
+            self.assertNotIn("entry", direct_priv)
+            self.assertNotIn(synthetic_uuid, json.dumps(direct_priv))
+
+            # 6b. Non-ASCII titles, long shared-prefix titles, and multiline/### headings do not collide or corrupt parsing
+            non_ascii_a = direct_store.record_lesson(
+                lg.LocalLessonEntry(lesson_id="", title="設定ファイル検証ルール", applies_when="Always", guidance="First rule."),
+                dry_run=False,
+            )
+            non_ascii_b = direct_store.record_lesson(
+                lg.LocalLessonEntry(lesson_id="", title="ビルドキャッシュ管理手順", applies_when="Always", guidance="Second rule."),
+                dry_run=False,
+            )
+            self.assertEqual("recorded", non_ascii_a["status"])
+            self.assertEqual("recorded", non_ascii_b["status"])
+            self.assertNotEqual(non_ascii_a["entry"]["lesson_id"], non_ascii_b["entry"]["lesson_id"])
+
+            shared_prefix = "Always verify downstream contract schema invariants before "
+            long_a = direct_store.record_lesson(
+                lg.LocalLessonEntry(lesson_id="", title=shared_prefix + "alpha", applies_when="Always", guidance="Alpha rule."),
+                dry_run=False,
+            )
+            long_b = direct_store.record_lesson(
+                lg.LocalLessonEntry(lesson_id="", title=shared_prefix + "beta", applies_when="Always", guidance="Beta rule."),
+                dry_run=False,
+            )
+            self.assertEqual("recorded", long_a["status"])
+            self.assertEqual("recorded", long_b["status"])
+            self.assertNotEqual(long_a["entry"]["lesson_id"], long_b["entry"]["lesson_id"])
+
+            count_before = len(direct_store.list_lessons())
+            multiline_res = direct_store.record_lesson(
+                lg.LocalLessonEntry(
+                    lesson_id="",
+                    title="Multiline\ntitle check",
+                    applies_when="When editing\n### Fake heading",
+                    guidance="Line one.\n### Spurious heading\nLine two.",
+                ),
+                dry_run=False,
+            )
+            self.assertEqual("recorded", multiline_res["status"])
+            self.assertEqual(count_before + 1, len(direct_store.list_lessons()))
+
+            # 6c. CLAUDE.md-only repo reports discovered guidance instead of claiming none was found
+            claude_only_repo = tmp_path / "claude-only-app"
+            claude_only_repo.mkdir()
+            (claude_only_repo / "CLAUDE.md").write_text("# Claude rules\n", encoding="utf-8")
+            disc_claude = lg.discover_local_guidance_targets(claude_only_repo)
+            self.assertNotIn("No existing repo guidance file was detected", disc_claude["recommendation_reason"])
+
+            # 7. Size cap exceeded blocked cleanly; zero or negative max_bytes rejected instead of defaulting
             small_contract = json.loads(json.dumps(contract))
             small_contract["local_guidance"]["max_bytes"] = 200
             rc_cap, out_cap = fh.handle_publish_feedback(
@@ -1696,17 +1758,25 @@ class SparringSkillsTests(unittest.TestCase):
             )
             self.assertEqual(1, rc_cap)
             self.assertEqual("blocked_local_guidance_size_cap", out_cap["action"])
+            for bad_cap in (0, -10):
+                with self.assertRaisesRegex(ValueError, "max_bytes must be a positive integer"):
+                    lg.resolve_guidance_store(target_repo, config={"max_bytes": bad_cap})
 
-            # 8. Containment, symlink escape, plugin-repo refusal, and memory_service refusal
-            with self.assertRaises(ValueError):
-                lg.MarkdownFileGuidanceStore(target_repo, "../escape.md")
+            # 8. Containment, directory/.git refusal, symlink escape, plugin-repo refusal, and memory_service refusal
+            for bad_rel in ("../escape.md", ".", "", ".agents", ".git/config"):
+                with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_rel!r}"):
+                    lg.MarkdownFileGuidanceStore(target_repo, bad_rel)
 
             outside = tmp_path / "outside.md"
             outside.write_text("# outside\n", encoding="utf-8")
             sym = target_repo / ".agents" / "escape-link.md"
-            os.symlink(outside, sym)
-            with self.assertRaises(ValueError):
-                lg.MarkdownFileGuidanceStore(target_repo, ".agents/escape-link.md")
+            try:
+                os.symlink(outside, sym)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                with self.assertRaises(ValueError):
+                    lg.MarkdownFileGuidanceStore(target_repo, ".agents/escape-link.md")
 
             plugin_repo = tmp_path / "owning-plugin-repo"
             plugin_repo.mkdir()
@@ -1844,7 +1914,8 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertEqual("eval_gate_failed", out_missing["status"])
             self.assertEqual([], t1.prs)
 
-            # 2. disposition='auto' downgrades unbenchmarked prose edit to needs_experiment issue
+            # 2. disposition='auto' downgrades ONLY missing --eval-receipt to needs_experiment;
+            #    explicit tampered or regressed receipts ALWAYS fail closed!
             t_auto = _Transport()
             rc_auto, out_auto = fh.handle_publish_feedback(
                 argparse.Namespace(disposition="auto", edit_gate_receipt=prose_gate, eval_receipt=None, **base_kwargs),
@@ -1857,9 +1928,30 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertEqual(1, len(t_auto.issues))
             self.assertEqual(0, len(t_auto.prs))
 
+            for fail_label, bad_ev in (
+                ("tampered", _write_eval("e_auto_tamper.json", tamper=True)),
+                ("regressed", _write_eval("e_auto_reg.json", regressed_checkpoints=1, verdict="regressed")),
+            ):
+                with self.subTest(auto_fail_closed=fail_label):
+                    t_af = _Transport()
+                    rc_af, out_af = fh.handle_publish_feedback(
+                        argparse.Namespace(disposition="auto", edit_gate_receipt=prose_gate, eval_receipt=bad_ev, **base_kwargs),
+                        contract=contract,
+                        transport=t_af,
+                    )
+                    self.assertEqual(1, rc_af, out_af)
+                    self.assertEqual("eval_gate_failed", out_af["status"])
+                    self.assertEqual([], t_af.issues)
+                    self.assertEqual([], t_af.prs)
+
             # 3. Every invalid eval receipt case fails closed with eval_gate_failed
             bad_cases = (
                 ("tampered", _write_eval("e_tamper.json", tamper=True), prose_gate),
+                ("bad_schema", _write_eval("e_schema.json", schema_version=2), prose_gate),
+                ("bad_verdict", _write_eval("e_verdict.json", verdict="unknown"), prose_gate),
+                ("non_numeric", _write_eval("e_str.json", checkpoint_count="three"), prose_gate),
+                ("negative_count", _write_eval("e_neg.json", deterministic_regressions=-1), prose_gate),
+                ("criterion_drop", _write_eval("e_drop.json", max_criterion_drop=0.25), prose_gate),
                 ("too_few_checkpoints", _write_eval("e_cp2.json", checkpoint_count=2), prose_gate),
                 ("too_few_trials", _write_eval("e_t1.json", min_trials_per_checkpoint=1), prose_gate),
                 ("zero_judges", _write_eval("e_j0.json", min_judges_per_checkpoint=0), prose_gate),
@@ -1870,7 +1962,7 @@ class SparringSkillsTests(unittest.TestCase):
                 ("cross_harness_mode", _write_eval("e_mode.json", comparison_mode="cross_harness_config"), prose_gate),
                 (
                     "non_compression_tie",
-                    _write_eval("e_tie.json", improved_checkpoints=0, net_mean_score_delta=0.0, verdict="tie"),
+                    _write_eval("e_tie.json", improved_checkpoints=0, net_mean_score_delta=0.0, verdict="tied"),
                     prose_gate,
                 ),
             )
@@ -1886,14 +1978,14 @@ class SparringSkillsTests(unittest.TestCase):
                     self.assertEqual("eval_gate_failed", out_b["status"])
                     self.assertEqual([], tb.prs)
 
-            # 4. Pure compression tie (delta_bytes < 0, zero regressions) passes!
+            # 4. Pure compression tie (delta_bytes < 0, zero regressions) and deterministic-only improvement pass
             tie_eval = _write_eval(
                 "e_compress_tie.json",
                 improved_checkpoints=0,
                 tied_checkpoints=3,
                 regressed_checkpoints=0,
                 net_mean_score_delta=0.0,
-                verdict="tie",
+                verdict="tied",
             )
             t_comp = _Transport()
             rc_comp, out_comp = fh.handle_publish_feedback(
@@ -1903,6 +1995,69 @@ class SparringSkillsTests(unittest.TestCase):
             )
             self.assertEqual(0, rc_comp, out_comp)
             self.assertEqual("opened_pr", out_comp["action"])
+
+            det_imp_eval = _write_eval(
+                "e_det_imp.json",
+                improved_checkpoints=1,
+                tied_checkpoints=2,
+                regressed_checkpoints=0,
+                deterministic_improvements=1,
+                net_mean_score_delta=0.0,
+                verdict="improved",
+            )
+            t_det = _Transport()
+            rc_det, out_det = fh.handle_publish_feedback(
+                argparse.Namespace(disposition="ready_edit", edit_gate_receipt=prose_gate, eval_receipt=det_imp_eval, **base_kwargs),
+                contract=contract,
+                transport=t_det,
+            )
+            self.assertEqual(0, rc_det, out_det)
+            self.assertEqual("opened_pr", out_det["action"])
+
+            # 4b. Edit-gate receipt missing upstream_general scope fails closed; mixed prose+script PR requires --regression-check
+            no_scope_gate = tmp_path / "no-scope-gate.json"
+            no_scope_gate.write_text(
+                json.dumps({"passed": True, "change_kind": "prose", "before_sha256": b_sha, "after_sha256": a_sha, "violations": []}),
+                encoding="utf-8",
+            )
+            rc_ns, out_ns = fh.handle_publish_feedback(
+                argparse.Namespace(disposition="ready_edit", edit_gate_receipt=no_scope_gate, eval_receipt=det_imp_eval, **base_kwargs),
+                contract=contract,
+                transport=_Transport(),
+            )
+            self.assertEqual(1, rc_ns)
+            self.assertEqual("edit_gate_failed", out_ns["status"])
+
+            mixed_gate = tmp_path / "mixed-gate.json"
+            mixed_gate.write_text(
+                json.dumps(
+                    {
+                        "passed": True,
+                        "scope": "upstream_general",
+                        "change_kind": "prose",
+                        "markdown_changed": True,
+                        "non_markdown_changed": True,
+                        "before_sha256": b_sha,
+                        "after_sha256": a_sha,
+                        "delta_bytes": 10,
+                        "after_bytes": 4000,
+                        "violations": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_mix, out_mix = fh.handle_publish_feedback(
+                argparse.Namespace(
+                    disposition="ready_edit",
+                    edit_gate_receipt=mixed_gate,
+                    eval_receipt=det_imp_eval,
+                    **{**base_kwargs, "regression_check": ""},
+                ),
+                contract=contract,
+                transport=_Transport(),
+            )
+            self.assertEqual(1, rc_mix)
+            self.assertEqual("blocked_missing_pr_evidence", out_mix["action"])
 
             # 5. script_or_contract bypasses --eval-receipt when --regression-check is given, blocks when missing
             t_script = _Transport()
@@ -1997,6 +2152,27 @@ class SparringSkillsTests(unittest.TestCase):
             finding_summary="Audit sibling files and isolate test fixtures during plan check verify workflow.",
         )
         self.assertIsNone(m_none)
+
+        # 1b. Cross-skill exact_title collision must NOT match across different skills
+        other_skill_items = [
+            {
+                "number": 41,
+                "title": "fix(writing-plans): omit inapplicable boilerplate",
+                "url": "https://github.com/org-demo/plugin-p/issues/41",
+                "body": "Applies to writing-plans only.",
+            }
+        ]
+        m_cross = fh.find_matching_item(
+            other_skill_items,
+            kind="issue",
+            marker_prefix="sparring-feedback-key:",
+            feedback_key="writing-goals:omit-inapplicable-boilerplate",
+            branch_name=None,
+            skill_name="writing-goals",
+            title="fix(writing-goals): omit inapplicable boilerplate",
+            finding_summary="",
+        )
+        self.assertIsNone(m_cross)
 
         # 2. Exact rational 2/3 boundary (2 shared out of 3 union salient tokens) matches; 2/4 does not
         two_of_three = [

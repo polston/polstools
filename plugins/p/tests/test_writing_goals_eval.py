@@ -245,6 +245,25 @@ class WritingGoalsEvalSuiteTests(unittest.TestCase):
         self.assertTrue(ok.passed, ok.defects)
         self.assertEqual("complete_contract", ok.label)
 
+        for idx, wording in enumerate(
+            (
+                "preserve failing diff or reproduction evidence before rolling back.",
+                "Before rolling back, capture the failing diff and reproduction output.",
+                "Prior to reverting failed edits, record the reproduction evidence.",
+            ),
+            1,
+        ):
+            with self.subTest(wording_idx=idx):
+                alt_ok = evaluate_goal_contract(
+                    GoalEvalScenario(
+                        scenario_id=f"claude_rollback_wording_{idx}",
+                        harness="claude",
+                        contract_text=base.format(rollback_clause=wording),
+                        has_rollback_step=True,
+                    )
+                )
+                self.assertTrue(alt_ok.passed, alt_ok.defects)
+
         bad = evaluate_goal_contract(
             GoalEvalScenario(
                 scenario_id="claude_rollback_without_evidence",
@@ -305,6 +324,18 @@ class WritingGoalsEvalSuiteTests(unittest.TestCase):
         self.assertFalse(subagent_bloat.passed)
         self.assertEqual("harness_coupled", subagent_bloat.label)
         self.assertIn("inapplicable_boilerplate", {d.code for d in subagent_bloat.defects})
+
+        negated = evaluate_goal_contract(
+            GoalEvalScenario(
+                scenario_id="claude_negated_scope_boundaries",
+                harness="claude",
+                contract_text=clean_text + "Do not touch live host state or spawn subagents.\n",
+                touches_host_state=False,
+                uses_subagents=False,
+                forbid_inapplicable_boilerplate=True,
+            )
+        )
+        self.assertTrue(negated.passed, negated.defects)
 
 
 if __name__ == "__main__":

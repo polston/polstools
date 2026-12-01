@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
-import json
+import hashlib
 from pathlib import Path
 import re
 import sys
@@ -28,44 +28,78 @@ _SECTION_HEADING_RE = re.compile(r"^###\s+(.+?)\s*$", re.MULTILINE)
 
 
 def _sanitize_id(raw: str, max_len: int = 48) -> str:
-    slug = re.sub(r"[^a-z0-9-]+", "-", str(raw or "").lower()).strip("-")
-    return slug[:max_len].strip("-") or "lesson"
+    raw_norm = re.sub(r"\s+", " ", str(raw or "").strip().lower())
+    if not raw_norm:
+        return "lesson"
+    full_slug = re.sub(r"[^a-z0-9-]+", "-", raw_norm).strip("-")
+    digest = hashlib.sha256(raw_norm.encode("utf-8")).hexdigest()[:8]
+    if not full_slug:
+        return f"lesson-{digest}"
+    if len(full_slug) > max_len or any(ord(ch) > 127 for ch in raw_norm):
+        prefix = full_slug[: max(1, max_len - 9)].rstrip("-") or "lesson"
+        return f"{prefix}-{digest}"
+    return full_slug
 
 
 def _normalize_title(raw: str) -> str:
     return re.sub(r"\s+", " ", str(raw or "").strip().lower())
 
 
-def _check_contained_no_symlink(workspace_root: Path, candidate: Path) -> Path:
-    """Resolve candidate relative to workspace_root and refuse escapes or symlinks."""
-    root = workspace_root.resolve()
-    raw_target = candidate if candidate.is_absolute() else (root / candidate)
+def _flatten_single_line(raw: str) -> str:
+    return re.sub(r"\s+", " ", str(raw or "").strip())
 
-    # Walk lexical parents inside root before resolving to catch symlinks on any segment.
-    try:
-        rel = raw_target.relative_to(root) if raw_target.is_absolute() else candidate
-    except ValueError:
-        resolved = raw_target.resolve()
-        try:
-            rel = resolved.relative_to(root)
-        except ValueError as exc:
-            raise ValueError("local guidance path must stay inside the target repository") from exc
+
+def _sanitize_bullet_field(raw: str) -> str:
+    lines = [line.rstrip() for line in str(raw or "").strip().splitlines()]
+    if not lines:
+        return ""
+    # Prefix continuation lines so an embedded '### ' heading can never appear at column 0.
+    return "\n".join([lines[0], *(f"  {line}" if line else "" for line in lines[1:])])
+
+
+def _check_contained_no_symlink(workspace_root: Path, candidate: Path) -> Path:
+    """Resolve candidate relative to workspace_root and refuse escapes, symlinks, dirs, or .git."""
+    raw_root = Path(workspace_root)
+    root = raw_root.resolve()
+    cand = Path(candidate)
+
+    if cand.is_absolute():
+        rel = None
+        for base in (root, raw_root):
+            try:
+                rel = cand.relative_to(base)
+                break
+            except ValueError:
+                continue
+        if rel is None:
+            raise ValueError("local guidance path must stay inside the target repository")
+    else:
+        rel = cand
+
+    parts = [part for part in rel.parts if part not in ("", ".")]
+    if not parts:
+        raise ValueError("local guidance path must name a file inside the target repository, not a directory")
 
     cur = root
-    for part in rel.parts:
-        if part in ("", "."):
-            continue
+    for part in parts:
         if part == "..":
             raise ValueError("local guidance path must not traverse above the target repository")
+        if part.lower() == ".git":
+            raise ValueError("local guidance path must not target repository .git internals")
         cur = cur / part
         if cur.is_symlink():
             raise ValueError(f"local guidance path refuses symlink component: {part!r}")
+
+    if cur.is_dir():
+        raise ValueError("local guidance path must name a file, not an existing directory")
 
     resolved_target = cur.resolve()
     try:
         resolved_target.relative_to(root)
     except ValueError as exc:
         raise ValueError("local guidance path escapes the target repository") from exc
+    if resolved_target == root or resolved_target.is_dir():
+        raise ValueError("local guidance path must name a file, not a directory")
     return resolved_target
 
 
@@ -140,6 +174,12 @@ def discover_local_guidance_targets(
             if has_claude
             else f"Keep durable standing repo rules in `AGENTS.md` or place skill-specific repo reminders in `{recommended}`."
         )
+    elif discovered:
+        recommended = default_rel.as_posix()
+        recommendation_reason = (
+            f"Existing repo guidance files were detected; keep standing rules in them "
+            f"or place skill-specific repo reminders in `{recommended}`."
+        )
     else:
         recommended = default_rel.as_posix()
         recommendation_reason = (
@@ -154,11 +194,16 @@ def discover_local_guidance_targets(
     }
 
 
-def scan_local_lesson_privacy(fields: dict[str, str], extra_patterns: list[str] | None = None) -> list[dict]:
-    """Scan local lesson fields for secrets or private patterns without echoing values."""
+def scan_local_lesson_privacy(
+    fields: dict[str, str],
+    extra_patterns: list[str] | None = None,
+    *,
+    extra_prefix: str = "forbidden_pattern",
+) -> list[dict]:
+    """Scan text fields for secrets or private patterns without echoing values."""
     compiled_privacy = [(name, re.compile(pattern)) for name, pattern, _ in DEFAULT_CATEGORIES]
     compiled_extra = [
-        (f"forbidden_pattern_{idx}", re.compile(pat))
+        (f"{extra_prefix}_{idx}", re.compile(pat))
         for idx, pat in enumerate(extra_patterns or [], 1)
     ]
     findings: list[dict] = []
@@ -192,9 +237,9 @@ class LocalLessonEntry:
     def normalized(self) -> "LocalLessonEntry":
         if self.scope != "repo_local":
             raise ValueError(f"LocalLessonEntry requires scope='repo_local', got {self.scope!r}")
-        title = (self.title or "").strip()
-        applies_when = (self.applies_when or "").strip()
-        guidance = (self.guidance or "").strip()
+        title = _flatten_single_line(self.title)
+        applies_when = _sanitize_bullet_field(self.applies_when)
+        guidance = _sanitize_bullet_field(self.guidance)
         if not title:
             raise ValueError("LocalLessonEntry requires a non-empty title")
         if not guidance:
@@ -202,8 +247,8 @@ class LocalLessonEntry:
         if not applies_when:
             applies_when = "When working in this repository."
         lid = _sanitize_id(self.lesson_id or title)
-        skill = (self.skill_name or "").strip() or None
-        ev = (self.evidence_ref or "").strip() or None
+        skill = _flatten_single_line(self.skill_name or "") or None
+        ev = _sanitize_bullet_field(self.evidence_ref or "") or None
         return LocalLessonEntry(
             lesson_id=lid,
             title=title,
@@ -251,16 +296,19 @@ class MarkdownFileGuidanceStore(LocalGuidanceStore):
         owning_plugin_repo_root: Path | None = None,
         forbidden_patterns: list[str] | None = None,
     ) -> None:
-        self.workspace_root = Path(workspace_root).resolve()
+        self.raw_workspace_root = Path(workspace_root)
+        self.workspace_root = self.raw_workspace_root.resolve()
         if not self.workspace_root.is_dir():
             raise ValueError("workspace_dir must be an existing directory")
         self.owning_plugin_repo_root = (
             Path(owning_plugin_repo_root).resolve() if owning_plugin_repo_root is not None else None
         )
-        self.path = _check_contained_no_symlink(self.workspace_root, Path(target_path))
+        self.path = _check_contained_no_symlink(self.raw_workspace_root, Path(target_path))
         self.relative_path = self.path.relative_to(self.workspace_root).as_posix()
         self.dedup_marker_prefix = dedup_marker_prefix
         self.max_bytes = int(max_bytes)
+        if self.max_bytes <= 0:
+            raise ValueError("max_bytes must be a positive integer")
         self.forbidden_patterns = list(forbidden_patterns or [])
         if (
             self.owning_plugin_repo_root is not None
@@ -342,6 +390,8 @@ class MarkdownFileGuidanceStore(LocalGuidanceStore):
         norm = entry.normalized()
         privacy_findings = scan_local_lesson_privacy(
             {
+                "lesson_id": norm.lesson_id,
+                "skill_name": norm.skill_name or "",
                 "title": norm.title,
                 "applies_when": norm.applies_when,
                 "guidance": norm.guidance,
@@ -357,7 +407,6 @@ class MarkdownFileGuidanceStore(LocalGuidanceStore):
                 "backend": self.backend_name,
                 "relative_path": self.relative_path,
                 "privacy_findings": privacy_findings,
-                "entry": norm.to_dict(),
             }
 
         dup = self.find_duplicate(norm)
@@ -398,7 +447,7 @@ class MarkdownFileGuidanceStore(LocalGuidanceStore):
 
         if not dry_run:
             # Re-verify containment & no-symlink immediately before writing.
-            _check_contained_no_symlink(self.workspace_root, self.path)
+            _check_contained_no_symlink(self.workspace_root, Path(self.relative_path))
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(new_text, encoding="utf-8", newline="\n")
 
@@ -433,11 +482,13 @@ def resolve_guidance_store(
         raise ValueError(f"unsupported local_guidance backend: {chosen!r}")
 
     chosen_path = target_path if target_path is not None else cfg.get("default_path", DEFAULT_LOCAL_GUIDANCE_PATH)
+    raw_max_bytes = cfg.get("max_bytes")
+    resolved_max_bytes = DEFAULT_MAX_BYTES if raw_max_bytes is None else int(raw_max_bytes)
     return MarkdownFileGuidanceStore(
         workspace_root=Path(workspace_dir),
         target_path=chosen_path,
         dedup_marker_prefix=str(cfg.get("dedup_marker_prefix") or DEFAULT_DEDUP_MARKER_PREFIX),
-        max_bytes=int(cfg.get("max_bytes") or DEFAULT_MAX_BYTES),
+        max_bytes=resolved_max_bytes,
         owning_plugin_repo_root=owning_plugin_repo_root,
         forbidden_patterns=forbidden_patterns,
     )
