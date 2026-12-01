@@ -101,6 +101,8 @@ class StatuslineCliTests(unittest.TestCase):
 
     def make_env(self, root):
         env = dict(os.environ)
+        env.pop("RETRO_HOME", None)
+        env.pop("P_STATUSLINE_NUDGE", None)
         env.update(
             {
                 "STATUSLINE_CLAUDE_SETTINGS": str(root / "claude-settings.json"),

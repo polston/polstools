@@ -6,7 +6,7 @@ import re
 
 from ..schema import SpanKind, TraceRecord
 from ..taxonomies import repeated_call_candidates
-from ..text_rules import classify_user_turn
+from ..text_rules import classify_user_turn, unwrap_antigravity_user_request
 from ..proposal_report import _json_pointer
 from .analysis import finite, ratio
 from .errors import WorkflowError
@@ -119,7 +119,10 @@ def diagnosis(context):
     candidates = []
     prompts = context['excerpts']['prompts']
     for span, evidence in sorted(prompts.items()):
-        label = classify_user_turn(evidence.get('user_turn', ''), evidence.get('context_chars', 0))
+        turn = evidence.get('user_turn', '')
+        if context.get('source') == 'antigravity':
+            turn = unwrap_antigravity_user_request(turn)
+        label = classify_user_turn(turn, evidence.get('context_chars', 0))
         if label in ('correction', 'interrupt'):
             candidates.append(_candidate(context, 'user_' + label,
                 'The versioned user-turn retrieval rule flagged this turn.',
@@ -304,7 +307,7 @@ def proportionality(context):
 
 
 def default_packs():
-    return PackRegistry([Pack('diagnosis', '2', diagnosis), Pack('review', '1', review_retrieval),
+    return PackRegistry([Pack('diagnosis', '3', diagnosis), Pack('review', '1', review_retrieval),
                          Pack('design', '1', design_retrieval), Pack('proportionality', '1', proportionality)])
 
 

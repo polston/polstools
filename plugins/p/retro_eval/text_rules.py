@@ -245,6 +245,29 @@ _INTERRUPT = re.compile(r"\[request interrupted", re.I)
 _COMMAND_INVOCATION = re.compile(r"^\s*[/\$][A-Za-z0-9_.:-]+\s*$")
 
 
+def unwrap_antigravity_user_request_info(text):
+    """Recognize the exported Antigravity envelope, not arbitrary XML-looking user prose."""
+    text = str(text)
+    prefix = "<USER_REQUEST>"
+    closing = "</USER_REQUEST>"
+    stripped = text.lstrip()
+    if not stripped.startswith(prefix):
+        return {"text": text, "method": "unchanged_plain_text", "changed": False}
+    if stripped.count(prefix) != 1 or stripped.count(closing) != 1:
+        return {"text": text, "method": "ambiguous_or_incomplete_wrapper", "changed": False}
+    body, tail = stripped[len(prefix):].split(closing, 1)
+    if tail.strip() and not tail.lstrip().startswith("<ADDITIONAL_METADATA>"):
+        return {"text": text, "method": "unrecognized_wrapper_tail", "changed": False}
+    return {"text": body.strip(), "method": "known_export_envelope_v1", "changed": True}
+
+
+def unwrap_antigravity_user_request(text):
+    """Extract the human message from an Antigravity <USER_REQUEST> wrapper."""
+    if not isinstance(text, str):
+        return ""
+    return unwrap_antigravity_user_request_info(text)["text"]
+
+
 def is_approval(reply):
     """Is this whole reply nothing but agreement? `reply` is already stripped.
 

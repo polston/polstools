@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+from datetime import datetime, timezone
 import errno
 import hashlib
 import json
@@ -471,6 +472,92 @@ def component_buckets(resolution):
 
 def label(resolution):
     return {"home": "p:h", "work": "p:w"}.get(resolution["profile"], "p:?")
+
+
+def retro_nudge_path(env=None):
+    env = os.environ if env is None else env
+    base = env.get("RETRO_HOME")
+    root = Path(base) if base else Path.home() / ".local" / "share" / "retro"
+    return root / "workflow" / "nudge-state.json"
+
+
+def _parse_iso_utc(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def retro_nudge_badge(resolution, *, env=None, now=None):
+    """Fail-soft badge from the private local nudge cache, suppressed in work mode."""
+    env = os.environ if env is None else env
+    if env.get("P_STATUSLINE_NUDGE") == "0":
+        return ""
+    try:
+        components = resolution["manifest"]["components"]
+        if (
+            "finding-friction-in-recent-sessions" in components
+            and component_state(resolution, "finding-friction-in-recent-sessions")
+            == "disabled"
+        ):
+            return ""
+    except Exception:
+        return ""
+    try:
+        cache_path = retro_nudge_path(env)
+        info = os.lstat(cache_path)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            return ""
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return ""
+    if (
+        not isinstance(payload, dict)
+        or type(payload.get("schema_version")) is not int
+        or payload.get("schema_version") != 1
+    ):
+        return ""
+    current = (
+        _parse_iso_utc(now)
+        if isinstance(now, str)
+        else (now.astimezone(timezone.utc) if isinstance(now, datetime) else datetime.now(timezone.utc))
+    )
+    if current is None:
+        return ""
+    due_count = 0
+    due_raw = payload.get("due_timestamps")
+    if isinstance(due_raw, list):
+        for item in due_raw:
+            parsed = _parse_iso_utc(item)
+            if parsed is not None and parsed <= current:
+                due_count += 1
+    noisy_raw = payload.get("noisy_categories")
+    noisy_count = (
+        len([item for item in noisy_raw if isinstance(item, str) and item.strip()])
+        if isinstance(noisy_raw, list)
+        else 0
+    )
+    parts = []
+    if due_count > 0:
+        parts.append(f"{due_count} due")
+    if noisy_count > 0:
+        parts.append(f"{noisy_count} noisy")
+    return f" [{', '.join(parts)}]" if parts else ""
+
+
+def label_with_nudge(resolution, *, env=None, now=None):
+    base = label(resolution)
+    if base == "p:?":
+        return base
+    return base + retro_nudge_badge(resolution, env=env, now=now)
 
 
 def _atomic_write(path, payload):
