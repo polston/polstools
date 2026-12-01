@@ -14,7 +14,6 @@ import json
 import stat
 from pathlib import Path
 
-from ..text_rules import unwrap_antigravity_user_request
 from .base import (AdapterBase, AdapterResult, iter_jsonl, parse_timestamp,
                    prompt_evidence)
 from ..schema import SCHEMA_VERSION, SpanKind, TraceRecord
@@ -181,8 +180,7 @@ class AntigravityAdapter(AdapterBase):
                     and _text(step).strip():
                 span_id = self.ids.make(trace_id, step["step_index"],
                                         SpanKind.PROMPT.value)
-                user_text = unwrap_antigravity_user_request(_text(step))
-                evidence[span_id] = prompt_evidence(redactor, user_text, context)
+                evidence[span_id] = prompt_evidence(redactor, _text(step), context)
                 context = []
         return evidence
 

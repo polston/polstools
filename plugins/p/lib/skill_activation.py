@@ -511,15 +511,19 @@ def retro_nudge_badge(resolution, *, env=None, now=None):
             return ""
     except Exception:
         return ""
-    cache_path = retro_nudge_path(env)
     try:
+        cache_path = retro_nudge_path(env)
         info = os.lstat(cache_path)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
             return ""
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+    except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError, ValueError, RecursionError):
         return ""
-    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+    if (
+        not isinstance(payload, dict)
+        or type(payload.get("schema_version")) is not int
+        or payload.get("schema_version") != 1
+    ):
         return ""
     current = (
         _parse_iso_utc(now)
@@ -529,10 +533,12 @@ def retro_nudge_badge(resolution, *, env=None, now=None):
     if current is None:
         return ""
     due_count = 0
-    for item in payload.get("due_timestamps") or ():
-        parsed = _parse_iso_utc(item)
-        if parsed is not None and parsed <= current:
-            due_count += 1
+    due_raw = payload.get("due_timestamps")
+    if isinstance(due_raw, list):
+        for item in due_raw:
+            parsed = _parse_iso_utc(item)
+            if parsed is not None and parsed <= current:
+                due_count += 1
     noisy_raw = payload.get("noisy_categories")
     noisy_count = (
         len([item for item in noisy_raw if isinstance(item, str) and item.strip()])

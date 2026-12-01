@@ -133,7 +133,8 @@ from retro_eval.claude_usage import ClaudeMessageUsage
 from retro_eval.text_rules import (  # noqa: E402,F401 -- re-exported
     CORRECTION_MAX_CHARS, CORRECTION_MIN_PRIOR_CHARS, _INTERRUPT,
     _predict_at, _redaction_patterns, classify_user_turn, content_text,
-    is_approval, prose_of, redact, strip_controls, text_of, machine_prompt_origin, codex_machine_prompt_origin, codex_question_reply)
+    is_approval, prose_of, redact, strip_controls, text_of, machine_prompt_origin,
+    codex_machine_prompt_origin, codex_question_reply, unwrap_antigravity_user_request)
 
 _content_text = content_text
 
@@ -1190,7 +1191,7 @@ def measure_antigravity(path, root):
               and rec.get("source") == "USER_EXPLICIT" and body.strip()):
             saw_message = True
             m["user_prompts"] += 1
-            kind = classify_user_turn(body, len(prior))
+            kind = classify_user_turn(unwrap_antigravity_user_request(body), len(prior))
             if kind == "correction":
                 m["correction_candidates"] += 1
             elif kind == "approval":
@@ -1653,7 +1654,11 @@ def _moments_antigravity(row):
             prior += body
         elif (rec.get("type") == "USER_INPUT"
               and rec.get("source") == "USER_EXPLICIT" and body.strip()):
-            moment = _moment_of({"timestamp": rec.get("created_at")}, body, prior)
+            moment = _moment_of(
+                {"timestamp": rec.get("created_at")},
+                unwrap_antigravity_user_request(body),
+                prior,
+            )
             if moment:
                 out.append(moment)
             prior = ""

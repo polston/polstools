@@ -21,6 +21,8 @@ from retro_eval import checkpoint_replay as cr
 from retro_eval import text_rules as tr
 from retro_eval.adapters.antigravity import AntigravityAdapter
 from retro_eval.workflow import cli as wf_cli
+from retro_eval.workflow.packs import diagnosis
+from retro_eval.workflow.records import Record
 from retro_eval.workflow.recurring import disposition
 from retro_eval.workflow.registry import Registry
 from retro_eval.workflow.self_audit import NUDGE_FILENAME, audit_detectors, nudge_state, write_nudge_cache
@@ -44,15 +46,20 @@ class AntigravityUnwrapTests(unittest.TestCase):
             ]
             session.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
 
+            # Adapter preserves raw excerpt text (for frozen envelope replay pilots),
+            # while diagnosis() and checkpoint_replay unwrap known envelopes.
             adapter = AntigravityAdapter(salt)
             ev = adapter.private_prompt_evidence(session, root, tr.redact)
-            labels = {
-                item["user_turn"]: tr.classify_user_turn(item["user_turn"], item["context_chars"])
-                for item in ev.values()
-            }
-            self.assertEqual("approval", labels["sure"])
-            self.assertEqual("question", labels["do you think any of this is worth considering?"])
-            self.assertEqual("", labels["/p:adequacy-review"])
+            self.assertTrue(all("<USER_REQUEST>" in item["user_turn"] for item in ev.values()))
+            diag = diagnosis({
+                "source": "antigravity",
+                "source_key": "antigravity:conv-1",
+                "records": [],
+                "excerpts": {"prompts": ev, "tools": {}},
+                "excerpts_ref": {"kind": "private_excerpts", "sha256": "0" * 64, "bytes": 1},
+                "normalized_ref": {"kind": "private_normalized", "sha256": "1" * 64, "bytes": 1},
+            })
+            self.assertEqual([], [c for c in diag["candidates"] if c["category"] == "user_correction"])
 
             turns = cr._extract_turns(session, "antigravity")
             user_turns = [t["text"] for t in turns if t["role"] == "user"]
@@ -60,6 +67,16 @@ class AntigravityUnwrapTests(unittest.TestCase):
                 ["sure", "do you think any of this is worth considering?", "/p:adequacy-review"],
                 user_turns,
             )
+
+    def test_unwrap_preserves_inline_prose_nested_tags_and_unknown_tails(self):
+        inline = "Fix <USER_REQUEST>sure</USER_REQUEST> parsing in text_rules"
+        self.assertEqual(inline, tr.unwrap_antigravity_user_request(inline))
+        nested = "<USER_REQUEST>Check </USER_REQUEST> handling</USER_REQUEST>"
+        self.assertEqual(nested, tr.unwrap_antigravity_user_request(nested))
+        unknown_tail = "<USER_REQUEST>sure</USER_REQUEST> trailing prose"
+        self.assertEqual(unknown_tail, tr.unwrap_antigravity_user_request(unknown_tail))
+        wrapped = "<USER_REQUEST>\nAé中?\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"
+        self.assertEqual("Aé中?", tr.unwrap_antigravity_user_request(wrapped))
 
 
 class SelfAuditAndNudgeTests(unittest.TestCase):
@@ -128,7 +145,8 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
                 store.close()
 
             # 3. Verify CLI `nudge` before vs after due_at (exits 1 when noisy or due)
-            env = {**os.environ, "RETRO_HOME": str(root / "retro")}
+            env = {k: v for k, v in os.environ.items() if k != "P_STATUSLINE_NUDGE"}
+            env["RETRO_HOME"] = str(root / "retro")
             before_cli = subprocess.run(
                 [sys.executable, "-B", str(PLUGIN_ROOT / "bin" / "retro-eval-workflow"),
                  "--store", str(store_dir), "nudge", "--now", "2026-12-05T00:00:00Z"],
@@ -188,6 +206,114 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
             self.assertFalse(payload["initialized"])
             self.assertEqual(0, payload["due_count"])
             self.assertEqual("", payload["badge"])
+            self.assertIsInstance(payload["checked_at"], str)
+            self.assertTrue(payload["checked_at"].endswith("Z"))
+
+            # Invalid --now fails with exit 2 even on uninitialized store
+            bad_now = subprocess.run(
+                [sys.executable, "-B", str(PLUGIN_ROOT / "bin" / "retro-eval-workflow"),
+                 "--store", str(missing), "nudge", "--now", "not-a-timestamp"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(2, bad_now.returncode)
+
+            # In-repo --store fails with exit 2 even when uninitialized
+            in_repo = subprocess.run(
+                [sys.executable, "-B", str(PLUGIN_ROOT / "bin" / "retro-eval-workflow"),
+                 "--store", str(PLUGIN_ROOT / "nonexistent-in-repo-store"), "nudge"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(2, in_repo.returncode)
+
+    def test_self_audit_ignores_retired_unknown_and_invalid_portable_attention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Registry(root / "workflow")
+            try:
+                # 3 retired/dismissed ad-hoc manual keys must NOT flag 'unknown' as noisy
+                for idx in range(3):
+                    disposition(store, f"manual-key-{idx}", "dismissed", reason="manual")
+                    disposition(store, f"retired-key-{idx}", "retired", reason="retired")
+
+                # Portable recurring decision with non-hashable candidate_key and due_at
+                # must neither crash audit_detectors nor fire a due nudge.
+                bad_portable = Record.create(
+                    "decision",
+                    "portable-bad",
+                    {
+                        "disposition": "insufficient_evidence",
+                        "benefit_status": "unknown",
+                        "quality_status": "unknown",
+                        "rationale": "portable decision with non-string candidate_key",
+                        "candidate_key": ["unhashable"],
+                        "due_at": "2020-01-01T00:00:00Z",
+                        "analysis_refs": [],
+                        "counterevidence_refs": [],
+                        "evidence_refs": [],
+                        "next_action": {
+                            "owner": "agent",
+                            "action": "review",
+                            "prerequisites": "none",
+                            "acceptance": "reviewed",
+                        },
+                    },
+                    study_scope="recurring",
+                )
+                # Portable recurring decision omitting operational_status (trigger_unknown)
+                unknown_state = Record.create(
+                    "decision",
+                    "portable-unknown-state",
+                    {
+                        "disposition": "insufficient_evidence",
+                        "benefit_status": "unknown",
+                        "quality_status": "unknown",
+                        "rationale": "portable decision omitting operational_status",
+                        "candidate_key": "portable-key",
+                        "due_at": "2020-01-01T00:00:00Z",
+                        "analysis_refs": [],
+                        "counterevidence_refs": [],
+                        "evidence_refs": [],
+                        "next_action": {
+                            "owner": "agent",
+                            "action": "review",
+                            "prerequisites": "none",
+                            "acceptance": "reviewed",
+                        },
+                    },
+                    study_scope="recurring",
+                )
+                store.append(bad_portable, None)
+                store.append(unknown_state, None)
+
+                audit = audit_detectors(store)
+                self.assertEqual([], audit["noisy_categories"])
+                state = nudge_state(store, now="2026-12-01T00:00:00Z")
+                self.assertEqual(0, state["due_count"])
+                self.assertEqual("", state["badge"])
+            finally:
+                store.close()
+
+    def test_retro_nudge_badge_fails_soft_on_malformed_cache_fields(self):
+        policy = skill_activation.load_manifest(
+            PLUGIN_ROOT / "profiles" / "skill-activation-v1.json"
+        )
+        home_res = skill_activation._resolution(policy, "home", {}, "default")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf = root / "workflow"
+            wf.mkdir()
+            cache = wf / NUDGE_FILENAME
+            env = {"RETRO_HOME": str(root)}
+            for malformed in (
+                {"schema_version": 1, "due_timestamps": 1, "noisy_categories": []},
+                {"schema_version": 1, "due_timestamps": True, "noisy_categories": "bad"},
+                {"schema_version": True, "due_timestamps": ["2020-01-01T00:00:00Z"], "noisy_categories": []},
+            ):
+                cache.write_text(json.dumps(malformed), encoding="utf-8")
+                self.assertEqual(
+                    "p:h",
+                    skill_activation.label_with_nudge(home_res, env=env, now="2026-12-01T00:00:00Z"),
+                )
 
 
 if __name__ == "__main__":

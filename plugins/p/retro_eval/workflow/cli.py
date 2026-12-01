@@ -9,7 +9,7 @@ import time
 from ..cli import command
 from .importing import import_manifest
 from .packets import make_packet
-from .records import Record, RecordRef, canonical, strict_loads
+from .records import Record, RecordRef, canonical, strict_loads, timestamp, utc_now
 from .registry import Registry, external_path
 from .runner import Limits, Runner
 from .service import run_automatic
@@ -123,12 +123,15 @@ def main(argv=None):
             # Validate before enumerating sources or creating output.
             compare_inventory(previous, previous)
     if args.command == 'nudge':
-        db_file = Path(args.store) / 'workflow.sqlite'
-        if not db_file.exists():
+        now_iso = args.now or utc_now()
+        timestamp(now_iso)
+        store_root = external_path(args.store)
+        db_file = store_root / 'workflow.sqlite'
+        if not store_root.is_symlink() and not db_file.is_symlink() and not db_file.exists():
             result = {
                 'schema_version': 1,
                 'initialized': False,
-                'checked_at': args.now,
+                'checked_at': now_iso,
                 'due_count': 0,
                 'due_timestamps': [],
                 'next_due_at': None,
@@ -172,11 +175,12 @@ def main(argv=None):
         elif args.command == 'status':
             with store.read_snapshot():
                 runner = Runner(store)
+                raw_runs = runner.list_runs()
                 cases = store.heads(kind='case')
                 result = {'runs': [{**{k: r[k] for k in ('run_id', 'state', 'started', 'deadline', 'used', 'usage_scope', 'receipt', 'provider_accounting')},
                                     **({'invocation_ref': r['plan']['invocation_ref']}
                                        if 'invocation_ref' in r['plan'] else {})}
-                                   for r in runner.list_runs()],
+                                   for r in raw_runs],
                           'current_applicability': store.applicability([c.ref for c in cases])}
                 for run in result['runs']:
                     run['result_applicability'] = runner.result_applicability(run['run_id'])
@@ -189,8 +193,13 @@ def main(argv=None):
                 from .legacy import effect_summaries
                 result['legacy_effects'] = effect_summaries(store)
                 from .self_audit import audit_detectors, nudge_state
-                result['self_audit'] = audit_detectors(store)
-                result['nudge'] = nudge_state(store)
+                result['self_audit'] = audit_detectors(store, runs=raw_runs)
+                result['nudge'] = nudge_state(
+                    store,
+                    rec_items=result['recurring_followups'],
+                    pil_items=result['pilot_followups'],
+                    audit=result['self_audit'],
+                )
                 result['current_applicability']['current'] = (
                     result['current_applicability']['current'] and
                     result['analysis_applicability']['current'] and
@@ -207,10 +216,14 @@ def main(argv=None):
                 handle.write(data)
             result = {'exported': str(destination), 'bytes': len(data), 'private': True}
         elif args.command == 'import':
+            from .self_audit import write_nudge_cache
             refs = store.import_bundle(strict_loads(args.bundle.read_bytes()))
+            write_nudge_cache(store)
             result = {'imported_records': len(refs)}
         elif args.command == 'manifest':
+            from .self_audit import write_nudge_cache
             refs = import_manifest(args.manifest.read_bytes(), store)
+            write_nudge_cache(store)
             result = {'imported_records': len(refs)}
         elif args.command == 'effect-import':
             from .legacy import import_effect

@@ -369,7 +369,7 @@ def desired_profile_widget(target):
         "color": "brightBlack",
         "dim": True,
         "commandPath": profile_command(target["profile_label"]),
-        "maxWidth": 3,
+        "maxWidth": 28,
         "timeout": 500,
         "metadata": {"p.owner": PROFILE_OWNER},
     }

@@ -73,7 +73,13 @@ class FakeHome:
 
     def env(self, columns=None, no_refresh=False):
         env = dict(os.environ)
-        for name in SESSION_VARS + ("COLUMNS", "USERPROFILE", "CLAUDE_CONFIG_DIR"):
+        for name in SESSION_VARS + (
+            "COLUMNS",
+            "USERPROFILE",
+            "CLAUDE_CONFIG_DIR",
+            "RETRO_HOME",
+            "P_STATUSLINE_NUDGE",
+        ):
             env.pop(name, None)
         env.update(
             {
