@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-from ..schema import TraceRecord
+from ..schema import SpanKind, TraceRecord
 from ..taxonomies import repeated_call_candidates
 from ..text_rules import classify_user_turn
 from ..proposal_report import _json_pointer
@@ -204,17 +204,29 @@ def proportionality(context):
     tools = context.get('excerpts', {}).get('tools', {}) or {}
     span_kinds = {row.get('span_id'): row.get('span_kind') for row in records}
 
-    # 1. Repeated subagent dispatch/message lead (observable only when call_signature carries subagent ops)
+    # 1. Repeated subagent dispatch/message lead (works on real normalized spans
+    #    where call_signature is an HMAC digest, using tool_kind/span_kind/excerpts)
+    subagent_tool_kinds = frozenset({
+        'subagent', 'agent', 'delegation', 'invoke_subagent', 'send_message',
+        'spawn_agent', 'followup_task', 'task', 'agent_dispatch',
+    })
     dispatch_counts = {}
     has_subagent_signals = False
     for row in records:
+        span_kind = str(row.get('span_kind') or '')
+        if span_kind not in (SpanKind.TOOL.value, SpanKind.HANDOFF.value, 'retro.tool_call'):
+            continue
         tool_kind = str(row.get('tool_kind') or '').lower()
         sig = str(row.get('call_signature') or '')
-        if tool_kind in ('subagent', 'agent', 'delegation') or re.search(
-            r'\b(send_message|followup_task|spawn_agent)\b', sig, re.I
+        tool_input = str((tools.get(row.get('span_id')) or {}).get('tool_input') or '')
+        if (
+            span_kind == SpanKind.HANDOFF.value
+            or tool_kind in subagent_tool_kinds
+            or re.search(r'\b(send_message|followup_task|spawn_agent|invoke_subagent)\b', sig, re.I)
+            or re.search(r'\b(send_message|followup_task|spawn_agent|invoke_subagent)\b', tool_input, re.I)
         ):
             has_subagent_signals = True
-            dispatch_counts.setdefault(sig or tool_kind, []).append(row['span_id'])
+            dispatch_counts.setdefault(sig or tool_kind or span_kind, []).append(row['span_id'])
     if not has_subagent_signals:
         limitations.append('Subagent dispatch identity was unobserved in this source; thread-reuse leads were skipped.')
     else:
@@ -254,16 +266,27 @@ def proportionality(context):
         ))
 
     # 3. Ceremony-overhead lead (read/review/doc-only spans overwhelming code-edit spans)
+    edit_tool_kinds = frozenset({
+        'edit', 'edit_file', 'write', 'write_file', 'write_to_file',
+        'patch', 'apply_patch', 'replace_file_content',
+        'multi_replace_file_content', 'notebookedit',
+    })
+    ceremony_tool_kinds = frozenset({
+        'read', 'read_file', 'view_file', 'search', 'grep', 'grep_search',
+        'glob', 'find_by_name', 'list_dir', 'review',
+    })
     edit_spans = []
     ceremony_spans = []
     for row in records:
-        if row.get('span_kind') != 'retro.tool_call':
+        if row.get('span_kind') not in (SpanKind.TOOL.value, 'retro.tool_call'):
             continue
         kind = str(row.get('tool_kind') or '').lower()
         sig = str(row.get('call_signature') or '').lower()
-        if kind in ('edit', 'write', 'patch') and not re.search(r'\.(?:md|txt)\b', sig):
+        tool_input = str((tools.get(row.get('span_id')) or {}).get('tool_input') or '').lower()
+        target_text = tool_input or sig
+        if kind in edit_tool_kinds and not re.search(r'\.(?:md|txt)\b', target_text):
             edit_spans.append(row['span_id'])
-        elif kind in ('read', 'search', 'review') or re.search(r'(?:handoff|roadmap|\.md\b|review)', sig):
+        elif kind in ceremony_tool_kinds or re.search(r'(?:handoff|roadmap|\.md\b|review)', target_text):
             ceremony_spans.append(row['span_id'])
     if edit_spans and len(ceremony_spans) >= max(12, len(edit_spans) * 6):
         candidates.append(_candidate(

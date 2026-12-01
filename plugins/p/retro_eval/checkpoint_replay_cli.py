@@ -269,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     try:
         return dispatch[args.cmd](args)
-    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

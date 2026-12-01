@@ -240,6 +240,9 @@ def redact(text):
 
 
 _INTERRUPT = re.compile(r"\[request interrupted", re.I)
+# Bare slash-command or Codex $skill invocations (e.g. "/p:update", "$p:sparring-skills")
+# are command triggers rather than user corrections.
+_COMMAND_INVOCATION = re.compile(r"^\s*[/\$][A-Za-z0-9_.:-]+\s*$")
 
 
 def is_approval(reply):
@@ -294,6 +297,8 @@ def classify_user_turn(body, prior_assistant_chars,
     if _INTERRUPT.search(body):
         return "interrupt"
     reply = body.strip()
+    if _COMMAND_INVOCATION.match(reply):
+        return ""
     # The thresholds are arguments so the sweep can ask this same function what
     # a different pair would have produced. They were a second copy of this rule
     # for a while, and it drifted: the copy still answered "question" where this
@@ -321,7 +326,7 @@ def classify_user_turn(body, prior_assistant_chars,
     # class the length rule was blindest to. A question mark does not exclude it
     # here -- "do all the tests still pass?" is a challenge, and treating every
     # question as merely a question is what cost the most recall.
-    if (prior_assistant_chars >= CORRECTION_MIN_PRIOR_CHARS
+    if (prior_assistant_chars >= min_prior
             and len(reply) <= CANDIDATE_MAX_CHARS
             and _CORRECTIVE.search(reply)
             and not is_approval(reply)):

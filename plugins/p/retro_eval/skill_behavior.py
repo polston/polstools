@@ -335,7 +335,8 @@ def _evaluate_proportionality(
 
     # 6. Skill bloat ratchet
     skill_bytes = prop.get("skill_bytes")
-    ceiling = int(prop.get("skill_byte_ceiling") or DEFAULT_SKILL_BYTE_CEILING)
+    raw_ceiling = prop.get("skill_byte_ceiling")
+    ceiling = DEFAULT_SKILL_BYTE_CEILING if raw_ceiling is None else int(raw_ceiling)
     appended_war_story = prop.get("appended_incident_war_story") is True
     added_bytes = int(prop.get("added_bytes") or 0)
     evicted_bytes = int(prop.get("evicted_bytes") or 0)
@@ -823,14 +824,16 @@ def synthetic_skill_behavior_suite() -> tuple[SkillBehaviorScenario, ...]:
     )
 
 
-def load_external_scenarios(path: Path) -> tuple[SkillBehaviorScenario, ...]:
-    """Load private replay scenarios strictly outside every Git repository."""
+def load_external_scenarios_with_digest(path: Path) -> tuple[tuple[SkillBehaviorScenario, ...], str]:
+    """Load private replay scenarios strictly outside every Git repository and return exact bytes SHA-256."""
     resolved = Path(path).resolve()
     if _inside_repository(resolved):
         raise ValueError("private replay scenarios must remain outside every Git repository")
     if not resolved.is_file():
         raise FileNotFoundError(f"replay scenario file not found: {resolved}")
-    text = resolved.read_text(encoding="utf-8").strip()
+    raw_bytes = resolved.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    text = raw_bytes.decode("utf-8").strip()
     if not text:
         raise ValueError("replay scenario file is empty")
     raw_items: list[dict] = []
@@ -853,10 +856,17 @@ def load_external_scenarios(path: Path) -> tuple[SkillBehaviorScenario, ...]:
             raise ValueError("JSON replay file must be a list or {'scenarios': [...]}")
     if not raw_items:
         raise ValueError("replay scenario file contains zero scenarios")
-    return tuple(
+    scenarios = tuple(
         SkillBehaviorScenario.from_dict(item, data_classification="private_local")
         for item in raw_items
     )
+    return scenarios, digest
+
+
+def load_external_scenarios(path: Path) -> tuple[SkillBehaviorScenario, ...]:
+    """Load private replay scenarios strictly outside every Git repository."""
+    scenarios, _ = load_external_scenarios_with_digest(path)
+    return scenarios
 
 
 def run_skill_behavior_suite(
@@ -962,7 +972,19 @@ def compare_skill_behavior_runs(baseline: dict, candidate: dict) -> dict:
     for sid in shared_ids:
         b = base_by_id[sid]
         c = cand_by_id[sid]
-        if b.get("abstained") or c.get("abstained"):
+        b_abstained = bool(b.get("abstained"))
+        c_abstained = bool(c.get("abstained"))
+        if b_abstained and c_abstained:
+            continue
+        if c_abstained:
+            if b.get("passed"):
+                pass_regressions.append(sid)
+            if b.get("rigor_passed"):
+                rigor_regressions.append(sid)
+            if b.get("proportionality_passed"):
+                prop_regressions.append(sid)
+            continue
+        if b_abstained:
             continue
         if b["rigor_passed"] and not c["rigor_passed"]:
             rigor_regressions.append(sid)
@@ -1046,8 +1068,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             input_sha256 = None
             if args.external_cases:
-                scenarios = load_external_scenarios(args.external_cases)
-                input_sha256 = hashlib.sha256(args.external_cases.resolve().read_bytes()).hexdigest()
+                scenarios, input_sha256 = load_external_scenarios_with_digest(args.external_cases)
             else:
                 scenarios = synthetic_skill_behavior_suite()
             summary = run_skill_behavior_suite(scenarios)
@@ -1074,7 +1095,7 @@ def main(argv: list[str] | None = None) -> int:
                 out_path.write_text(json.dumps(comparison, indent=2) + "\n", encoding="utf-8")
             print(json.dumps(comparison, indent=2))
             return 0 if comparison["verdict"] in {"pareto_improved", "no_change"} else 1
-    except (OSError, ValueError, json.JSONDecodeError, KeyError, PermissionError) as exc:
+    except (OSError, ValueError, json.JSONDecodeError, KeyError, TypeError, AttributeError, PermissionError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 2

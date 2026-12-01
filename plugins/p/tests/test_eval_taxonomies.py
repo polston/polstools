@@ -77,7 +77,8 @@ class ToolTaxonomyTests(unittest.TestCase):
             self.assertEqual(1, result.details["repeat_taxonomy"]["candidate_waste"]["numerator"])
 
     def test_timed_wait_is_polling_without_hiding_generic_task_operations(self):
-        for tool, expected in (("sleep", "polling"), ("manage_task", "candidate_waste"),
+        for tool, expected in (("sleep", "polling"), ("list_agents", "polling"),
+                               ("manage_task", "candidate_waste"),
                                ("schedule", "candidate_waste")):
             with self.subTest(tool=tool):
                 result = RepeatedCallScorer("repeat", minimum_n=1).score([
@@ -88,7 +89,7 @@ class ToolTaxonomyTests(unittest.TestCase):
     def test_profile_is_versioned_and_declares_all_candidate_classes(self):
         profile = load_tool_taxonomy()
         self.assertEqual(1, profile.schema_version)
-        self.assertEqual(7, profile.repeated_call_version)
+        self.assertEqual(8, profile.repeated_call_version)
         self.assertEqual(4, profile.tool_failure_version)
         self.assertEqual(
             {"polling", "post_state_change", "candidate_waste"},
@@ -110,8 +111,8 @@ class ToolTaxonomyTests(unittest.TestCase):
             "repeated_call_rate", minimum_n=1).score(records)
         taxonomy = result.details["repeat_taxonomy"]
 
-        self.assertEqual(8, result.scorer_version)
-        self.assertEqual(7, result.details["candidate_taxonomy_version"])
+        self.assertEqual(9, result.scorer_version)
+        self.assertEqual(8, result.details["candidate_taxonomy_version"])
         self.assertEqual(3, result.numerator)
         self.assertEqual(7, result.eligible_population)
         self.assertEqual(

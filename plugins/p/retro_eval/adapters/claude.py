@@ -61,13 +61,17 @@ class ClaudeAdapter(AdapterBase):
         self.direct_prompt_sources = frozenset(direct_prompt_sources)
         self.capabilities = self.parse_capabilities(capabilities)
 
-    def read(self, path: Path, root: Path) -> AdapterResult:
-        trace_id = self.trace_id(path, root)
-        relative = path.relative_to(root)
+    def _session_info(self, path: Path, root: Path):
+        relative = path.resolve().relative_to(root.resolve())
         is_subagent = "subagents" in {part.lower() for part in relative.parts}
         # A main transcript is <project>/<session>.jsonl; its subagents live
         # under <project>/<session>/subagents/.
         session = relative.parts[1] if len(relative.parts) > 2 else path.stem
+        return relative, is_subagent, session
+
+    def read(self, path: Path, root: Path) -> AdapterResult:
+        trace_id = self.trace_id(path, root)
+        relative, is_subagent, session = self._session_info(path, root)
         if session.lower() in self.excluded_session_ids:
             return AdapterResult(
                 source=self.source, included=False,
@@ -258,6 +262,9 @@ class ClaudeAdapter(AdapterBase):
         Uses the same record walk and direct-human predicate as read(), so
         every key matches a normalized span. External annotation use only.
         """
+        _, _, session = self._session_info(path, root)
+        if session.lower() in self.excluded_session_ids:
+            return {}
         trace_id = self.trace_id(path, root)
         evidence = {}
         context = []
@@ -279,6 +286,9 @@ class ClaudeAdapter(AdapterBase):
 
     def private_tool_evidence(self, path: Path, root: Path, redactor):
         """Return redacted tool evidence for external annotation only."""
+        _, _, session = self._session_info(path, root)
+        if session.lower() in self.excluded_session_ids:
+            return {}
         trace_id = self.trace_id(path, root)
         tool_details = {}
         evidence = {}

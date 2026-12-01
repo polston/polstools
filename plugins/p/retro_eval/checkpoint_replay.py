@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -33,10 +34,15 @@ from .adapters.antigravity import latest_steps as agy_latest_steps
 from .adapters.base import iter_jsonl
 from .adapters.claude import _direct_human as claude_direct_human
 from .adapters.codex import _message_text as codex_message_text
+from .adapters.registry import default_options_for
 from .goal_contracts import GoalEvalScenario, evaluate_goal_contract
 from .instruction_manifest import hash_instruction_source
 from .proposal_report import _inside_repository
-from .text_rules import prose_of
+from .text_rules import (
+    codex_machine_prompt_origin,
+    codex_question_reply,
+    prose_of,
+)
 
 CHECKPOINT_SCHEMA_VERSION = 1
 RUN_SPEC_SCHEMA_VERSION = 1
@@ -79,6 +85,32 @@ def _require_external_dir(path: Path, *, label: str = "replay work directory") -
     if _inside_repository(resolved):
         raise ValueError(f"{label} must remain outside every Git repository")
     return resolved
+
+
+def _safe_path_component(value: object, label: str) -> str:
+    text = str(value or "").strip()
+    if (
+        not text
+        or text in {".", ".."}
+        or "/" in text
+        or "\\" in text
+        or ":" in text
+        or "\x00" in text
+    ):
+        raise ValueError(f"{label} must be a single safe path component: {value!r}")
+    return text
+
+
+def _ensure_contained(target: Path, parent: Path, label: str) -> Path:
+    parent_resolved = Path(parent).resolve()
+    target_resolved = Path(target).resolve()
+    try:
+        target_resolved.relative_to(parent_resolved)
+    except ValueError as exc:
+        raise ValueError(f"{label} escapes containment root: {target}") from exc
+    if target_resolved == parent_resolved:
+        raise ValueError(f"{label} must be inside containment root, not the root itself")
+    return target_resolved
 
 
 def _write_private_json(path: Path, payload: object) -> None:
@@ -137,9 +169,19 @@ def _safe_extract_tar(raw_tar: bytes, dest_dir: Path, strip_prefix: str = "") ->
     prefix_slash = f"{prefix}/" if prefix else ""
     with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:*") as archive:
         for member in archive.getmembers():
-            if member.issym() or member.islnk() or member.isdev():
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
                 raise ValueError(f"refusing unsafe archive entry: {member.name}")
-            name = member.name.lstrip("./")
+            raw_name = member.name.replace("\\", "/")
+            if raw_name.startswith("/"):
+                raise ValueError(f"archive path traversal refused: {member.name}")
+            name = raw_name
+            while name.startswith("./"):
+                name = name[2:]
+            if name in {"", "."}:
+                continue
+            parts = [part for part in name.split("/") if part]
+            if any(part == ".." for part in parts):
+                raise ValueError(f"archive path traversal refused: {member.name}")
             if prefix_slash:
                 if not name.startswith(prefix_slash):
                     continue
@@ -302,17 +344,18 @@ def materialize_skill_revision(
     dest_dir: Path,
 ) -> dict:
     """Extract a historical skill bundle at an immutable commit into an isolated directory."""
+    safe_skill = _safe_path_component(skill_name, "skill_name")
     repo = Path(repo_root).resolve()
     commit = resolve_git_revision(repo, ref)
-    rel_skill = f"plugins/p/skills/{skill_name}"
+    rel_skill = f"plugins/p/skills/{safe_skill}"
     raw_tar = _run_git(repo, "archive", "--format=tar", commit, "--", rel_skill, binary=True)
-    target_dir = Path(dest_dir).resolve()
+    target_dir = _require_external_dir(Path(dest_dir), label="skill snapshot destination")
     if target_dir.exists():
         shutil.rmtree(target_dir)
     _safe_extract_tar(raw_tar, target_dir, strip_prefix=rel_skill)
     if not (target_dir / "SKILL.md").is_file():
         raise FileNotFoundError(
-            f"skill {skill_name!r} (SKILL.md) was not present at revision {ref!r} ({commit[:7]})"
+            f"skill {safe_skill!r} (SKILL.md) was not present at revision {ref!r} ({commit[:7]})"
         )
     bundle_sha = hash_instruction_source(target_dir)
     plugin_ver = _read_plugin_version_at_commit(repo, commit)
@@ -331,7 +374,7 @@ def materialize_workspace_revision(repo_root: Path, ref: str, dest_dir: Path) ->
     repo = Path(repo_root).resolve()
     commit = resolve_git_revision(repo, ref)
     raw_tar = _run_git(repo, "archive", "--format=tar", commit, binary=True)
-    target_dir = Path(dest_dir).resolve()
+    target_dir = _require_external_dir(Path(dest_dir), label="workspace snapshot destination")
     if target_dir.exists():
         shutil.rmtree(target_dir)
     _safe_extract_tar(raw_tar, target_dir)
@@ -349,8 +392,10 @@ def inspect_installed_skill(
     repo_root: Path | None = None,
 ) -> dict:
     """Record installed plugin version, bundle hash, and detect drift vs tagged/versioned source."""
+    safe_skill = _safe_path_component(skill_name, "skill_name")
     root = Path(plugin_root).resolve()
-    skill_dir = (root / "skills" / skill_name).resolve()
+    skills_root = (root / "skills").resolve()
+    skill_dir = _ensure_contained(skills_root / safe_skill, skills_root, "installed skill path")
     if not (skill_dir / "SKILL.md").is_file():
         raise FileNotFoundError(f"installed skill SKILL.md not found: {skill_dir}")
     bundle_sha = hash_instruction_source(skill_dir)
@@ -380,8 +425,8 @@ def inspect_installed_skill(
                 source_mat = materialize_skill_revision(
                     repo_root,
                     installed_version,
-                    skill_name,
-                    Path(tmp) / skill_name,
+                    safe_skill,
+                    Path(tmp) / safe_skill,
                 )
             info["source_commit"] = source_mat["resolved_commit"]
             info["source_bundle_sha256"] = source_mat["bundle_sha256"]
@@ -397,8 +442,7 @@ def inspect_installed_skill(
 
 
 def _detect_transcript_source(path: Path) -> str:
-    rows = list(iter_jsonl(path))
-    for _, rec in rows[:20]:
+    for _, rec in itertools.islice(iter_jsonl(path), 20):
         if isinstance(rec.get("step_index"), int) and "source" in rec and "type" in rec:
             return "antigravity"
         if rec.get("type") in {"session_meta", "response_item", "event_msg"} and "payload" in rec:
@@ -412,11 +456,15 @@ def _extract_turns(path: Path, source: str) -> list[dict]:
     """Parse chronological user/assistant turns from a local transcript."""
     turns: list[dict] = []
     if source == "claude":
+        direct_sources = (
+            frozenset(default_options_for("claude").get("direct_prompt_sources") or ())
+            | _DEFAULT_DIRECT_PROMPT_SOURCES
+        )
         for _, rec in iter_jsonl(path):
             msg = rec.get("message")
             if not isinstance(msg, dict):
                 continue
-            if claude_direct_human(rec, msg, _DEFAULT_DIRECT_PROMPT_SOURCES):
+            if claude_direct_human(rec, msg, direct_sources):
                 text = prose_of(msg).strip()
                 if text:
                     turns.append({"role": "user", "text": text})
@@ -425,7 +473,15 @@ def _extract_turns(path: Path, source: str) -> list[dict]:
                 if text:
                     turns.append({"role": "assistant", "text": text})
     elif source == "codex":
+        openers = tuple(default_options_for("codex").get("machine_prompt_openers") or ())
         for _, rec in iter_jsonl(path):
+            if rec.get("type") == "session_meta":
+                meta = rec.get("payload")
+                if isinstance(meta, dict):
+                    thread_source = meta.get("thread_source")
+                    if thread_source and thread_source != "user":
+                        return []
+                continue
             if rec.get("type") != "response_item":
                 continue
             payload = rec.get("payload")
@@ -435,8 +491,16 @@ def _extract_turns(path: Path, source: str) -> list[dict]:
             if role not in {"user", "assistant"}:
                 continue
             text = codex_message_text(payload)
-            if text:
-                turns.append({"role": role, "text": text})
+            if not text:
+                continue
+            if role == "user":
+                if codex_machine_prompt_origin(payload, text, openers):
+                    continue
+                answer, _ = codex_question_reply(text)
+                text = answer.strip()
+                if not text:
+                    continue
+            turns.append({"role": role, "text": text})
     elif source == "antigravity":
         for step in agy_latest_steps(path):
             step_type = str(step.get("type") or "").upper()
@@ -444,7 +508,7 @@ def _extract_turns(path: Path, source: str) -> list[dict]:
             text = str(step.get("content") or "").strip()
             if not text:
                 continue
-            if step_source == "USER" or step_type == "USER_INPUT":
+            if step_type == "USER_INPUT" and step_source in {"USER_EXPLICIT", "USER"}:
                 turns.append({"role": "user", "text": text})
             elif step_source in {"ASSISTANT", "MODEL", "AGENT"} or step_type in {"ASSISTANT_RESPONSE", "PLANNER_RESPONSE", "MESSAGE"}:
                 turns.append({"role": "assistant", "text": text})
@@ -921,12 +985,19 @@ def prepare_replay(
         raise ValueError("workflow_mode must be 'isolated_stage' or 'end_to_end_chain'")
 
     checkpoint = load_checkpoint(checkpoint_path)
+    safe_skill = _safe_path_component(skill_name, "skill_name")
+    skill_name = safe_skill
     out_root = _require_external_dir(work_dir)
     active_plugin = (Path(plugin_root).resolve() if plugin_root else PLUGIN_ROOT)
     active_repo = Path(repo_root).resolve() if repo_root else (active_plugin.parents[1] if (active_plugin.parents[1] / ".git").exists() else None)
 
-    run_slug = run_id or f"replay-{checkpoint['checkpoint_id']}-{secrets.token_hex(3)}"
-    run_dir = out_root / run_slug
+    safe_cp_id = _safe_path_component(checkpoint["checkpoint_id"], "checkpoint_id")
+    run_slug = (
+        _safe_path_component(run_id, "run_id")
+        if run_id is not None
+        else f"replay-{safe_cp_id}-{secrets.token_hex(3)}"
+    )
+    run_dir = _ensure_contained(out_root / run_slug, out_root, "run_dir")
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # Preserve default 2-way comparison as the simplest case
@@ -935,8 +1006,8 @@ def prepare_replay(
         raise ValueError("checkpoint replay requires at least 2 alternatives")
     seen_ids: set[str] = set()
     for spec in alt_specs:
-        alt_id = str(spec.get("id") or "").strip()
-        if not alt_id or alt_id in seen_ids:
+        alt_id = _safe_path_component(spec.get("id"), "alternative_id")
+        if alt_id in seen_ids:
             raise ValueError(f"alternative ids must be unique and non-empty (duplicate/empty: {alt_id!r})")
         seen_ids.add(alt_id)
 
@@ -945,10 +1016,15 @@ def prepare_replay(
     context_dir = inputs_dir / "context"
     inputs_dir.mkdir(parents=True, exist_ok=True)
     context_records: list[dict] = []
+    seen_context_names: set[str] = set()
     for idx, ctx in enumerate(checkpoint.get("context_files") or [], 1):
-        name = Path(str(ctx.get("name") or f"context-{idx}.md")).name
+        raw_ctx_name = str(ctx.get("name") or f"context-{idx}.md").strip()
+        name = _safe_path_component(Path(raw_ctx_name).name, "context_file name")
+        if name in seen_context_names:
+            raise ValueError(f"duplicate context file name: {name!r}")
+        seen_context_names.add(name)
         context_dir.mkdir(parents=True, exist_ok=True)
-        target = (context_dir / name).resolve()
+        target = _ensure_contained(context_dir / name, context_dir, "context file path")
         if "content" in ctx and ctx["content"] is not None:
             data = str(ctx["content"]).encode("utf-8")
         elif ctx.get("path"):
@@ -1012,11 +1088,16 @@ def prepare_replay(
             if active_repo is None:
                 raise ValueError("git:<ref> alternative requires --repo-root pointing to a Git repository")
             ref = str(spec.get("ref") or "").strip()
+            snap_target = _ensure_contained(
+                snapshots_dir / f"{alt_id}-{skill_name}",
+                snapshots_dir,
+                "skill snapshot path",
+            )
             mat = materialize_skill_revision(
                 active_repo,
                 ref,
                 skill_name,
-                snapshots_dir / f"{alt_id}-{skill_name}",
+                snap_target,
             )
             entry.update(
                 {
@@ -1184,7 +1265,12 @@ def reconstruct_replay(
         # Materialize embedded public_synthetic checkpoint into a temp file inside work_dir
         ext_root = _require_external_dir(work_dir)
         ext_root.mkdir(parents=True, exist_ok=True)
-        cp_path = ext_root / f".reconstructed-{spec['checkpoint_id']}.json"
+        safe_cp_id = _safe_path_component(spec.get("checkpoint_id"), "checkpoint_id")
+        cp_path = _ensure_contained(
+            ext_root / f".reconstructed-{safe_cp_id}.json",
+            ext_root,
+            "reconstructed checkpoint path",
+        )
         cp_path.write_text(json.dumps(spec["checkpoint"], indent=2) + "\n", encoding="utf-8")
     else:
         raise ValueError(
@@ -1578,7 +1664,13 @@ def aggregate_replay(
     trial_details: list[dict] = []
     for cand_id, meta in sorted(mapping.items()):
         cand_path = rdir / "blinded" / f"candidate-{cand_id}.md"
-        text = cand_path.read_text(encoding="utf-8")
+        raw_bytes = cand_path.read_bytes()
+        expected_cand_sha = str(meta.get("sha256") or "")
+        if expected_cand_sha and _sha256_bytes(raw_bytes) != expected_cand_sha:
+            raise ValueError(
+                f"blinded candidate {cand_id!r} failed SHA-256 verification against sealed-key.json"
+            )
+        text = raw_bytes.decode("utf-8")
         h_norm = "claude" if "claude" in str(meta["harness"]).lower() else str(meta["harness"]).lower()
         det_res = _run_deterministic_checks(text, det_checks, stage=stage, harness=h_norm)
         for chk_id, chk_out in det_res.items():
@@ -1626,6 +1718,8 @@ def aggregate_replay(
 
             seen_cands: set[str] = set()
             for entry in cand_scores:
+                if not isinstance(entry, dict):
+                    raise ValueError("each candidate_scores entry must be a JSON object")
                 cid = entry.get("candidate_id")
                 if cid not in mapping or cid in seen_cands:
                     raise ValueError(f"invalid or duplicate candidate_id in judge response: {cid!r}")
@@ -1633,7 +1727,9 @@ def aggregate_replay(
                 meta = mapping[cid]
                 alt_id = meta["alternative_id"]
                 trial = int(meta["trial"])
-                crit_map = entry.get("criteria") or {}
+                crit_map = entry.get("criteria")
+                if not isinstance(crit_map, dict):
+                    raise ValueError(f"criteria must be a JSON object for candidate {cid!r}")
                 for crit_id in criterion_ids:
                     label = str(crit_map.get(crit_id) or "").lower()
                     if label not in _SCORE_MAP:
@@ -1641,18 +1737,33 @@ def aggregate_replay(
                     per_alt_crit_labels[alt_id][crit_id].append(label)
                     per_alt_trial_crit_scores[alt_id][trial][crit_id].append(_SCORE_MAP[label])
 
-            winner_cids = list(resp.get("overall_winners") or [])
+            raw_winners = resp.get("overall_winners")
+            if raw_winners is None:
+                winner_cids = []
+            elif isinstance(raw_winners, list):
+                winner_cids = list(raw_winners)
+            else:
+                raise ValueError("overall_winners must be a JSON array")
             for wcid in winner_cids:
                 if wcid not in mapping:
                     raise ValueError(f"invalid winner candidate_id: {wcid!r}")
+            raw_is_tie = resp.get("is_tie")
+            if raw_is_tie is not None and type(raw_is_tie) is not bool:
+                raise ValueError("is_tie must be a boolean")
             winner_alts = {mapping[wcid]["alternative_id"] for wcid in winner_cids}
-            is_tie = bool(resp.get("is_tie")) or len(winner_alts) > 1 or not winner_alts
             all_alts = {m["alternative_id"] for m in mapping.values()}
-            for alt_id in all_alts:
-                if alt_id in winner_alts:
-                    overall_outcomes[alt_id]["ties" if is_tie else "wins"] += 1
-                else:
-                    overall_outcomes[alt_id]["losses"] += 1
+            if not winner_alts:
+                # An empty winner list represents an all-way tie across alternatives.
+                for alt_id in all_alts:
+                    overall_outcomes[alt_id]["ties"] += 1
+            elif len(winner_alts) == 1:
+                # Even if multiple trials of the same alternative tied for first,
+                # that single alternative won over the other alternatives.
+                for alt_id in all_alts:
+                    overall_outcomes[alt_id]["wins" if alt_id in winner_alts else "losses"] += 1
+            else:
+                for alt_id in all_alts:
+                    overall_outcomes[alt_id]["ties" if alt_id in winner_alts else "losses"] += 1
 
             for bucket, target_list in (("notable_gains", gains), ("notable_regressions", regressions)):
                 for item in resp.get(bucket) or []:
@@ -1854,6 +1965,8 @@ def summarize_replay_suite(
 
     seen_checkpoints: set[str] = set()
     skill_name: str | None = None
+    baseline_bundle_identity: tuple[str, str | None] | None = None
+    candidate_bundle_identity: tuple[str, str | None] | None = None
     baseline_bundle_sha: str | None = None
     candidate_bundle_sha: str | None = None
     min_trials: int | None = None
@@ -1906,17 +2019,25 @@ def summarize_replay_suite(
         base_alt = alts[base_id]
         cand_alt = alts[cand_id]
 
-        b_sha = str(base_alt.get("bundle_sha256") or "").strip()
-        c_sha = str(cand_alt.get("bundle_sha256") or "").strip()
-        if not b_sha or not c_sha:
-            raise ValueError(f"missing bundle_sha256 for baseline or candidate in {rpath.name}")
-        if baseline_bundle_sha is None:
+        b_kind = str(base_alt.get("kind") or "").strip().lower()
+        c_kind = str(cand_alt.get("kind") or "").strip().lower()
+        b_sha = str(base_alt.get("bundle_sha256") or "").strip() or None
+        c_sha = str(cand_alt.get("bundle_sha256") or "").strip() or None
+        if b_kind != "default" and not b_sha:
+            raise ValueError(f"missing bundle_sha256 for baseline in {rpath.name}")
+        if c_kind != "default" and not c_sha:
+            raise ValueError(f"missing bundle_sha256 for candidate in {rpath.name}")
+        b_ident = (b_kind, b_sha)
+        c_ident = (c_kind, c_sha)
+        if baseline_bundle_identity is None:
+            baseline_bundle_identity = b_ident
             baseline_bundle_sha = b_sha
-        elif b_sha != baseline_bundle_sha:
+        elif b_ident != baseline_bundle_identity:
             raise ValueError(f"baseline bundle_sha256 mismatch across reports in {rpath.name}")
-        if candidate_bundle_sha is None:
+        if candidate_bundle_identity is None:
+            candidate_bundle_identity = c_ident
             candidate_bundle_sha = c_sha
-        elif c_sha != candidate_bundle_sha:
+        elif c_ident != candidate_bundle_identity:
             raise ValueError(f"candidate bundle_sha256 mismatch across reports in {rpath.name}")
 
         trials = int(rep.get("trials_per_alternative") or 0)
@@ -1953,16 +2074,17 @@ def summarize_replay_suite(
                 crit_reg += 1
                 max_criterion_drop = max(max_criterion_drop, abs(delta))
 
-        cp_mean_delta = round(sum(crit_deltas) / len(crit_deltas), 4) if crit_deltas else 0.0
-        mean_deltas.append(cp_mean_delta)
+        cp_mean_delta = round(sum(crit_deltas) / len(crit_deltas), 4) if crit_deltas else None
+        if cp_mean_delta is not None:
+            mean_deltas.append(cp_mean_delta)
         total_det_regressions += det_reg
         total_det_improvements += det_imp
         total_crit_regressions += crit_reg
 
-        if det_reg > 0 or crit_reg > 0 or cp_mean_delta < 0.0:
+        if det_reg > 0 or crit_reg > 0 or (cp_mean_delta is not None and cp_mean_delta < 0.0):
             cp_outcome = "regressed"
             regressed_checkpoints += 1
-        elif cp_mean_delta > 0.0 or det_imp > 0:
+        elif (cp_mean_delta is not None and cp_mean_delta > 0.0) or det_imp > 0:
             cp_outcome = "improved"
             improved_checkpoints += 1
         else:
@@ -1976,7 +2098,7 @@ def summarize_replay_suite(
                 "stage": str(rep.get("stage") or ""),
                 "trials_per_alternative": trials,
                 "judges": judges,
-                "mean_score_delta": cp_mean_delta,
+                "mean_score_delta": cp_mean_delta if cp_mean_delta is not None else 0.0,
                 "deterministic_improvements": det_imp,
                 "deterministic_regressions": det_reg,
                 "criterion_regressions": crit_reg,
