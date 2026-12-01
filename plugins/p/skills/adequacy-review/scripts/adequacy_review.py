@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import re
 import string
 import sys
 
@@ -364,13 +365,23 @@ def load_contract(path=CONTRACT_PATH):
     required_distillation_fields = {
         "agreement_threshold",
         "stable_cap",
+        "contested_cap",
         "severity_order",
+        "summary_heading",
+        "summary_line_template",
+        "summary_none_label",
+        "summary_table_header",
+        "summary_table_row_template",
+        "summary_table_max_chars",
+        "summary_location_empty",
         "stable_heading",
         "contested_heading",
         "unchecked_heading",
         "stable_omitted_line",
+        "contested_omitted_line",
         "heading_template",
         "finding_line_template",
+        "finding_separator",
         "location_suffix_template",
         "unchecked_item_template",
         "empty_findings_line",
@@ -381,6 +392,7 @@ def load_contract(path=CONTRACT_PATH):
         "distiller_schema_heading",
         "reviewer_verdicts_heading",
         "verdict_line_template",
+        "verdict_separator",
         "clean_blocking_severities",
         "section_order",
         "ranking_tiebreakers",
@@ -394,6 +406,16 @@ def load_contract(path=CONTRACT_PATH):
         raise ContractError("agreement threshold must be positive")
     if type(distillation["stable_cap"]) is not int or distillation["stable_cap"] < 1:
         raise ContractError("stable finding cap must be positive")
+    if (
+        type(distillation["contested_cap"]) is not int
+        or distillation["contested_cap"] < 1
+    ):
+        raise ContractError("contested finding cap must be positive")
+    if (
+        type(distillation["summary_table_max_chars"]) is not int
+        or distillation["summary_table_max_chars"] < 20
+    ):
+        raise ContractError("summary table max chars must be at least 20")
     severity_order = distillation["severity_order"]
     if (
         not isinstance(severity_order, list)
@@ -403,14 +425,20 @@ def load_contract(path=CONTRACT_PATH):
         or severity_schema["enum"] != severity_order
     ):
         raise ContractError("severity order is invalid")
+    separator_fields = {"finding_separator", "verdict_separator"}
+    for field in separator_fields:
+        if not isinstance(distillation.get(field), str) or not distillation[field]:
+            raise ContractError("distillation separator is invalid")
     for field in required_distillation_fields - {
         "agreement_threshold",
         "stable_cap",
+        "contested_cap",
+        "summary_table_max_chars",
         "severity_order",
         "clean_blocking_severities",
         "section_order",
         "ranking_tiebreakers",
-    }:
+    } - separator_fields:
         if not isinstance(distillation.get(field), str) or not distillation[field].strip():
             raise ContractError("distillation text is invalid")
     blocking = distillation["clean_blocking_severities"]
@@ -423,8 +451,9 @@ def load_contract(path=CONTRACT_PATH):
     section_order = distillation["section_order"]
     if (
         not isinstance(section_order, list)
-        or len(section_order) != 4
-        or set(section_order) != {"stable", "contested", "unchecked", "verdicts"}
+        or len(section_order) != 5
+        or set(section_order)
+        != {"summary", "stable", "contested", "unchecked", "verdicts"}
     ):
         raise ContractError("distillation section order is invalid")
     ranking_tiebreakers = distillation["ranking_tiebreakers"]
@@ -436,7 +465,20 @@ def load_contract(path=CONTRACT_PATH):
     ):
         raise ContractError("distillation ranking policy is invalid")
     _validate_template(
+        distillation["summary_line_template"],
+        {"verdicts", "stable_total", "stable_breakdown", "contested_total"},
+        "summary_line",
+    )
+    _validate_template(
+        distillation["summary_table_row_template"],
+        {"index", "severity", "agreement", "location", "summary"},
+        "summary_table_row",
+    )
+    _validate_template(
         distillation["stable_omitted_line"], {"count"}, "stable_omitted_line"
+    )
+    _validate_template(
+        distillation["contested_omitted_line"], {"count"}, "contested_omitted_line"
     )
     _validate_template(distillation["heading_template"], {"heading"}, "heading")
     _validate_template(
@@ -763,18 +805,124 @@ def _display_finding(group, total, severity_rank):
     return result
 
 
-def _render_findings(distillation, title, findings):
+_UNCHECKED_STOPWORDS = frozenset(
+    {
+        "a",
+        "all",
+        "also",
+        "an",
+        "and",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "because",
+        "been",
+        "by",
+        "for",
+        "from",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "no",
+        "not",
+        "of",
+        "on",
+        "only",
+        "or",
+        "rather",
+        "such",
+        "than",
+        "that",
+        "the",
+        "this",
+        "to",
+        "via",
+        "was",
+        "were",
+        "with",
+    }
+)
+
+
+def _unchecked_tokens(text):
+    return {
+        token
+        for token in re.findall(r"[^\W_]+", text.lower())
+        if len(token) > 1 and token not in _UNCHECKED_STOPWORDS
+    }
+
+
+def _dedupe_unchecked(items):
+    clusters = []
+    for item in items:
+        normalized = " ".join(item.lower().split()).rstrip(".")
+        tokens = _unchecked_tokens(item)
+        matched = None
+        for cluster in clusters:
+            if normalized == cluster["norm"]:
+                matched = cluster
+                break
+            if len(tokens) >= 4 and len(cluster["tokens"]) >= 4:
+                overlap = len(tokens & cluster["tokens"])
+                if overlap >= 4:
+                    jaccard = overlap / len(tokens | cluster["tokens"])
+                    containment = overlap / min(len(tokens), len(cluster["tokens"]))
+                    if jaccard >= 0.35 or containment >= 0.55:
+                        matched = cluster
+                        break
+        if matched is None:
+            clusters.append({"norm": normalized, "tokens": tokens, "rep": item})
+        elif len(item) < len(matched["rep"]):
+            matched["rep"] = item
+    return [cluster["rep"] for cluster in clusters]
+
+
+def _escape_table_cell(text):
+    return " ".join(text.split()).replace("|", "\\|")
+
+
+def _clip_summary(text, max_chars):
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_chars:
+        return collapsed.replace("|", "\\|")
+    cutoff = max_chars - 3
+    trimmed = collapsed[:cutoff]
+    if " " in trimmed:
+        head = trimmed.rsplit(" ", 1)[0]
+        if len(head) >= cutoff // 2:
+            trimmed = head
+    return (trimmed.rstrip(" ,;:") + "...").replace("|", "\\|")
+
+
+def _format_table_location(where, empty_label):
+    if not where:
+        return empty_label
+    cleaned = _escape_table_cell(where)
+    fence = "`"
+    while fence in cleaned:
+        fence += "`"
+    if cleaned.startswith("`") or cleaned.endswith("`"):
+        return f"{fence} {cleaned} {fence}"
+    return f"{fence}{cleaned}{fence}"
+
+
+def _render_findings(distillation, title, findings, omitted_line=None):
     lines = [distillation["heading_template"].format(heading=title)]
     if not findings:
         lines.append(distillation["empty_findings_line"])
         return lines
+    rendered = []
     for index, finding in enumerate(findings, start=1):
         location = (
             distillation["location_suffix_template"].format(where=finding["where"])
             if finding["where"]
             else ""
         )
-        lines.append(
+        rendered.append(
             distillation["finding_line_template"].format(
                 index=index,
                 severity=finding["severity"],
@@ -783,6 +931,66 @@ def _render_findings(distillation, title, findings):
                 location_suffix=location,
             )
         )
+    lines.append(distillation["finding_separator"].join(rendered))
+    if omitted_line:
+        lines.append("")
+        lines.append(omitted_line)
+    return lines
+
+
+def _render_summary(
+    distillation,
+    checked,
+    stable,
+    stable_groups,
+    contested_groups,
+    verdict_enum,
+):
+    severity_order = distillation["severity_order"]
+    verdict_counts = {}
+    for review in checked:
+        verdict = review["verdict"]
+        verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
+    verdict_parts = [
+        f"{verdict_counts[name]} {name}"
+        for name in verdict_enum
+        if verdict_counts.get(name)
+    ]
+    sev_counts = {}
+    for item in stable_groups:
+        sev = severity_order[item["ranking"]["severity"]]
+        sev_counts[sev] = sev_counts.get(sev, 0) + 1
+    sev_parts = [
+        f"{sev_counts[name]} {name}"
+        for name in severity_order
+        if sev_counts.get(name)
+    ]
+    lines = [
+        distillation["heading_template"].format(
+            heading=distillation["summary_heading"]
+        ),
+        distillation["summary_line_template"].format(
+            verdicts=", ".join(verdict_parts),
+            stable_total=len(stable_groups),
+            stable_breakdown=", ".join(sev_parts) or distillation["summary_none_label"],
+            contested_total=len(contested_groups),
+        ),
+    ]
+    if stable:
+        lines.append("")
+        lines.append(distillation["summary_table_header"])
+        max_chars = distillation["summary_table_max_chars"]
+        empty_loc = distillation["summary_location_empty"]
+        for index, finding in enumerate(stable, start=1):
+            lines.append(
+                distillation["summary_table_row_template"].format(
+                    index=index,
+                    severity=finding["severity"],
+                    agreement=finding["agreement"],
+                    location=_format_table_location(finding["where"], empty_loc),
+                    summary=_clip_summary(finding["issue"], max_chars),
+                )
+            )
     return lines
 
 
@@ -821,13 +1029,14 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
     stable_groups = [item for item in ranked if item["agreement"] >= threshold]
     contested_groups = [item for item in ranked if item["agreement"] < threshold]
     stable_cap = distillation["stable_cap"]
+    contested_cap = distillation["contested_cap"]
     stable = [
         _display_finding(item["group"], len(checked), severity_rank)
         for item in stable_groups[:stable_cap]
     ]
     contested = [
         _display_finding(item["group"], len(checked), severity_rank)
-        for item in contested_groups
+        for item in contested_groups[:contested_cap]
     ]
     if unchecked is None:
         unchecked = []
@@ -836,31 +1045,54 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
     unchecked = [_optional_text(item, "unchecked item") for item in unchecked]
     combined_unchecked = [item for review in checked for item in review["unchecked"]]
     combined_unchecked.extend(item.strip() for item in unchecked if item.strip())
-    unchecked = []
-    seen_unchecked = set()
-    for item in combined_unchecked:
-        if item not in seen_unchecked:
-            seen_unchecked.add(item)
-            unchecked.append(item)
+    unchecked = _dedupe_unchecked(combined_unchecked)
     important = any(
         item["severity"] in distillation["clean_blocking_severities"]
         for item in stable
     )
     stable_omitted = max(0, len(stable_groups) - stable_cap)
+    contested_omitted = max(0, len(contested_groups) - contested_cap)
     sections = []
     if not important:
         sections.append(distillation["clean_line"])
-    stable_section = _render_findings(
-        distillation, distillation["stable_heading"], stable
+    stable_omitted_text = (
+        distillation["stable_omitted_line"].format(count=stable_omitted)
+        if stable_omitted
+        else None
     )
-    if stable_omitted:
-        stable_section.append(
-            distillation["stable_omitted_line"].format(count=stable_omitted)
+    contested_omitted_text = (
+        distillation["contested_omitted_line"].format(count=contested_omitted)
+        if contested_omitted
+        else None
+    )
+    verdict_enum = contract["reviewer_schema"]["properties"]["verdict"]["enum"]
+    verdict_items = [
+        distillation["verdict_line_template"].format(
+            index=index,
+            verdict=review["verdict"],
         )
+        for index, review in enumerate(checked, start=1)
+    ]
     section_lines = {
-        "stable": stable_section,
+        "summary": _render_summary(
+            distillation,
+            checked,
+            stable,
+            stable_groups,
+            contested_groups,
+            verdict_enum,
+        ),
+        "stable": _render_findings(
+            distillation,
+            distillation["stable_heading"],
+            stable,
+            omitted_line=stable_omitted_text,
+        ),
         "contested": _render_findings(
-            distillation, distillation["contested_heading"], contested
+            distillation,
+            distillation["contested_heading"],
+            contested,
+            omitted_line=contested_omitted_text,
         ),
         "unchecked": [
             distillation["heading_template"].format(
@@ -878,23 +1110,18 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
             distillation["heading_template"].format(
                 heading=distillation["reviewer_verdicts_heading"]
             ),
-            *[
-                distillation["verdict_line_template"].format(
-                    index=index,
-                    verdict=review["verdict"],
-                )
-                for index, review in enumerate(checked, start=1)
-            ],
+            distillation["verdict_separator"].join(verdict_items),
         ],
     }
     for index, section in enumerate(distillation["section_order"]):
-        if index:
+        if index or sections:
             sections.append("")
         sections.extend(section_lines[section])
     return {
         "stable": stable,
         "stable_omitted": stable_omitted,
         "contested": contested,
+        "contested_omitted": contested_omitted,
         "unchecked": unchecked,
         "reviewer_verdicts": [review["verdict"] for review in checked],
         "raw_finding_counts": [len(review["findings"]) for review in checked],

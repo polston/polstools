@@ -121,31 +121,42 @@
         "instruction": "Reason through concrete boundary inputs including empty, exact-limit, zero or negative, and multibyte cases. Execute a small confirmation only in an isolated sandbox, never through a host shell or host language runtime. Otherwise reason by reading and identify unchecked behavior."
       }
     ],
-    "report": "Report real correctness or quality issues with severity and location. Add an unchecked array naming behavior you could not verify. Echo the schema's request_id exactly. If the target is solid, set verdict to good and invent nothing. Return only JSON matching the embedded reviewer schema.",
+    "report": "Report real correctness or quality issues with severity and location. Keep each issue to 1-2 crisp sentences (lead with the defect and concrete trigger, then impact). Add an unchecked array of 1-3 brief phrases naming behavior you could not verify. Echo the schema's request_id exactly. If the target is solid, set verdict to good and invent nothing. Return only JSON matching the embedded reviewer schema.",
     "reviewer_schema_heading": "RESPONSE SCHEMA (return JSON only):"
   },
   "distillation": {
     "agreement_threshold": 2,
     "stable_cap": 5,
+    "contested_cap": 5,
     "severity_order": ["critical", "important", "suggestion"],
+    "summary_heading": "Summary",
+    "summary_line_template": "Verdicts: {verdicts} | Stable: {stable_total} ({stable_breakdown}) | Contested: {contested_total}",
+    "summary_none_label": "none",
+    "summary_table_header": "| # | Severity | Vote | Location | Finding |\n|---|---|---|---|---|",
+    "summary_table_row_template": "| {index} | {severity} | {agreement} | {location} | {summary} |",
+    "summary_table_max_chars": 110,
+    "summary_location_empty": "—",
     "stable_heading": "Ensemble-stable findings",
     "contested_heading": "Contested / single-reviewer / taste",
     "unchecked_heading": "Unchecked behavior",
     "stable_omitted_line": "Additional ensemble-stable findings omitted by cap: {count}.",
+    "contested_omitted_line": "Additional contested findings omitted by cap: {count}.",
     "heading_template": "## {heading}",
-    "finding_line_template": "{index}. [{severity}] {issue} ({agreement}){location_suffix}",
-    "location_suffix_template": " - {where}",
+    "finding_line_template": "{index}. **[{severity}] ({agreement})**{location_suffix}\n   {issue}",
+    "finding_separator": "\n\n",
+    "location_suffix_template": " — `{where}`",
     "unchecked_item_template": "- {item}",
     "empty_findings_line": "None.",
     "empty_unchecked_line": "None disclosed.",
     "clean_blocking_severities": ["critical", "important"],
-    "section_order": ["stable", "contested", "unchecked", "verdicts"],
+    "section_order": ["summary", "stable", "contested", "unchecked", "verdicts"],
     "clean_line": "Clean: no important or critical finding reached ensemble agreement.",
     "semantic_instruction": "Group every finding exactly once by semantic root-cause equivalence. Match paraphrases of the same defect even when agreement_key differs; keep distinct defects separate even when a generic key matches. Echo the schema's reviews_sha256 exactly and return only the embedded schema.",
     "reviews_heading": "REVIEWS:",
     "distiller_schema_heading": "DISTILLER RESPONSE SCHEMA (return JSON only):",
     "ranking_tiebreakers": ["severity", "agreement_desc", "first_seen"],
     "reviewer_verdicts_heading": "Reviewer verdicts",
-    "verdict_line_template": "{index}. {verdict}"
+    "verdict_line_template": "{index}: {verdict}",
+    "verdict_separator": " | "
   }
 }

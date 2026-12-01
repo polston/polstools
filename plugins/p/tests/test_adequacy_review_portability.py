@@ -569,6 +569,111 @@ class AdequacyReviewParityTests(unittest.TestCase):
             result["distilled"],
         )
 
+    def test_contested_cap_is_disclosed_and_matches_stable_noise_budget(self):
+        reviews = [
+            {
+                "verdict": "has-issues",
+                "unchecked": [],
+                "findings": [
+                    {
+                        "issue": "Single-reviewer note %d" % (idx + 1),
+                        "severity": "suggestion",
+                        "where": "file.py:%d" % (idx + 1),
+                    }
+                    for idx in range(7)
+                ],
+            },
+            {"verdict": "good", "unchecked": [], "findings": []},
+        ]
+        clusters = {
+            "clusters": [
+                {"finding_refs": [{"review": 1, "finding": idx}]}
+                for idx in range(1, 8)
+            ]
+        }
+        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        reviews = self._bound_reviews(reviews, packet)
+        request = self.helper.build_distiller_request(reviews, packet)
+        clusters = self._bound_clusters(clusters, request)
+        result = self.helper.distill_reviews(reviews, clusters, packet=packet)
+        self.assertEqual(5, len(result["contested"]))
+        self.assertEqual(2, result["contested_omitted"])
+        self.assertIn(
+            "Additional contested findings omitted by cap: 2.",
+            result["distilled"],
+        )
+        self.assertIn("Contested: 7", result["distilled"])
+
+    def test_near_duplicate_unchecked_items_collapse_without_dropping_distinct_areas(self):
+        reviews = [
+            {
+                "verdict": "good",
+                "unchecked": [
+                    "No tests or code were executed on the host runtime; all findings are derived from static reading and tracing.",
+                    "SQLite WAL concurrency was not exercised against live concurrent processes.",
+                ],
+                "findings": [],
+            },
+            {
+                "verdict": "good",
+                "unchecked": [
+                    "No code or unit test suite was executed on the host runtime (analysis performed strictly by static reading and tracing).",
+                    "Frontend integration between annotation_ui.py and ui/annotation/app.js was not executed.",
+                ],
+                "findings": [],
+            },
+        ]
+        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        reviews = self._bound_reviews(reviews, packet)
+        request = self.helper.build_distiller_request(reviews, packet)
+        clusters = self._bound_clusters({"clusters": []}, request)
+        result = self.helper.distill_reviews(reviews, clusters, packet=packet)
+        self.assertEqual(3, len(result["unchecked"]))
+        self.assertTrue(
+            any("SQLite WAL concurrency" in item for item in result["unchecked"])
+        )
+        self.assertTrue(
+            any("Frontend integration" in item for item in result["unchecked"])
+        )
+
+    def test_summary_table_clips_long_issues_and_escapes_pipes(self):
+        long_issue = (
+            "Regex check `a|b|c` fails when input exceeds the boundary "
+            + ("details " * 25)
+            + "tail"
+        )
+        reviews = [
+            {
+                "verdict": "has-issues",
+                "unchecked": [],
+                "findings": [
+                    {"issue": long_issue, "severity": "critical", "where": "x.py:1|2"}
+                ],
+            },
+            {
+                "verdict": "has-issues",
+                "unchecked": [],
+                "findings": [
+                    {"issue": long_issue, "severity": "critical", "where": "x.py:1|2"}
+                ],
+            },
+        ]
+        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        reviews = self._bound_reviews(reviews, packet)
+        request = self.helper.build_distiller_request(reviews, packet)
+        clusters = self._bound_clusters(
+            {"clusters": [{"finding_refs": [{"review": 1, "finding": 1}, {"review": 2, "finding": 1}]}]},
+            request,
+        )
+        result = self.helper.distill_reviews(reviews, clusters, packet=packet)
+        table_rows = [
+            line for line in result["distilled"].splitlines() if line.startswith("| 1 |")
+        ]
+        self.assertEqual(1, len(table_rows))
+        self.assertIn(r"`x.py:1\|2`", table_rows[0])
+        self.assertIn(r"a\|b\|c", table_rows[0])
+        self.assertIn("...", table_rows[0])
+
 
 class AdequacyReviewInstalledCopyTests(unittest.TestCase):
     @classmethod
@@ -716,6 +821,24 @@ class AdequacyReviewInstalledCopyTests(unittest.TestCase):
             ),
             "incomplete finding template": lambda value: value["distillation"].update(
                 finding_line_template="{index}. {issue}"
+            ),
+            "incomplete summary line": lambda value: value["distillation"].update(
+                summary_line_template="Verdicts: {verdicts}"
+            ),
+            "incomplete summary row": lambda value: value["distillation"].update(
+                summary_table_row_template="| {index} | {summary} |"
+            ),
+            "missing contested omitted count": lambda value: value["distillation"].update(
+                contested_omitted_line="Additional contested findings omitted."
+            ),
+            "invalid contested cap": lambda value: value["distillation"].update(
+                contested_cap=0
+            ),
+            "summary table max chars too small": lambda value: value["distillation"].update(
+                summary_table_max_chars=10
+            ),
+            "empty finding separator": lambda value: value["distillation"].update(
+                finding_separator=""
             ),
         }
         for label, mutate in mutations.items():
