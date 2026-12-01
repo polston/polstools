@@ -46,6 +46,8 @@ def main(argv=None):
     selection.add_argument('--offset', type=int)
     selection.add_argument('--tail', action='store_true')
     commands.add_parser('status', help='Show durable run receipts and current applicability')
+    nudge = commands.add_parser('nudge', help='Check due follow-ups and noisy-detector alerts without mutating state')
+    nudge.add_argument('--now', help='Optional ISO-8601 UTC timestamp for deterministic due-time checks')
     export = commands.add_parser('export', help='Export a private portable bundle')
     export.add_argument('destination', type=Path)
     load = commands.add_parser('import', help='Import a private portable bundle')
@@ -120,7 +122,22 @@ def main(argv=None):
             previous = strict_loads(data)
             # Validate before enumerating sources or creating output.
             compare_inventory(previous, previous)
-    store = Registry(args.store, readonly=args.command in ('status', 'export', 'packet', 'inventory'))
+    if args.command == 'nudge':
+        db_file = Path(args.store) / 'workflow.sqlite'
+        if not db_file.exists():
+            result = {
+                'schema_version': 1,
+                'initialized': False,
+                'checked_at': args.now,
+                'due_count': 0,
+                'due_timestamps': [],
+                'next_due_at': None,
+                'noisy_categories': [],
+                'badge': '',
+            }
+            print(canonical(result).decode())
+            return 0
+    store = Registry(args.store, readonly=args.command in ('status', 'nudge', 'export', 'packet', 'inventory'))
     try:
         if args.command == 'inventory':
             from .planning import inventory_sources
@@ -147,6 +164,11 @@ def main(argv=None):
                 comparison_incomplete = bool(comparison['incomparable_sources'] or comparison['coverage_gaps'])
             print(canonical(result).decode())
             return 0 if snapshot['population_complete'] and not comparison_incomplete else 1
+        elif args.command == 'nudge':
+            from .self_audit import nudge_state
+            result = nudge_state(store, now=args.now)
+            print(canonical(result).decode())
+            return 1 if (result['due_count'] > 0 or result['noisy_categories']) else 0
         elif args.command == 'status':
             with store.read_snapshot():
                 runner = Runner(store)
@@ -166,6 +188,9 @@ def main(argv=None):
                 result['recurring_followups'] = recurring_followups(store)
                 from .legacy import effect_summaries
                 result['legacy_effects'] = effect_summaries(store)
+                from .self_audit import audit_detectors, nudge_state
+                result['self_audit'] = audit_detectors(store)
+                result['nudge'] = nudge_state(store)
                 result['current_applicability']['current'] = (
                     result['current_applicability']['current'] and
                     result['analysis_applicability']['current'] and
@@ -201,17 +226,21 @@ def main(argv=None):
             result = capture_evidence(store, args.file, args.sha256, max_bytes=args.max_bytes)
         elif args.command == 'disposition':
             from .recurring import disposition
+            from .self_audit import write_nudge_cache
             record = disposition(store, args.candidate_key, args.state,
                                  reason=args.reason, due_at=args.due_at)
+            write_nudge_cache(store)
             result = {'decision_ref': record.ref.to_dict(), 'global_workflow_changed': False}
         elif args.command == 'pilot':
             from .pilots import prepare, compare
             if args.action in ('register', 'review'):
                 from .pilot_followup import register, review
+                from .self_audit import write_nudge_cache
                 if args.spec is None or args.labels is not None:
                     raise ValueError('custom pilot action requires --spec and does not accept --labels')
                 spec = strict_loads(external_path(args.spec).read_bytes())
                 result = (register if args.action == 'register' else review)(store, spec)
+                write_nudge_cache(store)
             elif args.spec is not None:
                 raise ValueError('--spec is only for custom pilot register/review')
             elif args.action == 'prepare':

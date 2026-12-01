@@ -434,7 +434,7 @@ def profile_label(session_id):
             policy_path = HERE.parent / "profiles" / "skill-activation-v1.json"
         policy = skill_activation.load_manifest(policy_path)
         resolved = skill_activation.resolve(policy, session_id=session_id)
-        return skill_activation.label(resolved)
+        return skill_activation.label_with_nudge(resolved)
     except Exception:
         return "p:?"
 

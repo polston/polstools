@@ -219,7 +219,7 @@ function Get-ProfileLabel($python, [string]$inputJson) {
     if (-not $python -or -not (Test-Path -LiteralPath $helper)) { return 'p:?' }
     $arguments = @($python | Select-Object -Skip 1) + @($helper)
     $result = ($inputJson | & $python[0] @arguments 2>$null | Out-String).Trim()
-    if ($result -in @('p:h', 'p:w', 'p:?')) { return $result }
+    if ($result -eq 'p:?' -or $result -match '^p:[hw]( \[\d+ (?:due|noisy)(?:, \d+ noisy)?\])?$') { return $result }
     return 'p:?'
 }
 

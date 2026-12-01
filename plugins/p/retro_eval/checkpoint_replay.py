@@ -42,6 +42,7 @@ from .text_rules import (
     codex_machine_prompt_origin,
     codex_question_reply,
     prose_of,
+    unwrap_antigravity_user_request,
 )
 
 CHECKPOINT_SCHEMA_VERSION = 1
@@ -509,7 +510,9 @@ def _extract_turns(path: Path, source: str) -> list[dict]:
             if not text:
                 continue
             if step_type == "USER_INPUT" and step_source in {"USER_EXPLICIT", "USER"}:
-                turns.append({"role": "user", "text": text})
+                clean = unwrap_antigravity_user_request(text)
+                if clean:
+                    turns.append({"role": "user", "text": clean})
             elif step_source in {"ASSISTANT", "MODEL", "AGENT"} or step_type in {"ASSISTANT_RESPONSE", "PLANNER_RESPONSE", "MESSAGE"}:
                 turns.append({"role": "assistant", "text": text})
     else:

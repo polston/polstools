@@ -243,6 +243,17 @@ _INTERRUPT = re.compile(r"\[request interrupted", re.I)
 # Bare slash-command or Codex $skill invocations (e.g. "/p:update", "$p:sparring-skills")
 # are command triggers rather than user corrections.
 _COMMAND_INVOCATION = re.compile(r"^\s*[/\$][A-Za-z0-9_.:-]+\s*$")
+_AGY_USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+
+
+def unwrap_antigravity_user_request(text):
+    """Extract the human message from an Antigravity <USER_REQUEST> wrapper."""
+    if not isinstance(text, str):
+        return ""
+    match = _AGY_USER_REQUEST.search(text)
+    if match:
+        return match.group(1).strip()
+    return text.strip()
 
 
 def is_approval(reply):
