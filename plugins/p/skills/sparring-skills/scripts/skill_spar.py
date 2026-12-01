@@ -989,6 +989,18 @@ def _diff_mentions_path(diff_text: str, rel_or_name: str) -> bool:
     return False
 
 
+def _file_hash_map(skill_dir: Path) -> dict[str, str]:
+    """Hash every non-bytecode file under skill_dir keyed by POSIX relative path."""
+    root = Path(skill_dir).resolve()
+    result: dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root)
+        if "__pycache__" in rel.parts or p.suffix == ".pyc" or not p.is_file():
+            continue
+        result[rel.as_posix()] = _sha256_bytes(p.read_bytes())
+    return result
+
+
 def cmd_edit_gate(args) -> int:
     contract = _load_contract()
     gate_cfg = contract["edit_gate"]
@@ -1009,6 +1021,20 @@ def cmd_edit_gate(args) -> int:
     max_markdown_file_bytes = max((p.stat().st_size for p in after_md), default=0)
     max_bytes = args.max_bytes if args.max_bytes is not None else int(gate_cfg["max_skill_bytes"])
 
+    before_map = _file_hash_map(before_dir)
+    after_map = _file_hash_map(after_dir)
+    changed_paths = sorted(
+        path for path in (set(before_map) | set(after_map)) if before_map.get(path) != after_map.get(path)
+    )
+    markdown_changed = any(path.lower().endswith(".md") for path in changed_paths)
+    non_markdown_changed = any(not path.lower().endswith(".md") for path in changed_paths)
+    if markdown_changed:
+        change_kind = "prose"
+    elif non_markdown_changed:
+        change_kind = "script_or_contract"
+    else:
+        change_kind = "none"
+
     diff_text = args.diff_file.resolve().read_text(encoding="utf-8") if args.diff_file else ""
     added_lines = [
         line[1:]
@@ -1021,6 +1047,19 @@ def cmd_edit_gate(args) -> int:
             added_lines.extend(md_path.read_text(encoding="utf-8").splitlines())
 
     violations = []
+
+    # 0. Scope gate (fail-closed): repo_local lessons belong in target-repo guidance, never upstream skills
+    scope = (getattr(args, "scope", None) or "").strip().lower()
+    if gate_cfg.get("require_scope", True) and not scope:
+        violations.append(
+            "missing --scope (must be 'upstream_general' for upstream skill edits; 'repo_local' belongs in target-repo guidance)"
+        )
+    elif gate_cfg.get("reject_repo_local_scope", True) and scope == "repo_local":
+        violations.append(
+            "scope 'repo_local' is rejected by edit-gate: route repo/domain-specific lessons to target-repo local guidance instead of upstream skills"
+        )
+    elif scope and scope not in ("repo_local", "upstream_general"):
+        violations.append(f"unsupported --scope {scope!r}; expected 'repo_local' or 'upstream_general'")
 
     # 1. Hard per-Markdown byte cap across SKILL.md and all auxiliary markdown files
     if gate_cfg.get("enforce_cap_per_markdown_file", True):
@@ -1039,19 +1078,12 @@ def cmd_edit_gate(args) -> int:
     elif after_bytes > max_bytes:
         violations.append(f"skill size {after_bytes} B exceeds max_skill_bytes ceiling {max_bytes} B")
 
-    # 2. Delete/tighten-first + diff-verified regression test on ANY net Markdown byte growth
+    # 2. Delete/tighten-first on ANY net Markdown byte growth (prose-grep tests are no longer required)
     if delta_bytes > 0:
-        if gate_cfg["require_tightened_clause_on_growth"] and not (args.tightened_clause or "").strip():
+        if gate_cfg.get("require_tightened_clause_on_growth", True) and not (args.tightened_clause or "").strip():
             violations.append(
                 f"net skill growth (+{delta_bytes} B) requires --tightened-clause documenting what was compressed or evicted first"
             )
-        if gate_cfg["require_diff_verified_regression_on_growth"]:
-            if not (args.regression_test or "").strip():
-                violations.append(f"net skill growth (+{delta_bytes} B) requires --regression-test")
-            elif not diff_text or not _diff_mentions_path(diff_text, args.regression_test):
-                violations.append(
-                    f"regression test {args.regression_test!r} was not verified as added/modified in --diff-file"
-                )
 
     # 3. Generalizability & no-private-data scan on added lines
     if not (args.rationale or "").strip():
@@ -1075,6 +1107,10 @@ def cmd_edit_gate(args) -> int:
 
     receipt = {
         "passed": not violations,
+        "scope": scope or None,
+        "markdown_changed": markdown_changed,
+        "non_markdown_changed": non_markdown_changed,
+        "change_kind": change_kind,
         "before_sha256": hash_instruction_source(before_dir),
         "after_sha256": hash_instruction_source(after_dir),
         "before_bytes": before_bytes,
@@ -1336,10 +1372,43 @@ def cmd_self_check(_args) -> int:
                 tightened_clause="",
                 rationale="General tightening.",
                 max_bytes=8192,
+                scope="upstream_general",
             )
         )
         if rc != 0:
             raise ValueError("self-check edit-gate failed with large scripts/helper.py")
+        rc_local = cmd_edit_gate(
+            argparse.Namespace(
+                before_skill_dir=s_before,
+                after_skill_dir=s_after,
+                diff_file=None,
+                regression_test="",
+                tightened_clause="",
+                rationale="Repo-specific check.",
+                max_bytes=8192,
+                scope="repo_local",
+            )
+        )
+        if rc_local != 1:
+            raise ValueError("self-check edit-gate failed to reject repo_local scope")
+        (s_after / "SKILL.md").write_text(
+            "---\nname: demo-skill\ndescription: Demo.\n---\n# Demo\nTighter rule with extra general guidance.\n",
+            encoding="utf-8",
+        )
+        rc_grow = cmd_edit_gate(
+            argparse.Namespace(
+                before_skill_dir=s_before,
+                after_skill_dir=s_after,
+                diff_file=None,
+                regression_test="",
+                tightened_clause="Tightened old verbose prose first.",
+                rationale="General rule without prose-grep test.",
+                max_bytes=8192,
+                scope="upstream_general",
+            )
+        )
+        if rc_grow != 0:
+            raise ValueError("self-check edit-gate rejected growth without prose-grep --regression-test")
         (s_after / "references" / "oversized.md").write_text("x" * 9000 + "\n", encoding="utf-8")
         rc_over = cmd_edit_gate(
             argparse.Namespace(
@@ -1347,9 +1416,10 @@ def cmd_self_check(_args) -> int:
                 after_skill_dir=s_after,
                 diff_file=None,
                 regression_test="",
-                tightened_clause="",
+                tightened_clause="Tightened old prose.",
                 rationale="General tightening.",
                 max_bytes=8192,
+                scope="upstream_general",
             )
         )
         if rc_over != 1:
@@ -1389,21 +1459,83 @@ def cmd_self_check(_args) -> int:
                 return issue
 
         transport = _SelfCheckTransport()
+        before_sha = hash_instruction_source(s_before)
+        after_sha = hash_instruction_source(s_after)
         receipt_path = tmp_path / "edit-gate-pass.json"
         receipt_path.write_text(
-            json.dumps({"passed": True, "delta_bytes": -12, "after_bytes": 3200, "violations": []}),
+            json.dumps(
+                {
+                    "passed": True,
+                    "scope": "upstream_general",
+                    "markdown_changed": True,
+                    "non_markdown_changed": False,
+                    "change_kind": "prose",
+                    "before_sha256": before_sha,
+                    "after_sha256": after_sha,
+                    "delta_bytes": -12,
+                    "after_bytes": 3200,
+                    "violations": [],
+                }
+            ),
             encoding="utf-8",
         )
+        eval_payload = {
+            "schema_version": 1,
+            "receipt_kind": "checkpoint_replay_suite",
+            "skill_name": "writing-goals",
+            "comparison_mode": "prompt_or_skill_only",
+            "baseline_id": "baseline",
+            "baseline_bundle_sha256": before_sha,
+            "candidate_id": "candidate",
+            "candidate_bundle_sha256": after_sha,
+            "checkpoint_count": 3,
+            "min_trials_per_checkpoint": 2,
+            "min_judges_per_checkpoint": 2,
+            "improved_checkpoints": 2,
+            "tied_checkpoints": 1,
+            "regressed_checkpoints": 0,
+            "deterministic_regressions": 0,
+            "criterion_regressions": 0,
+            "max_criterion_drop": 0.0,
+            "net_mean_score_delta": 0.35,
+            "verdict": "improved",
+            "checkpoints": [],
+        }
+        eval_payload["receipt_sha256"] = feedback_handoff._sha256_json(eval_payload)
+        eval_path = tmp_path / "eval-suite-pass.json"
+        eval_path.write_text(json.dumps(eval_payload), encoding="utf-8")
+
         rc_none, out_none = feedback_handoff.handle_publish_feedback(
-            argparse.Namespace(disposition="none"),
+            argparse.Namespace(disposition="none", scope="ephemeral"),
             contract=contract,
             transport=transport,
         )
         if rc_none != 0 or out_none["action"] != "no_action":
             raise ValueError(f"self-check publish-feedback no_action failed: {out_none}")
 
+        target_ws = tmp_path / "target-repo"
+        target_ws.mkdir()
+        (target_ws / "AGENTS.md").write_text("# Target Repo Rules\n", encoding="utf-8")
+        rc_loc, out_loc = feedback_handoff.handle_publish_feedback(
+            argparse.Namespace(
+                disposition="auto",
+                scope="repo_local",
+                skill_name="writing-plans",
+                title="Check local build flags",
+                finding_summary="Local repo requires passing --offline in test runs.",
+                recommendation="Always pass --offline when running local test fixtures in this repo.",
+                workspace_dir=target_ws,
+                write_local_guidance=False,
+            ),
+            contract=contract,
+            transport=transport,
+        )
+        if rc_loc != 1 or out_loc["action"] != "request_local_guidance_approval" or transport.prs or transport.issues:
+            raise ValueError(f"self-check publish-feedback local_guidance failed: {out_loc}")
+
         base_pr_ns = dict(
             disposition="ready_edit",
+            scope="upstream_general",
             skill_name="writing-goals",
             skill_dir=PLUGIN_ROOT / "skills" / "writing-goals",
             plugin_root=PLUGIN_ROOT,
@@ -1412,16 +1544,29 @@ def cmd_self_check(_args) -> int:
             branch=None,
             title="fix(writing-goals): preserve failed evidence before rollback",
             finding_summary="Treatment omitted failing diff capture before rollback.",
+            recommendation="Capture failing diff and reproduction outside the repo before rolling back.",
+            scope_rationale="Applies across any Git repo executing autonomous goals.",
             feedback_key=None,
             artifact_diff="Control captured diff before rollback; treatment discarded uncommitted failure state.",
             artifact_diff_file=None,
-            regression_check="unittest test_writing_goals.py passed (17 tests)",
+            regression_check="",
             missing_evidence=None,
             missing_evidence_file=None,
             edit_gate_receipt=receipt_path,
+            eval_receipt=eval_path,
+            behavior_compare_receipt=None,
             patch_file=None,
             verdict_file=None,
         )
+        no_eval_ns = dict(base_pr_ns, eval_receipt=None)
+        rc_no_eval, out_no_eval = feedback_handoff.handle_publish_feedback(
+            argparse.Namespace(publish_authorized=False, **no_eval_ns),
+            contract=contract,
+            transport=transport,
+        )
+        if rc_no_eval != 1 or out_no_eval["status"] != "eval_gate_failed":
+            raise ValueError(f"self-check publish-feedback missing eval_receipt failed: {out_no_eval}")
+
         rc_ask, out_ask = feedback_handoff.handle_publish_feedback(
             argparse.Namespace(publish_authorized=False, **base_pr_ns),
             contract=contract,
@@ -1572,8 +1717,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_eg.add_argument("--before-skill-dir", type=Path, required=True, help="Baseline skill directory snapshot before edits.")
     p_eg.add_argument("--after-skill-dir", type=Path, required=True, help="Edited skill directory to validate.")
-    p_eg.add_argument("--diff-file", type=Path, help="Unified git diff covering skill edits and regression test.")
-    p_eg.add_argument("--regression-test", default="", help="Test file path verified as touched in --diff-file on net growth.")
+    p_eg.add_argument("--scope", choices=("repo_local", "upstream_general"), default="", help="Required feedback scope: upstream_general for skill edits (repo_local is rejected).")
+    p_eg.add_argument("--diff-file", type=Path, help="Unified git diff covering skill edits.")
+    p_eg.add_argument("--regression-test", default="", help="Optional non-blocking test file path reference (prose-grep tests are not required).")
     p_eg.add_argument("--tightened-clause", default="", help="Description of prose compressed or evicted first on net growth.")
     p_eg.add_argument("--rationale", default="", help="General failure class addressed by the edit.")
     p_eg.add_argument("--max-bytes", type=int, help="Optional per-Markdown byte ceiling override.")
@@ -1603,9 +1749,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_pub.add_argument(
         "--disposition",
-        choices=("auto", "none", "ready_edit", "needs_experiment"),
+        choices=("auto", "none", "local_guidance", "ready_edit", "needs_experiment"),
         default="auto",
-        help="Feedback outcome: auto (infer), none (no paperwork), ready_edit (PR path), or needs_experiment (issue path).",
+        help="Feedback outcome: auto (infer), none (no paperwork), local_guidance (target repo), ready_edit (eval-gated PR), or needs_experiment (issue).",
+    )
+    p_pub.add_argument(
+        "--scope",
+        choices=("ephemeral", "repo_local", "upstream_general"),
+        default="",
+        help="Required scope for actionable feedback: ephemeral (discard), repo_local (target repo), or upstream_general (global skill).",
     )
     p_pub.add_argument("--skill-name", help="Participating skill receiving feedback (including sparring-skills).")
     p_pub.add_argument("--skill-dir", type=Path, help="Path to the participating skill directory (used to infer skill name and owning repo).")
@@ -1613,15 +1765,24 @@ def main(argv: list[str] | None = None) -> int:
     p_pub.add_argument("--repo", help="Explicit owning GitHub repo (owner/repo or URL).")
     p_pub.add_argument("--base-branch", help="Target base branch for PR creation (default: repo default branch).")
     p_pub.add_argument("--branch", help="Head branch name for PR creation (default: skill-feedback/<skill>/<slug>).")
-    p_pub.add_argument("--title", help="PR or issue title describing the generalizable skill change.")
+    p_pub.add_argument("--title", help="PR, issue, or local lesson title.")
     p_pub.add_argument("--finding-summary", help="Concise summary of the sparring finding.")
+    p_pub.add_argument("--recommendation", help="Plain-English recommendation explaining the proposed rule or change.")
+    p_pub.add_argument("--scope-rationale", help="Plain-English explanation of why this belongs upstream vs. repo-local.")
+    p_pub.add_argument("--applies-when", help="Condition when a repo-local lesson applies.")
     p_pub.add_argument("--feedback-key", help="Optional stable deduplication key.")
     p_pub.add_argument("--artifact-diff", help="Publication-safe summary of the motivating artifact difference.")
     p_pub.add_argument("--artifact-diff-file", type=Path, help="File containing the motivating artifact difference.")
-    p_pub.add_argument("--regression-check", help="Regression test/check command and observed result.")
+    p_pub.add_argument("--regression-check", help="Optional verification check command and result (required for script_or_contract PRs).")
     p_pub.add_argument("--missing-evidence", help="What follow-up evidence is missing (required for needs_experiment).")
     p_pub.add_argument("--missing-evidence-file", type=Path, help="File describing missing follow-up evidence.")
     p_pub.add_argument("--edit-gate-receipt", type=Path, help="JSON output from edit-gate (must have passed=true for ready_edit).")
+    p_pub.add_argument("--eval-receipt", type=Path, help="Multi-checkpoint replay suite receipt from `retro-eval-replay summarize-suite` (required for prose PRs).")
+    p_pub.add_argument("--behavior-compare-receipt", type=Path, help="Optional dual-axis behavior compare receipt (supplements, never replaces, --eval-receipt).")
+    p_pub.add_argument("--workspace-dir", type=Path, help="Target repository directory for repo_local guidance discovery/recording.")
+    p_pub.add_argument("--local-guidance-path", type=Path, help="Optional target file override inside --workspace-dir for repo_local guidance.")
+    p_pub.add_argument("--local-guidance-backend", choices=("file", "memory_service"), help="Repo-local guidance backend override.")
+    p_pub.add_argument("--write-local-guidance", action="store_true", help="Authorize writing a repo_local lesson after operator approval (defaults to dry-run proposal).")
     p_pub.add_argument("--patch-file", type=Path, help="Optional staged patch file scanned for publication privacy.")
     p_pub.add_argument("--verdict-file", type=Path, help="Optional verdict.json for auto disposition inference.")
     p_pub.add_argument(

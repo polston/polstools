@@ -899,7 +899,8 @@ repeated trials (`--trials K`).
   or Antigravity JSONL transcript strictly before the chosen or auto-detected
   draft turn, keeping later drafts, judge feedback, and outcomes out of the
   input and refusing to write private checkpoints inside any Git repository.
-  `demo-checkpoint` emits a portable `public_synthetic` pre-goal fixture.
+  `demo-checkpoint` emits a portable `public_synthetic` pre-goal (default) or
+  pre-plan (`--stage plan`) fixture.
 - **Provenance & discovery**: `list-revisions` discovers guidance changes from
   Git path history (`git log --follow`), manifest/release versions, tags, and
   optional commit trailers (`Skill:`, `Change-Intent:`). `prepare` records
@@ -907,11 +908,14 @@ repeated trials (`--trials K`).
   SHA, `installed_differs_from_source` drift, and explicit `varied_dimensions`
   vs. `held_fixed` (`prompt_or_skill_only` vs. `cross_harness_config`) in a
   reproducible `run-spec.json` (`reconstruct` rebuilds a rerun from it).
-- **Blinded distribution scoring**: `blind` randomizes all `N x K` outputs into
-  opaque IDs (`C01..CM`) with `0o600` `sealed-key.json` and `artifacts_sha256`;
-  `score-packets` issues randomized per-criterion judge packets with ties
-  allowed; `aggregate` unblinds scores alongside deterministic checks and
-  writes `report.json` and `report.md` reporting per-criterion pass rates,
-  trial counts, variation (`trial_std_dev`), and concrete gain/regression
+- **Blinded distribution scoring & suite receipts**: `blind` randomizes all
+  `N x K` outputs into opaque IDs (`C01..CM`) with `0o600` `sealed-key.json`
+  and `artifacts_sha256`; `score-packets` issues randomized per-criterion judge
+  packets with ties allowed; `aggregate` unblinds scores alongside deterministic
+  checks and writes `report.json` and `report.md` reporting per-criterion pass
+  rates, trial counts, variation (`trial_std_dev`), and concrete gain/regression
   excerpts while explicitly keeping draft quality distinct from downstream
-  outcomes.
+  outcomes. `summarize-suite` aggregates multiple distinct `prompt_or_skill_only`
+  replay reports into a tamper-checked external `checkpoint_replay_suite` eval
+  receipt (`receipt_sha256`) bound to baseline/candidate bundle hashes for
+  eval-gated skill PR handoffs.

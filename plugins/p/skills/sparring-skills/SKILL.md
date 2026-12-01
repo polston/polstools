@@ -66,22 +66,29 @@ with observed inputs. Ask at most one concise question if it exits 1.
 3. Follow that adapter: `init`, parallel isolated workers, `anonymize`,
    `judge-packet`, cold comparative judges, and `unblind-score`.
 4. When a comparison finds actionable feedback for any participating skill
-   (including `sparring-skills`), tighten prose first, add a regression check,
-   run `edit-gate`, and run `publish-feedback` to resolve the owning repo and
-   check open PRs/issues:
-   - Ready edit passing `edit-gate`: include the publication-safe motivating
-     artifact difference and regression check; open a PR or link an existing
-     matching PR when authorized, or ask once for that specific PR.
-   - Needs another experiment: state what evidence is missing and open or link
-     a tracking issue when authorized (or ask once).
-   - No actionable finding: finish without creating paperwork.
+   (including `sparring-skills`), first classify its `--scope` (`ephemeral`,
+   `repo_local`, or `upstream_general`) and run `publish-feedback` with a
+   plain-English `--recommendation` and `--scope-rationale`:
+   - `ephemeral` or no actionable finding: finish without creating paperwork.
+   - `repo_local`: discover existing guidance files in the target repo, present
+     the plain-English recommendation card with placement options, and write
+     only when `--write-local-guidance` is authorized — never open an upstream
+     skill PR or issue for repo/domain-specific lessons.
+   - `upstream_general`: tighten prose first, run `edit-gate --scope
+     upstream_general` (do not add exact-substring prose-grep tests), and
+     require a passing multi-checkpoint `retro-eval-replay summarize-suite`
+     `--eval-receipt` for prose PRs (`ready_edit`; `script_or_contract` edits
+     use `--regression-check`). Without multi-checkpoint replay proof, route to
+     `needs_experiment` instead of opening a skill PR. Ask once with the
+     plain-English recommendation card before opening any PR or issue.
 5. End with a terminal summary giving any PR or issue link and who acts next.
    On chained stages, pass `chain-advance`'s promoted artifact via
    `--context-file` to the next `init` without judge commentary, and hand off
    the pilot draft to `reviewing-improvement-effects` after execution.
 6. For multi-revision, cross-harness, or multi-trial checkpoint replays, use
    `skill_spar.py replay` (or `<plugin-root>/bin/retro-eval-replay`): freeze a
-   pre-draft checkpoint (`extract-checkpoint` or `demo-checkpoint`), `prepare`
-   alternatives (`default`, `installed`, `git:<ref>`, `path:<dir>`) with
-   `--trials K`, run isolated workers, then `blind`, `score-packets`, and
-   `aggregate` for per-criterion distributions and provenance.
+   pre-draft checkpoint (`extract-checkpoint` or `demo-checkpoint --stage
+   goal|plan`), `prepare` alternatives (`default`, `installed`, `git:<ref>`,
+   `path:<dir>`) with `--trials K`, run isolated workers, then `blind`,
+   `score-packets`, `aggregate`, and `summarize-suite` to emit a tamper-checked
+   multi-checkpoint eval receipt for `publish-feedback --eval-receipt`.
