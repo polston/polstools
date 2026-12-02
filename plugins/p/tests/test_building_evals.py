@@ -1,0 +1,173 @@
+"""Tests for the building-evals skill and its deterministic eval_bench.py helper."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+SKILL_ROOT = PLUGIN_ROOT / "skills" / "building-evals"
+SCRIPT_PATH = SKILL_ROOT / "scripts" / "eval_bench.py"
+
+
+def _load_bench():
+    spec = importlib.util.spec_from_file_location("eval_bench", SCRIPT_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+
+class BuildingEvalsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.bench = _load_bench()
+
+    def test_skill_has_preflight_and_statistical_power_requirements(self):
+        skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("skill-profile-ctl check building-evals", skill)
+        self.assertIn("scripts/eval_bench.py", skill)
+        self.assertIn("plan-replicates", skill)
+        self.assertIn("sanity-gate", skill)
+        self.assertIn("score-ab", skill)
+        self.assertIn("mine-history", skill)
+        self.assertIn("ceiling-saturated", skill)
+
+    def test_mine_history_traces_real_intro_to_fix_pairs_and_untouched_feats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+
+            (repo / "app.py").write_text("def clean(x):\n    return x.lstrip('./')\n", encoding="utf-8")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_app.py").write_text("assert True\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add path normalizer")
+
+            (repo / "helper.py").write_text("def ok(v):\n    return v + 1\n", encoding="utf-8")
+            (repo / "tests" / "test_helper.py").write_text("assert True\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add helper")
+
+            (repo / "app.py").write_text(
+                "def clean(x):\n    while x.startswith('./'):\n        x = x[2:]\n    return x\n",
+                encoding="utf-8",
+            )
+            (repo / "tests" / "test_app.py").write_text("assert clean('.env') == '.env'\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: preserve dotfiles in path normalizer")
+
+            mined = self.bench.mine_history(repo)
+            self.assertEqual(1, len(mined["pairs"]))
+            pair = mined["pairs"][0]
+            self.assertTrue(pair["has_regression_test"])
+            self.assertIn("app.py", pair["code_files"])
+            self.assertIn("feat: add path normalizer", pair["intro_subject"])
+            self.assertEqual(1, len(mined["clean_candidates"]))
+            self.assertIn("feat: add helper", mined["clean_candidates"][0]["subject"])
+
+    def test_sanity_gate_enforces_clean_negatives_heldout_and_ceiling_check(self):
+        valid_suite = {
+            "cases": [
+                {"id": "d1", "split": "dev", "expected_verdict": "has-issues", "oracle_defects": ["b1"]},
+                {"id": "d2", "split": "dev", "expected_verdict": "good", "oracle_defects": []},
+                {"id": "h1", "split": "heldout", "expected_verdict": "has-issues", "oracle_defects": ["b2"]},
+                {"id": "h2", "split": "heldout", "expected_verdict": "good", "oracle_defects": []},
+            ]
+        }
+        passed = self.bench.run_sanity_gate(valid_suite, weak_recall=0.25)
+        self.assertTrue(passed["passed"])
+        self.assertTrue(passed["checks"]["not_ceiling_saturated"])
+
+        # Weak baseline >= 0.85 flags ceiling saturation
+        saturated = self.bench.run_sanity_gate(valid_suite, weak_recall=0.90)
+        self.assertFalse(saturated["passed"])
+        self.assertFalse(saturated["checks"]["not_ceiling_saturated"])
+
+        # Missing clean negatives fails gate
+        no_clean = {"cases": [c for c in valid_suite["cases"] if c["expected_verdict"] == "has-issues"]}
+        failed_clean = self.bench.run_sanity_gate(no_clean)
+        self.assertFalse(failed_clean["passed"])
+        self.assertFalse(failed_clean["checks"]["has_min_clean_negatives"])
+
+    def test_plan_replicates_enforces_floor_and_scales_with_effect_size(self):
+        small_lift = self.bench.plan_replicates(cases=8, baseline_rate=0.35, target_lift=0.10)
+        big_lift = self.bench.plan_replicates(cases=8, baseline_rate=0.35, target_lift=0.35)
+        self.assertGreaterEqual(big_lift["recommended_replicates_per_arm_per_case"], 6)
+        self.assertGreater(
+            small_lift["recommended_replicates_per_arm_per_case"],
+            big_lift["recommended_replicates_per_arm_per_case"],
+        )
+
+    def test_score_ab_rejects_underpowered_runs_and_computes_exact_stats(self):
+        underpowered = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 2, "arm_b_hits": 2, "arm_b_trials": 2},
+                {"case": "c2", "defect": "d2", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 2, "arm_b_hits": 2, "arm_b_trials": 2},
+            ]
+        }
+        res_u = self.bench.score_ab(underpowered, min_replicates=6)
+        self.assertEqual("underpowered", res_u["verdict"])
+
+        powered = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6},
+                {"case": "c2", "defect": "d2", "split": "dev", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6},
+                {"case": "c3", "defect": "d3", "split": "heldout", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6},
+                {"case": "c4", "defect": "d4", "split": "heldout", "arm_a_hits": 3, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6},
+            ],
+            "guardrails": {
+                "arm_a_false_positives": 0,
+                "arm_b_false_positives": 0,
+                "arm_a_harmful_fixes": 0,
+                "arm_b_harmful_fixes": 0,
+                "arm_a_clean_ok": 15,
+                "arm_a_clean_trials": 16,
+                "arm_b_clean_ok": 12,
+                "arm_b_clean_trials": 12,
+            },
+        }
+        res_p = self.bench.score_ab(powered, min_replicates=6, ensemble_draw=4)
+        self.assertEqual("supported", res_p["verdict"])
+        self.assertLess(res_p["splits"]["all"]["pooled_fisher_p"], 0.05)
+        self.assertGreater(
+            res_p["splits"]["heldout"]["expected_ensemble_b_2plus"],
+            res_p["splits"]["heldout"]["expected_ensemble_a_2plus"],
+        )
+
+        # Guardrail regression overrides positive recall lift
+        regressed = json.loads(json.dumps(powered))
+        regressed["guardrails"]["arm_b_false_positives"] = 3
+        res_r = self.bench.score_ab(regressed, min_replicates=6)
+        self.assertEqual("regression", res_r["verdict"])
+
+    def test_cli_exit_codes_follow_polstools_convention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results.json"
+            p.write_text(
+                json.dumps({
+                    "defects": [
+                        {"case": "c1", "defect": "d1", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 1, "arm_b_hits": 1, "arm_b_trials": 1}
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            r = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "score-ab", "--results", str(p)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(1, r.returncode)
+            self.assertEqual("underpowered", json.loads(r.stdout)["verdict"])
+
+
+if __name__ == "__main__":
+    unittest.main()
