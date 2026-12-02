@@ -153,5 +153,25 @@ class CrossHarnessGoalGuidanceTests(unittest.TestCase):
                 )
 
 
+class GoalSparringFindingsTests(unittest.TestCase):
+    def test_review_gate_names_differences_and_nothing_is_invented(self):
+        text = " ".join(SKILL.read_text(encoding="utf-8").lower().split())
+
+        for required in (
+            "`review needed` names each difference no plan section covers that would change what gets built",
+            'never a catch-all such as "any other difference"',
+            "smaller ones are recorded and work continues",
+            "never invent wrappers, file paths, or success phrases",
+            "the run finds a path its inputs leave open",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, text)
+
+    def test_evidence_maps_every_required_outcome_to_a_check(self):
+        lines = SKILL.read_text(encoding="utf-8").splitlines()
+        evidence = next(line.lower() for line in lines if line.startswith("| Evidence |"))
+        self.assertIn("one check per required outcome of the request or plan", evidence)
+
+
 if __name__ == "__main__":
     unittest.main()
