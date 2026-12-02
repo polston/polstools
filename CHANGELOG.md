@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.32.1]
+
+- fix(skills): harden building-evals scorer/miner and uncap blocking adequacy findings (#53)
+
 ## [1.32.0]
 
 - feat(skills): add building-evals skill with statistical power and git-history miner (#52)
