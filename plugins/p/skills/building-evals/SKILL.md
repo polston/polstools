@@ -67,7 +67,10 @@ before its scores can justify changing a prompt, skill, or workflow:
 5. **Do not skimp on replicates or statistical power.**
    Never declare a winner from a single trial or a single ensemble draw.
    - Plan sample size first with
-     `<python> <skill-root>/scripts/eval_bench.py plan-replicates --cases <N> --baseline-rate <P0> --target-lift <DELTA>`.
+     `<python> <skill-root>/scripts/eval_bench.py plan-replicates --cases <N> --baseline-rate <P0> --target-lift <DELTA> [--icc <RHO>]`.
+     Pass `--icc` (e.g. `0.3`–`0.6`) to check Kish's design effect and see when
+     adding more independent cases is required rather than more replicates of
+     the same cases.
    - Enforce a floor of **at least 6 independent agent runs per arm per case**
      (e.g., `8` baseline + `6` candidate per case across `8+` cases, or
      `>= 100` total independent agent evaluations for multi-case benchmarks)
@@ -75,10 +78,16 @@ before its scores can justify changing a prompt, skill, or workflow:
    - Score with
      `<python> <skill-root>/scripts/eval_bench.py score-ab --results <results.json>`
      to compute Wilson 95% confidence intervals, exact two-sided Fisher p-values,
-     optional exact hypergeometric combinatorial ensemble expectations
+     case-level exact paired sign-flip permutation p-values (valid under
+     intra-case correlation), automatic presumption warnings, optional exact
+     hypergeometric combinatorial ensemble expectations
      (`--ensemble-draw <K> --ensemble-mode {pure,hybrid}`, e.g. `4 Core` vs.
      `4 Candidate` or `2 Core + 2 Lens`), rate-normalized guardrails, and a
      per-case/per-defect flip table.
+   - Generate a zero-dependency interactive HTML report with
+     `<python> <skill-root>/scripts/eval_bench.py report --results <results.json> [--suite <suite.json> --weak-recall <rate>] --out <report.html>`
+     to visually inspect ceiling saturation, dev vs. held-out CIs, exact Fisher
+     tail bars, case-level paired deltas, and interactive power/ICC curves.
    - If the scorer reports `underpowered` or `inconclusive`, collect more
      replicates or harder cases instead of declaring victory.
 6. **Error-analysis refinement loop.**
@@ -106,3 +115,12 @@ before its scores can justify changing a prompt, skill, or workflow:
    splits, Wilson CIs, exact p-values, and guardrails. Keep only changes that
    improve target metrics on held-out without regressing guardrails; otherwise
    diagnose failures and iterate.
+
+## Input JSON schemas
+
+- `suite.json` (for `sanity-gate` / `report --suite`):
+  `{"cases": [{"id": "c1", "split": "dev" | "heldout", "expected_verdict": "has-issues" | "good", "oracle_defects": ["key1"]}]}`
+  (`good` cases must declare `oracle_defects: []`; `has-issues` cases must declare at least one key; `heldout` must include at least one positive case).
+- `results.json` (for `score-ab` / `report`):
+  `{"defects": [{"case": "c1", "defect": "key1", "split": "dev" | "heldout", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6}], "guardrails": {"arm_a_false_positives": 0, "arm_b_false_positives": 0, "arm_a_harmful_fixes": 0, "arm_b_harmful_fixes": 0, "arm_a_clean_ok": 15, "arm_a_clean_trials": 16, "arm_b_clean_ok": 12, "arm_b_clean_trials": 12}}`
+  (each `(case, defect)` pair must be unique, and each `case` must belong to a single split).
