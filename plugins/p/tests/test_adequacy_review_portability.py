@@ -531,7 +531,9 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertEqual("缓存失效", result["contested"][0]["issue"])
         self.assertEqual(["Runtime integration was not executed."], result["unchecked"])
 
-    def test_stable_cap_is_disclosed_in_rendered_output(self):
+    def test_stable_cap_keeps_all_blocking_bugs_and_caps_suggestions(self):
+        # 6 agreed critical/important findings + 2 agreed suggestions -> all 6 bugs shown, 2 suggestions capped
+        severities = ["critical", "important", "important", "important", "important", "important", "suggestion", "suggestion"]
         reviews = []
         for reviewer in range(2):
             reviews.append(
@@ -540,10 +542,10 @@ class AdequacyReviewParityTests(unittest.TestCase):
                     "unchecked": [],
                     "findings": [
                         {
-                            "issue": "Reviewer %d issue %d" % (reviewer + 1, finding + 1),
-                            "severity": "important",
+                            "issue": "Reviewer %d issue %d" % (reviewer + 1, idx + 1),
+                            "severity": sev,
                         }
-                        for finding in range(6)
+                        for idx, sev in enumerate(severities)
                     ],
                 }
             )
@@ -555,7 +557,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
                         {"review": 2, "finding": finding},
                     ]
                 }
-                for finding in range(1, 7)
+                for finding in range(1, len(severities) + 1)
             ]
         }
         packet = self.helper.build_packet("codex", "example.py", reviewers=2)
@@ -563,11 +565,39 @@ class AdequacyReviewParityTests(unittest.TestCase):
         request = self.helper.build_distiller_request(reviews, packet)
         clusters = self._bound_clusters(clusters, request)
         result = self.helper.distill_reviews(reviews, clusters, packet=packet)
-        self.assertEqual(1, result["stable_omitted"])
+        self.assertEqual(6, len(result["stable"]))
+        self.assertEqual(2, result["stable_omitted"])
         self.assertIn(
-            "Additional agreed findings omitted by cap: 1.",
+            "Additional agreed findings omitted by cap: 2.",
             result["distilled"],
         )
+        self.assertNotIn("[SUGGESTION]", result["distilled"])
+
+        # Pure suggestions still respect stable_cap=5
+        sugg_reviews = [
+            {
+                "verdict": "has-issues",
+                "unchecked": [],
+                "findings": [
+                    {"issue": "Nit %d-%d" % (r + 1, idx + 1), "severity": "suggestion"}
+                    for idx in range(6)
+                ],
+            }
+            for r in range(2)
+        ]
+        sugg_clusters = {
+            "clusters": [
+                {"finding_refs": [{"review": 1, "finding": idx}, {"review": 2, "finding": idx}]}
+                for idx in range(1, 7)
+            ]
+        }
+        sugg_reviews = self._bound_reviews(sugg_reviews, packet)
+        sugg_req = self.helper.build_distiller_request(sugg_reviews, packet)
+        sugg_clusters = self._bound_clusters(sugg_clusters, sugg_req)
+        sugg_res = self.helper.distill_reviews(sugg_reviews, sugg_clusters, packet=packet)
+        self.assertEqual(5, len(sugg_res["stable"]))
+        self.assertEqual(1, sugg_res["stable_omitted"])
+        self.assertIn("Additional agreed findings omitted by cap: 1.", sugg_res["distilled"])
 
     def test_contested_cap_is_disclosed_and_matches_stable_noise_budget(self):
         reviews = [

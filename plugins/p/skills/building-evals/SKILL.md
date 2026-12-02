@@ -75,9 +75,10 @@ before its scores can justify changing a prompt, skill, or workflow:
    - Score with
      `<python> <skill-root>/scripts/eval_bench.py score-ab --results <results.json>`
      to compute Wilson 95% confidence intervals, exact two-sided Fisher p-values,
-     exact hypergeometric combinatorial ensemble expectations (when comparing
-     ensembles such as `4 Core` vs. `2 Core + 2 Lens`), disjoint replicate
-     stability, and a per-case/per-defect flip table.
+     optional exact hypergeometric combinatorial ensemble expectations
+     (`--ensemble-draw <K> --ensemble-mode {pure,hybrid}`, e.g. `4 Core` vs.
+     `4 Candidate` or `2 Core + 2 Lens`), rate-normalized guardrails, and a
+     per-case/per-defect flip table.
    - If the scorer reports `underpowered` or `inconclusive`, collect more
      replicates or harder cases instead of declaring victory.
 6. **Error-analysis refinement loop.**
