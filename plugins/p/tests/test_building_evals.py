@@ -470,6 +470,9 @@ class BuildingEvalsTests(unittest.TestCase):
             self.assertIn("Interactive Power &amp; Intra-Case Correlation (ICC) Simulator", html_text)
             self.assertIn("Case-Level Sign-Flip p", html_text)
             self.assertIn("Weak Baseline (25.0%)", html_text)
+            self.assertIn("<strong>Could it just be luck?</strong>", html_text)
+            self.assertIn("<strong>How to read this:</strong>", html_text)
+            self.assertIn("The Repeat-Same-Case Trap", html_text)
             # Zero external CDN/network links
             self.assertNotIn("http://", html_text)
             self.assertNotIn("https://", html_text)
