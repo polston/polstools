@@ -70,6 +70,7 @@
   "expected": {
     "stable": [
       {
+        "title": "Cache entries survive invalidation",
         "issue": "Cache entries survive invalidation",
         "severity": "important",
         "where": "cache.py:41",
@@ -79,6 +80,7 @@
     "stable_omitted": 0,
     "contested": [
       {
+        "title": "Rename helper for clarity",
         "issue": "Rename helper for clarity",
         "severity": "suggestion",
         "where": "helper.py:8",
@@ -96,6 +98,6 @@
       "good"
     ],
     "raw_finding_counts": [1, 1, 1, 0],
-    "distilled": "## Summary\nVerdicts: 1 good, 3 has-issues | Stable: 1 (1 important) | Contested: 1\n\n| # | Severity | Vote | Location | Finding |\n|---|---|---|---|---|\n| 1 | important | 2/4 | `cache.py:41` | Cache entries survive invalidation |\n\n## Ensemble-stable findings\n1. **[important] (2/4)** — `cache.py:41`\n   Cache entries survive invalidation\n\n## Contested / single-reviewer / taste\n1. **[suggestion] (1/4)** — `helper.py:8`\n   Rename helper for clarity\n\n## Unchecked behavior\n- End-to-end service integration was not executed.\n\n## Reviewer verdicts\n1: has-issues | 2: has-issues | 3: has-issues | 4: good"
+    "distilled": "## Summary\nVerdicts: 1 good, 3 has-issues | Agreed: 1 (1 important) | Single-reviewer: 1\n\n## Fix first (agreed by 2+ reviewers)\n1. [IMPORTANT] Cache entries survive invalidation (2/4)\n   - Where: `cache.py:41`\n   - Why: Cache entries survive invalidation\n\n## Single-reviewer / contested\n1. [SUGGESTION] Rename helper for clarity (1/4)\n   - Where: `helper.py:8`\n   - Why: Rename helper for clarity\n\n## Not checked\n- End-to-end service integration was not executed.\n\n## Reviewer verdicts\n1: has-issues | 2: has-issues | 3: has-issues | 4: good"
   }
 }
