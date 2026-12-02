@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from fractions import Fraction
+import itertools
 import json
 import math
 from pathlib import Path
+import random
 import re
 from statistics import NormalDist
 import subprocess
@@ -40,7 +43,16 @@ def _git(*args: str, cwd: Path) -> str:
 def _is_test_file(path: str) -> bool:
     norm = path.replace("\\", "/")
     name = Path(norm).name
-    return "/tests/" in f"/{norm}" or name.startswith("test_") or name.endswith("_test.py")
+    stem = Path(norm).stem
+    lower = name.lower()
+    return (
+        "/tests/" in f"/{norm}"
+        or "/__tests__/" in f"/{norm}"
+        or lower.startswith("test_")
+        or stem.lower().endswith("_test")
+        or ".test." in lower
+        or ".spec." in lower
+    )
 
 
 def _is_code_file(path: str) -> bool:
@@ -62,6 +74,10 @@ def _parse_diff_path(raw: str, prefix: str) -> str | None:
 
 def mine_history(repo: Path, *, ref: str = "HEAD", limit: int = 120) -> dict:
     """Mine real (intro_commit -> later_fix_commit) pairs and untouched feat candidates."""
+    if type(limit) is not int or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    if not isinstance(ref, str) or not ref.strip() or ref.startswith("-"):
+        raise ValueError("ref must be a non-empty git revision not starting with '-'")
     if not repo.exists():
         raise ValueError(f"not a git repository: {repo}")
     try:
@@ -94,7 +110,10 @@ def mine_history(repo: Path, *, ref: str = "HEAD", limit: int = 120) -> dict:
     for short, full, subj in commits:
         if not FIX_RE.match(subj):
             continue
-        diff = _git("show", "--unified=0", "--format=", full, cwd=repo_root)
+        diff = _git(
+            "show", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
+            "--unified=0", "--format=", full, cwd=repo_root,
+        )
         in_header = False
         old_path: str | None = None
         new_path: str | None = None
@@ -142,8 +161,16 @@ def mine_history(repo: Path, *, ref: str = "HEAD", limit: int = 120) -> dict:
             except subprocess.CalledProcessError:
                 continue
             for bline in out.splitlines():
+                if bline.startswith("\t"):
+                    continue
                 parts = bline.split()
-                if len(parts) >= 3 and len(parts[0]) == 40 and all(c in "0123456789abcdef" for c in parts[0]):
+                if (
+                    len(parts) >= 3
+                    and len(parts[0]) == 40
+                    and all(c in "0123456789abcdef" for c in parts[0])
+                    and parts[1].isdigit()
+                    and parts[2].isdigit()
+                ):
                     blamed[parts[0]] += 1
         if not blamed:
             continue
@@ -173,7 +200,7 @@ def mine_history(repo: Path, *, ref: str = "HEAD", limit: int = 120) -> dict:
     for short, full, subj in commits:
         if FIX_RE.match(subj) or full in fixed_intros or not FEAT_RE.match(subj):
             continue
-        files = _git("diff-tree", "--no-commit-id", "--name-only", "-r", full, cwd=repo_root).splitlines()
+        files = _git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", full, cwd=repo_root).splitlines()
         code_f = [f for f in files if _is_code_file(f)]
         test_f = [f for f in files if _is_test_file(f)]
         if code_f and test_f:
@@ -219,6 +246,17 @@ def _score_suite_predictions(cases: list[dict], predictions: dict[str, dict]) ->
     }
 
 
+def _require_unit_closed_float(value: object, label: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not (0.0 <= value <= 1.0)
+    ):
+        raise ValueError(f"{label} must be between 0.0 and 1.0")
+    return float(value)
+
+
 def run_sanity_gate(
     suite: dict,
     *,
@@ -230,12 +268,23 @@ def run_sanity_gate(
     """Validate suite balance, splits, dummy discrimination, and ceiling saturation."""
     if not isinstance(suite, dict):
         raise ValueError("suite must be a JSON object")
+    _require_nonneg_int(min_clean, "min_clean")
+    _require_nonneg_int(min_heldout, "min_heldout")
+    if (
+        isinstance(max_weak_recall, bool)
+        or not isinstance(max_weak_recall, (int, float))
+        or not math.isfinite(max_weak_recall)
+        or not (0.0 < max_weak_recall <= 1.0)
+    ):
+        raise ValueError("max_weak_recall must be in (0.0, 1.0]")
+    max_weak_recall = float(max_weak_recall)
+
     cases = suite.get("cases")
     if not isinstance(cases, list) or not cases:
         raise ValueError("suite.cases must be a non-empty list")
 
     ids = set()
-    pos_count = clean_count = dev_count = heldout_count = 0
+    pos_count = clean_count = dev_count = heldout_count = heldout_pos_count = 0
     for idx, case in enumerate(cases):
         if not isinstance(case, dict):
             raise ValueError(f"case {idx} must be an object")
@@ -264,6 +313,8 @@ def run_sanity_gate(
             if not defects:
                 raise ValueError(f"positive case {cid} must declare at least one oracle defect")
             pos_count += 1
+            if split == "heldout":
+                heldout_pos_count += 1
 
     always_good = {
         c["id"]: {"verdict": "good", "matched_defects": [], "false_positives": 0}
@@ -290,18 +341,13 @@ def run_sanity_gate(
         "has_min_clean_negatives": clean_count >= min_clean,
         "has_dev_split": dev_count > 0,
         "has_min_heldout_split": heldout_count >= min_heldout,
+        "has_heldout_positives": heldout_pos_count > 0,
         "always_good_fails_recall": s_good["recall"] == 0.0,
         "always_complain_fails_clean_specificity": s_bad["clean_specificity"] == 0.0 and s_bad["precision"] < 0.75,
         "gold_reaches_ceiling": s_gold["recall"] == 1.0 and s_gold["precision"] == 1.0 and s_gold["clean_specificity"] == 1.0,
     }
     if weak_recall is not None:
-        if (
-            isinstance(weak_recall, bool)
-            or not isinstance(weak_recall, (int, float))
-            or not math.isfinite(weak_recall)
-            or not (0.0 <= weak_recall <= 1.0)
-        ):
-            raise ValueError("weak_recall must be between 0.0 and 1.0")
+        weak_recall = _require_unit_closed_float(weak_recall, "weak_recall")
         checks["not_ceiling_saturated"] = weak_recall < max_weak_recall
 
     return {
@@ -350,8 +396,9 @@ def plan_replicates(
     min_replicates: int = DEFAULT_MIN_REPLICATES,
     alpha: float = 0.05,
     power: float = 0.80,
+    icc: float = 0.0,
 ) -> dict:
-    """Estimate independent agent replicates per arm per case so evals are not underpowered."""
+    """Estimate independent agent replicates per arm per case, accounting for optional intra-case correlation (ICC)."""
     if type(cases) is not int or cases < 1:
         raise ValueError("cases must be a positive integer")
     baseline_rate = _require_open_unit_float(baseline_rate, "baseline_rate")
@@ -365,19 +412,51 @@ def plan_replicates(
         raise ValueError("min_replicates must be >= 1")
     alpha = _require_open_unit_float(alpha, "alpha")
     power = _require_open_unit_float(power, "power")
+    if power <= alpha / 2.0:
+        raise ValueError("power must be strictly greater than alpha / 2")
+    if isinstance(icc, bool) or not isinstance(icc, (int, float)) or not math.isfinite(icc) or not (0.0 <= icc < 1.0):
+        raise ValueError("icc must be in [0.0, 1.0)")
+    icc = float(icc)
 
     nd = NormalDist()
     z_alpha = nd.inv_cdf(1.0 - alpha / 2.0)
     z_beta = nd.inv_cdf(power)
     p_bar = (baseline_rate + p2) / 2.0
-    num = (
+    z_sum = (
         z_alpha * math.sqrt(2.0 * p_bar * (1.0 - p_bar))
         + z_beta * math.sqrt(baseline_rate * (1.0 - baseline_rate) + p2 * (1.0 - p2))
-    ) ** 2
+    )
+    if z_sum <= 0.0:
+        raise ValueError("power is too low relative to alpha for a two-sided power calculation")
+    num = z_sum ** 2
     total_obs_per_arm = math.ceil(num / (target_lift ** 2))
-    reps_for_power = math.ceil(total_obs_per_arm / cases)
-    recommended_replicates = max(min_replicates, reps_for_power)
-    return {
+    icc_frac = Fraction(str(icc))
+    prod_frac = total_obs_per_arm * icc_frac
+    min_cases_at_icc = (prod_frac.numerator // prod_frac.denominator) + 1 if icc_frac > 0 else 1
+
+    if icc_frac == 0:
+        reachable = True
+        reps_for_power: int | None = math.ceil(total_obs_per_arm / cases)
+        recommended_replicates = max(min_replicates, reps_for_power)
+        icc_warning = None
+    elif Fraction(cases) <= prod_frac:
+        reachable = False
+        reps_for_power = None
+        recommended_replicates = min_replicates
+        icc_warning = (
+            f"At ICC={icc}, {cases} cases cannot reach {int(power * 100)}% power regardless of replicate count "
+            f"(design effect asymptote); increase independent cases to at least {min_cases_at_icc}."
+        )
+    else:
+        reachable = True
+        exact_reps = (total_obs_per_arm * (1 - icc_frac)) / (Fraction(cases) - prod_frac)
+        reps_for_power = math.ceil(exact_reps)
+        recommended_replicates = max(min_replicates, reps_for_power)
+        icc_warning = None
+
+    deff = 1.0 + (recommended_replicates - 1) * icc
+    eff_obs = (cases * recommended_replicates) / deff
+    out = {
         "schema_version": 1,
         "cases": cases,
         "baseline_rate": baseline_rate,
@@ -385,17 +464,29 @@ def plan_replicates(
         "target_lift": target_lift,
         "alpha": alpha,
         "power": power,
+        "icc": icc,
         "min_replicates_floor": min_replicates,
         "total_observations_per_arm_for_power": total_obs_per_arm,
+        "min_cases_required_at_icc": min_cases_at_icc,
+        "replicates_reachable_at_icc": reachable,
         "replicates_per_case_for_power": reps_for_power,
         "recommended_replicates_per_arm_per_case": recommended_replicates,
+        "design_effect_at_recommended": round(deff, 4),
+        "effective_observations_per_arm": round(eff_obs, 2),
         "total_agent_runs_both_arms": recommended_replicates * cases * 2,
     }
+    if icc_warning:
+        out["icc_warning"] = icc_warning
+    return out
 
 
 def wilson_ci(hits: int, total: int, z: float = 1.959964) -> tuple[float, float]:
     """Wilson score 95% confidence interval for a binomial proportion."""
-    if total <= 0:
+    _require_nonneg_int(hits, "hits")
+    _require_nonneg_int(total, "total")
+    if hits > total:
+        raise ValueError("hits cannot exceed total")
+    if total == 0:
         return (0.0, 1.0)
     p = hits / total
     z2 = z * z
@@ -403,6 +494,114 @@ def wilson_ci(hits: int, total: int, z: float = 1.959964) -> tuple[float, float]
     center = (p + z2 / (2.0 * total)) / denom
     margin = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)) / denom
     return (round(max(0.0, center - margin), 4), round(min(1.0, center + margin), 4))
+
+
+def fisher_exact_distribution(a: int, b: int, c: int, d: int, *, max_bins: int = 41) -> dict:
+    """Exact discrete hypergeometric probability support for 2x2 table [[a, b], [c, d]]."""
+    for label, val in (("a", a), ("b", b), ("c", c), ("d", d)):
+        _require_nonneg_int(val, label)
+    row1 = a + b
+    row2 = c + d
+    col1 = a + c
+    total = row1 + row2
+    if total == 0:
+        return {"observed_x": 0, "p_two_sided": 1.0, "bins": [{"x": 0, "prob": 1.0, "in_tail": True, "is_observed": True}]}
+    denom = math.comb(total, col1)
+    log_denom = math.log(denom)
+
+    def numer(x: int) -> int:
+        return math.comb(row1, x) * math.comb(row2, col1 - x)
+
+    obs_num = numer(a)
+    lo = max(0, col1 - row2)
+    hi = min(row1, col1)
+    tail_num = 0
+    all_bins = []
+    for x in range(lo, hi + 1):
+        nx = numer(x)
+        in_tail = nx <= obs_num
+        if in_tail:
+            tail_num += nx
+        prob = math.exp(math.log(nx) - log_denom) if nx > 0 else 0.0
+        all_bins.append({"x": x, "prob": round(prob, 6), "in_tail": in_tail, "is_observed": x == a})
+
+    window_clipped = len(all_bins) > max_bins
+    if window_clipped:
+        # Keep a strictly contiguous window anchored around the null mode (including obs if within span)
+        mode_idx = max(range(len(all_bins)), key=lambda i: all_bins[i]["prob"])
+        obs_idx = next(i for i, b_item in enumerate(all_bins) if b_item["is_observed"])
+        half = max_bins // 2
+        if abs(obs_idx - mode_idx) < max_bins:
+            center = (mode_idx + obs_idx) // 2
+        else:
+            center = mode_idx
+        start = max(0, min(len(all_bins) - max_bins, center - half))
+        display_bins = all_bins[start : start + max_bins]
+    else:
+        display_bins = all_bins
+
+    p_val = 0.0 if tail_num <= 0 else (1.0 if tail_num >= denom else math.exp(math.log(tail_num) - log_denom))
+    return {
+        "observed_x": a,
+        "expected_x": round((row1 * col1) / total, 2),
+        "p_two_sided": round(min(1.0, p_val), 6),
+        "support_range": [lo, hi],
+        "window_clipped": window_clipped,
+        "observed_in_window": any(b_item["is_observed"] for b_item in display_bins),
+        "bins": display_bins,
+    }
+
+
+def paired_sign_flip_p(
+    diffs: list[float],
+    *,
+    max_exact_n: int = 16,
+    mc_resamples: int = 20000,
+    seed: int = 0,
+) -> dict:
+    """Exact (or seeded Monte Carlo) paired sign-flip permutation test on independent units."""
+    if not isinstance(diffs, list):
+        raise ValueError("diffs must be a list of numbers")
+    cleaned = []
+    for val in diffs:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ValueError("diffs entries must be finite numbers")
+        cleaned.append(float(val))
+    n = len(cleaned)
+    if n == 0:
+        return {"n_units": 0, "mean_diff": None, "p_positive": 1.0, "p_two_sided": 1.0, "method": "exact"}
+    obs = sum(cleaned) / n
+    if n <= max_exact_n:
+        method = "exact"
+        ge = two = 0
+        total = 1 << n
+        for signs in itertools.product((-1.0, 1.0), repeat=n):
+            mean_val = sum(s * d for s, d in zip(signs, cleaned)) / n
+            if mean_val >= obs - 1e-12:
+                ge += 1
+            if abs(mean_val) >= abs(obs) - 1e-12:
+                two += 1
+        p_pos = ge / total
+        p_two = two / total
+    else:
+        method = "monte_carlo"
+        rng = random.Random(seed)
+        ge = two = 0
+        for _ in range(mc_resamples):
+            mean_val = sum((1.0 if rng.getrandbits(1) else -1.0) * d for d in cleaned) / n
+            if mean_val >= obs - 1e-12:
+                ge += 1
+            if abs(mean_val) >= abs(obs) - 1e-12:
+                two += 1
+        p_pos = (ge + 1) / (mc_resamples + 1)
+        p_two = (two + 1) / (mc_resamples + 1)
+    return {
+        "n_units": n,
+        "mean_diff": round(obs, 4),
+        "p_positive": round(min(1.0, p_pos), 6),
+        "p_two_sided": round(min(1.0, p_two), 6),
+        "method": method,
+    }
 
 
 def fisher_exact_two_sided(a: int, b: int, c: int, d: int) -> float:
@@ -442,6 +641,10 @@ def exact_ensemble_probs(
     mode: str = "pure",
 ) -> dict:
     """Exact hypergeometric catch probabilities for Arm A vs. Arm B (pure) or 50/50 A+B (hybrid)."""
+    for label, val in (("hits_a", hits_a), ("n_a", n_a), ("hits_b", hits_b), ("n_b", n_b)):
+        _require_nonneg_int(val, label)
+    if hits_a > n_a or hits_b > n_b:
+        raise ValueError("hits cannot exceed trials in exact_ensemble_probs")
     if mode not in ("pure", "hybrid"):
         raise ValueError("ensemble mode must be 'pure' or 'hybrid'")
     if type(draw) is not int or draw < 1:
@@ -531,15 +734,30 @@ def score_ab(
 
     per_defect = []
     min_n_a = min_n_b = None
-    total_trials_a = total_trials_b = 0
+    seen_case_splits: dict[str, str] = {}
+    seen_pairs: set[tuple[str, str]] = set()
+    case_runs_a: dict[str, int] = {}
+    case_runs_b: dict[str, int] = {}
     for idx, row in enumerate(defects):
         if not isinstance(row, dict):
             raise ValueError(f"defect row {idx} must be an object")
-        cid = str(row.get("case") or f"case-{idx}")
-        dk = str(row.get("defect") or f"defect-{idx}")
+        cid = row.get("case")
+        if not isinstance(cid, str) or not cid.strip():
+            raise ValueError(f"defect row {idx} must provide a non-empty string 'case'")
+        cid = cid.strip()
+        dk = row.get("defect")
+        if not isinstance(dk, str) or not dk.strip():
+            raise ValueError(f"defect row {idx} must provide a non-empty string 'defect'")
+        dk = dk.strip()
         split = row.get("split")
         if split not in ("dev", "heldout"):
             raise ValueError(f"defect {cid}/{dk} split must be 'dev' or 'heldout'")
+        if cid in seen_case_splits and seen_case_splits[cid] != split:
+            raise ValueError(f"case {cid!r} appears in both '{seen_case_splits[cid]}' and '{split}' splits")
+        seen_case_splits[cid] = split
+        if (cid, dk) in seen_pairs:
+            raise ValueError(f"duplicate (case, defect) row: ({cid!r}, {dk!r})")
+        seen_pairs.add((cid, dk))
         h_a, n_a = row.get("arm_a_hits"), row.get("arm_a_trials")
         h_b, n_b = row.get("arm_b_hits"), row.get("arm_b_trials")
         for label, val in (("arm_a_hits", h_a), ("arm_a_trials", n_a), ("arm_b_hits", h_b), ("arm_b_trials", n_b)):
@@ -548,8 +766,8 @@ def score_ab(
             raise ValueError(f"defect {cid}/{dk} has invalid hits/trials counts")
         min_n_a = n_a if min_n_a is None else min(min_n_a, n_a)
         min_n_b = n_b if min_n_b is None else min(min_n_b, n_b)
-        total_trials_a += n_a
-        total_trials_b += n_b
+        case_runs_a[cid] = max(case_runs_a.get(cid, 0), n_a)
+        case_runs_b[cid] = max(case_runs_b.get(cid, 0), n_b)
 
         rate_a = h_a / n_a
         rate_b = h_b / n_b
@@ -575,15 +793,27 @@ def score_ab(
 
     def summarize(rows: list[dict]) -> dict:
         if not rows:
-            return {"n_defects": 0}
+            return {"n_defects": 0, "n_cases": 0}
         tot_ha = sum(int(r["arm_a"].split("/")[0]) for r in rows)
         tot_na = sum(int(r["arm_a"].split("/")[1]) for r in rows)
         tot_hb = sum(int(r["arm_b"].split("/")[0]) for r in rows)
         tot_nb = sum(int(r["arm_b"].split("/")[1]) for r in rows)
         rate_a = tot_ha / tot_na
         rate_b = tot_hb / tot_nb
+
+        # Case-level paired aggregation (independent sampling unit = case, immune to replicate ICC)
+        by_case: dict[str, list[float]] = {}
+        for r in rows:
+            by_case.setdefault(r["case"], []).append(r["arm_b_rate"] - r["arm_a_rate"])
+        per_case_deltas = [
+            {"case": cid, "mean_delta": round(sum(ds) / len(ds), 4)}
+            for cid, ds in by_case.items()
+        ]
+        case_sign_flip = paired_sign_flip_p([item["mean_delta"] for item in per_case_deltas])
+
         out = {
             "n_defects": len(rows),
+            "n_cases": len(by_case),
             "arm_a_pooled": f"{tot_ha}/{tot_na}",
             "arm_b_pooled": f"{tot_hb}/{tot_nb}",
             "arm_a_rate": round(rate_a, 4),
@@ -592,6 +822,8 @@ def score_ab(
             "arm_b_wilson_95ci": list(wilson_ci(tot_hb, tot_nb)),
             "delta": round(rate_b - rate_a, 4),
             "pooled_fisher_p": fisher_exact_two_sided(tot_ha, tot_na - tot_ha, tot_hb, tot_nb - tot_hb),
+            "case_level_sign_flip": case_sign_flip,
+            "per_case_deltas": per_case_deltas,
             "improved": sum(1 for r in rows if r["direction"] == "improved"),
             "regressed": sum(1 for r in rows if r["direction"] == "regressed"),
             "tied": sum(1 for r in rows if r["direction"] == "tied"),
@@ -626,21 +858,23 @@ def score_ab(
     if clean_b_ok > clean_b_n:
         raise ValueError("guardrails.arm_b_clean_ok cannot exceed arm_b_clean_trials")
 
-    fp_rate_a = fp_a / total_trials_a
-    fp_rate_b = fp_b / total_trials_b
-    harm_rate_a = harm_a / total_trials_a
-    harm_rate_b = harm_b / total_trials_b
+    agent_runs_a = sum(case_runs_a.values()) + clean_a_n
+    agent_runs_b = sum(case_runs_b.values()) + clean_b_n
+    fp_rate_a = fp_a / agent_runs_a
+    fp_rate_b = fp_b / agent_runs_b
+    harm_rate_a = harm_a / agent_runs_a
+    harm_rate_b = harm_b / agent_runs_b
     clean_rate_a = (clean_a_ok / clean_a_n) if clean_a_n > 0 else None
     clean_rate_b = (clean_b_ok / clean_b_n) if clean_b_n > 0 else None
 
     guardrail_issues = []
     if fp_rate_b > fp_rate_a + 1e-12:
         guardrail_issues.append(
-            f"false-positive rate increased ({fp_a}/{total_trials_a}={round(fp_rate_a, 4)} -> {fp_b}/{total_trials_b}={round(fp_rate_b, 4)})"
+            f"false-positive rate increased ({fp_a}/{agent_runs_a}={round(fp_rate_a, 4)} -> {fp_b}/{agent_runs_b}={round(fp_rate_b, 4)})"
         )
     if harm_rate_b > harm_rate_a + 1e-12:
         guardrail_issues.append(
-            f"harmful-fix rate increased ({harm_a}/{total_trials_a}={round(harm_rate_a, 4)} -> {harm_b}/{total_trials_b}={round(harm_rate_b, 4)})"
+            f"harmful-fix rate increased ({harm_a}/{agent_runs_a}={round(harm_rate_a, 4)} -> {harm_b}/{agent_runs_b}={round(harm_rate_b, 4)})"
         )
     if clean_rate_a is not None and clean_rate_b is None:
         guardrail_issues.append(
@@ -677,6 +911,33 @@ def score_ab(
         verdict = "inconclusive"
         reason = f"no clear lift over noise (all delta={all_delta}, heldout delta={heldout_delta}, Fisher p={p_all})"
 
+    presumption_warnings: list[str] = []
+    case_sf_all = splits["all"]["case_level_sign_flip"]
+    if p_all < 0.05 and case_sf_all["p_two_sided"] >= 0.05:
+        presumption_warnings.append(
+            f"Pooled Fisher p={p_all} assumes independent trials across replicates, but case-level paired sign-flip "
+            f"p={case_sf_all['p_two_sided']} across n={case_sf_all['n_units']} cases (mean delta={case_sf_all['mean_diff']}); "
+            f"lift may be concentrated in a subset of cases — add independent cases to confirm cross-case generality."
+        )
+    if has_heldout and splits["heldout"]["n_cases"] < 2:
+        presumption_warnings.append(
+            f"Held-out split has only {splits['heldout']['n_cases']} independent case(s); add >= 2 held-out cases for reliable generalization."
+        )
+    if has_heldout and splits["dev"]["n_defects"] > 0:
+        dev_gap = splits["dev"]["delta"] - heldout_delta
+        if dev_gap >= 0.15:
+            presumption_warnings.append(
+                f"Dev lift (+{splits['dev']['delta']}) exceeds held-out lift (+{heldout_delta}) by {round(dev_gap, 4)}; inspect for dev overfitting."
+            )
+    if clean_a_n == 0 and clean_b_n == 0:
+        presumption_warnings.append(
+            "No clean-negative trials recorded; false-positive restraint on clean inputs is unverified."
+        )
+    if agent_runs_a != agent_runs_b:
+        presumption_warnings.append(
+            f"Unequal arm agent-run totals ({agent_runs_a} vs {agent_runs_b}); false-positive and harmful-fix guardrails are compared as per-run rates."
+        )
+
     output = {
         "schema_version": 1,
         "verdict": verdict,
@@ -697,6 +958,7 @@ def score_ab(
             "arm_b_clean_specificity": f"{clean_b_ok}/{clean_b_n}" if clean_b_n else "n/a",
             "issues": guardrail_issues,
         },
+        "presumption_warnings": presumption_warnings,
         "per_defect": per_defect,
     }
     if ensemble_draw is not None:
@@ -728,8 +990,9 @@ def _parser() -> argparse.ArgumentParser:
     plan.add_argument("--min-replicates", type=int, default=DEFAULT_MIN_REPLICATES)
     plan.add_argument("--alpha", type=float, default=0.05, help="Two-sided significance level in (0, 1) (default: 0.05)")
     plan.add_argument("--power", type=float, default=0.80, help="Target statistical power in (0, 1) (default: 0.80)")
+    plan.add_argument("--icc", type=float, default=0.0, help="Assumed intra-case correlation in [0.0, 1.0) (default: 0.0)")
 
-    score = sub.add_parser("score-ab", help="Score multi-replicate A/B eval results with CIs, Fisher p-value, and power gate")
+    score = sub.add_parser("score-ab", help="Score multi-replicate A/B eval results with CIs, Fisher p-value, case-level sign-flip, and power gate")
     score.add_argument("--results", type=Path, required=True)
     score.add_argument("--min-replicates", type=int, default=DEFAULT_MIN_REPLICATES)
     score.add_argument(
@@ -743,6 +1006,16 @@ def _parser() -> argparse.ArgumentParser:
         default="pure",
         help="Ensemble comparison mode: 'pure' (draw of A vs draw of B) or 'hybrid' (draw of A vs draw/2 A + draw/2 B)",
     )
+
+    rep = sub.add_parser("report", help="Generate a self-contained interactive HTML report explaining stats, power, and presumptions")
+    rep.add_argument("--results", type=Path, required=True)
+    rep.add_argument("--out", type=Path, required=True, help="Output path for self-contained HTML report")
+    rep.add_argument("--title", default="Evaluation Report", help="Report heading")
+    rep.add_argument("--suite", type=Path, help="Optional suite JSON to include three-tier discrimination & ceiling gauge")
+    rep.add_argument("--weak-recall", type=float, help="Optional weak-baseline recall for ceiling-saturation gauge")
+    rep.add_argument("--min-replicates", type=int, default=DEFAULT_MIN_REPLICATES)
+    rep.add_argument("--ensemble-draw", type=int)
+    rep.add_argument("--ensemble-mode", choices=("pure", "hybrid"), default="pure")
 
     return p
 
@@ -771,7 +1044,48 @@ def main(argv=None) -> int:
                 min_replicates=args.min_replicates,
                 alpha=args.alpha,
                 power=args.power,
+                icc=args.icc,
             )
+            code = 0 if out["replicates_reachable_at_icc"] else 1
+        elif args.command == "report":
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            import eval_report  # noqa: E402
+
+            results = json.loads(args.results.read_text(encoding="utf-8-sig"))
+            scored = score_ab(
+                results,
+                min_replicates=args.min_replicates,
+                ensemble_draw=args.ensemble_draw,
+                ensemble_mode=args.ensemble_mode,
+            )
+            weak_recall_val = None
+            if args.weak_recall is not None:
+                weak_recall_val = _require_unit_closed_float(args.weak_recall, "weak_recall")
+            gate_out = None
+            if args.suite is not None:
+                suite = json.loads(args.suite.read_text(encoding="utf-8-sig"))
+                gate_out = run_sanity_gate(suite, weak_recall=weak_recall_val)
+            ha, na = (int(x) for x in scored["splits"]["all"]["arm_a_pooled"].split("/"))
+            hb, nb = (int(x) for x in scored["splits"]["all"]["arm_b_pooled"].split("/"))
+            fisher_dist = fisher_exact_distribution(ha, na - ha, hb, nb - hb)
+            html_doc = eval_report.render_html_report(
+                scored,
+                fisher_dist=fisher_dist,
+                sanity_gate=gate_out,
+                weak_recall=weak_recall_val,
+                title=args.title,
+            )
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(html_doc, encoding="utf-8")
+            out = {
+                "schema_version": 1,
+                "report_path": str(args.out),
+                "bytes": len(html_doc.encode("utf-8")),
+                "verdict": scored["verdict"],
+                "presumption_warnings": len(scored["presumption_warnings"]),
+            }
             code = 0
         else:
             results = json.loads(args.results.read_text(encoding="utf-8-sig"))

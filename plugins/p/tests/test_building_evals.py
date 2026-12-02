@@ -355,6 +355,239 @@ class BuildingEvalsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.bench.exact_ensemble_probs(2, 3, 2, 3, draw=4, mode="pure")
 
+    def test_wilson_ci_validates_bounds_and_plan_replicates_models_icc_asymptote(self):
+        self.assertEqual((0.0, 1.0), self.bench.wilson_ci(0, 0))
+        for bad in ((-1, 10), (11, 10), (True, 10), (1, -5)):
+            with self.assertRaises(ValueError):
+                self.bench.wilson_ci(*bad)
+
+        iid = self.bench.plan_replicates(cases=20, baseline_rate=0.35, target_lift=0.20, icc=0.0)
+        corr = self.bench.plan_replicates(cases=20, baseline_rate=0.35, target_lift=0.20, icc=0.10)
+        self.assertTrue(iid["replicates_reachable_at_icc"])
+        self.assertTrue(corr["replicates_reachable_at_icc"])
+        self.assertGreater(
+            corr["replicates_per_case_for_power"],
+            iid["replicates_per_case_for_power"],
+        )
+
+        # At high ICC on too few cases, no number of replicates can reach power
+        unreach = self.bench.plan_replicates(cases=4, baseline_rate=0.35, target_lift=0.10, icc=0.50)
+        self.assertFalse(unreach["replicates_reachable_at_icc"])
+        self.assertIsNone(unreach["replicates_per_case_for_power"])
+        self.assertIn("icc_warning", unreach)
+        self.assertGreater(unreach["min_cases_required_at_icc"], 4)
+
+        for bad_icc in (-0.05, 1.0, 1.2, True, float("nan")):
+            with self.assertRaises(ValueError):
+                self.bench.plan_replicates(cases=8, baseline_rate=0.35, target_lift=0.15, icc=bad_icc)
+
+    def test_case_level_sign_flip_and_presumption_warnings_catch_single_case_concentration(self):
+        # Exact 2^5 = 32 sign-flip check: 5 strictly positive diffs -> p_pos = 1/32, p_two = 2/32
+        sf = self.bench.paired_sign_flip_p([0.2, 0.3, 0.1, 0.4, 0.25])
+        self.assertEqual("exact", sf["method"])
+        self.assertAlmostEqual(1 / 32, sf["p_positive"], places=6)
+        self.assertAlmostEqual(2 / 32, sf["p_two_sided"], places=6)
+
+        # Monte Carlo fallback for n > 16 is deterministic
+        mc1 = self.bench.paired_sign_flip_p([0.2] * 20, max_exact_n=8, mc_resamples=2000, seed=7)
+        mc2 = self.bench.paired_sign_flip_p([0.2] * 20, max_exact_n=8, mc_resamples=2000, seed=7)
+        self.assertEqual("monte_carlo", mc1["method"])
+        self.assertEqual(mc1, mc2)
+        self.assertLess(mc1["p_two_sided"], 0.01)
+
+        # One dev case drives huge pooled lift while 3 other cases have 0 lift -> pooled p < 0.05, case-level p >= 0.05!
+        concentrated = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 12, "arm_b_hits": 12, "arm_b_trials": 12},
+                {"case": "c2", "defect": "d2", "split": "dev", "arm_a_hits": 6, "arm_a_trials": 12, "arm_b_hits": 6, "arm_b_trials": 12},
+                {"case": "c3", "defect": "d3", "split": "heldout", "arm_a_hits": 6, "arm_a_trials": 12, "arm_b_hits": 7, "arm_b_trials": 12},
+                {"case": "c4", "defect": "d4", "split": "heldout", "arm_a_hits": 6, "arm_a_trials": 12, "arm_b_hits": 6, "arm_b_trials": 12},
+            ]
+        }
+        scored = self.bench.score_ab(concentrated, min_replicates=6)
+        self.assertLess(scored["splits"]["all"]["pooled_fisher_p"], 0.05)
+        self.assertGreaterEqual(scored["splits"]["all"]["case_level_sign_flip"]["p_two_sided"], 0.05)
+        joined = " ".join(scored["presumption_warnings"])
+        self.assertIn("case-level paired sign-flip", joined)
+        self.assertIn("Dev lift", joined)
+        self.assertIn("No clean-negative trials", joined)
+
+    def test_report_generates_self_contained_escaped_html_with_zero_external_urls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            results_path = tdir / "results.json"
+            suite_path = tdir / "suite.json"
+            out_html = tdir / "report.html"
+
+            results_path.write_text(
+                json.dumps({
+                    "defects": [
+                        {"case": "c1</script><b>x</b>", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 8, "arm_b_hits": 6, "arm_b_trials": 6},
+                        {"case": "c2", "defect": "d2", "split": "dev", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6},
+                        {"case": "c3", "defect": "d3", "split": "heldout", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6},
+                        {"case": "c4", "defect": "d4", "split": "heldout", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6},
+                    ],
+                    "guardrails": {
+                        "arm_a_false_positives": 0,
+                        "arm_b_false_positives": 0,
+                        "arm_a_clean_ok": 15,
+                        "arm_a_clean_trials": 16,
+                        "arm_b_clean_ok": 12,
+                        "arm_b_clean_trials": 12,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            suite_path.write_text(
+                json.dumps({
+                    "cases": [
+                        {"id": "c1", "split": "dev", "expected_verdict": "has-issues", "oracle_defects": ["d1"]},
+                        {"id": "c2", "split": "dev", "expected_verdict": "good", "oracle_defects": []},
+                        {"id": "c3", "split": "heldout", "expected_verdict": "has-issues", "oracle_defects": ["d3"]},
+                        {"id": "c4", "split": "heldout", "expected_verdict": "good", "oracle_defects": []},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            r = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPT_PATH), "report",
+                    "--results", str(results_path),
+                    "--suite", str(suite_path),
+                    "--weak-recall", "0.25",
+                    "--ensemble-draw", "4",
+                    "--ensemble-mode", "hybrid",
+                    "--title", "Eval <script>alert(1)</script>",
+                    "--out", str(out_html),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r.returncode, r.stderr)
+            meta = json.loads(r.stdout)
+            self.assertEqual("supported", meta["verdict"])
+            html_text = out_html.read_text(encoding="utf-8")
+            self.assertIn("<!DOCTYPE html>", html_text)
+            self.assertIn("Interactive Power &amp; Intra-Case Correlation (ICC) Simulator", html_text)
+            self.assertIn("Case-Level Sign-Flip p", html_text)
+            self.assertIn("Weak Baseline (25.0%)", html_text)
+            self.assertIn("<strong>Could it just be luck?</strong>", html_text)
+            self.assertIn("<strong>How to read this:</strong>", html_text)
+            self.assertIn("The Repeat-Same-Case Trap", html_text)
+            # Zero external CDN/network links
+            self.assertNotIn("http://", html_text)
+            self.assertNotIn("https://", html_text)
+            # Strict HTML + JSON script-tag escaping
+            self.assertNotIn("<script>alert(1)</script>", html_text)
+            self.assertNotIn("c1</script>", html_text)
+
+    def test_adequacy_review_regressions_icc_asymptote_leakage_escaping_and_gates(self):
+        # 1. Exact ICC float64 rounding asymptote: total_obs=100, icc=0.29 -> 100*0.29=29 exact
+        at_asymp = self.bench.plan_replicates(cases=29, baseline_rate=0.5, target_lift=0.194, icc=0.29)
+        self.assertEqual(100, at_asymp["total_observations_per_arm_for_power"])
+        self.assertFalse(at_asymp["replicates_reachable_at_icc"])
+        self.assertEqual(30, at_asymp["min_cases_required_at_icc"])
+        with self.assertRaises(ValueError):
+            self.bench.plan_replicates(cases=8, baseline_rate=0.35, target_lift=0.15, alpha=0.05, power=0.01)
+
+        # 2. score_ab rejects missing case/defect, duplicates, and cross-split case leakage
+        for bad_defects in (
+            [{"defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6}],
+            [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+            ],
+            [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+                {"case": "c1", "defect": "d2", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+            ],
+        ):
+            with self.assertRaises(ValueError):
+                self.bench.score_ab({"defects": bad_defects}, min_replicates=6)
+
+        # 3. Guardrail FP rate weights by per-case agent runs + clean trials (not defect-row count)
+        multi_def = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 5, "arm_b_trials": 6},
+                {"case": "c1", "defect": "d2", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 5, "arm_b_trials": 6},
+                {"case": "c2", "defect": "d3", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 5, "arm_b_trials": 6},
+            ],
+            "guardrails": {
+                "arm_a_false_positives": 1,
+                "arm_b_false_positives": 1,
+                "arm_a_clean_ok": 6,
+                "arm_a_clean_trials": 6,
+                "arm_b_clean_ok": 6,
+                "arm_b_clean_trials": 6,
+            },
+        }
+        sc = self.bench.score_ab(multi_def, min_replicates=6)
+        # 2 unique cases * 6 + 6 clean = 18 agent runs per arm -> 1/18 = 0.0556
+        self.assertAlmostEqual(round(1 / 18, 4), sc["guardrails"]["arm_a_fp_per_trial"], places=4)
+        self.assertEqual("supported", sc["verdict"])
+
+        # 4. run_sanity_gate rejects heldout with zero positive cases and invalid bounds
+        no_ho_pos = {
+            "cases": [
+                {"id": "d1", "split": "dev", "expected_verdict": "has-issues", "oracle_defects": ["b1"]},
+                {"id": "h1", "split": "heldout", "expected_verdict": "good", "oracle_defects": []},
+                {"id": "h2", "split": "heldout", "expected_verdict": "good", "oracle_defects": []},
+            ]
+        }
+        gate_ho = self.bench.run_sanity_gate(no_ho_pos)
+        self.assertFalse(gate_ho["passed"])
+        self.assertFalse(gate_ho["checks"]["has_heldout_positives"])
+        with self.assertRaises(ValueError):
+            self.bench.run_sanity_gate(no_ho_pos, max_weak_recall=85.0)
+
+        # 5. exact_ensemble_probs validates hits/n bounds; fisher_exact_distribution stays contiguous
+        with self.assertRaises(ValueError):
+            self.bench.exact_ensemble_probs(8, 6, 2, 6, draw=4, mode="pure")
+        dist = self.bench.fisher_exact_distribution(5, 95, 95, 5, max_bins=41)
+        xs = [b["x"] for b in dist["bins"]]
+        self.assertEqual(xs, list(range(xs[0], xs[-1] + 1)))
+        self.assertTrue(dist["window_clipped"])
+        self.assertFalse(dist["observed_in_window"])
+
+        # 6. Multi-language test file detection + mine_history ref/limit validation
+        self.assertTrue(self.bench._is_test_file("pkg/foo_test.go"))
+        self.assertTrue(self.bench._is_test_file("web/app.test.ts"))
+        self.assertTrue(self.bench._is_test_file("web/app.spec.js"))
+        with self.assertRaises(ValueError):
+            self.bench.mine_history(Path("."), limit=0)
+        with self.assertRaises(ValueError):
+            self.bench.mine_history(Path("."), ref="--all")
+
+        # 7. report validates --weak-recall without --suite, surfaces sanity_gate failures, and escapes <!--<script>
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            res_p = tdir / "res.json"
+            out_p = tdir / "out.html"
+            res_p.write_text(
+                json.dumps({
+                    "defects": [
+                        {"case": "c1<!--<script>", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 5, "arm_b_trials": 6},
+                        {"case": "c2", "defect": "d2", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 5, "arm_b_trials": 6},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            bad_wr = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "report", "--results", str(res_p), "--weak-recall", "999", "--out", str(out_p)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(2, bad_wr.returncode)
+
+            sat_wr = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "report", "--results", str(res_p), "--weak-recall", "0.92", "--out", str(out_p)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, sat_wr.returncode, sat_wr.stderr)
+            html_out = out_p.read_text(encoding="utf-8")
+            self.assertIn("Weak Baseline (92.0%)", html_out)
+            self.assertIn("Ceiling saturation:", html_out)
+            self.assertNotIn("All automated guardrail and statistical presumption checks passed cleanly.", html_out)
+            self.assertNotIn("c1<!--<script>", html_out)
+
 
 if __name__ == "__main__":
     unittest.main()
