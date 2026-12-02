@@ -52,6 +52,12 @@
         "local-session-history"
       ]
     },
+    "building-evals": {
+      "source": "skill",
+      "requires": [
+        "core"
+      ]
+    },
     "checking-branch-base-before-a-pr": {
       "source": "skill",
       "requires": [

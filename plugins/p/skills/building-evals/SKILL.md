@@ -1,0 +1,107 @@
+---
+name: building-evals
+description: Design, audit, and refine rigorous evaluations and benchmarks for skills, prompts, reviewers, or agents using real git-history failure pairs, clean negatives, three-tier discrimination, high-power multi-replicate runs, and exact statistical scoring.
+---
+
+# Building evals
+
+Before any other action, run
+`<python> <plugin-root>/bin/skill-profile-ctl check building-evals`. If it
+exits 1 or 2, stop and report its output. `<plugin-root>` is the absolute path
+two directories above this `SKILL.md`, whose directory is
+`<plugin-root>/skills/building-evals`; take it from this file's own path,
+never from the working directory or an environment variable. `<python>` is `sh
+<plugin-root>/bin/python-launcher`.
+Quote both paths and write them with forward slashes, also on Windows. If the
+check exits 2 because session variables of two harnesses are set, rerun it once
+with `P_SKILL_HARNESS` set to this session's harness (`claude`, `codex`, or
+`antigravity`).
+
+The deterministic audit, git-history miner, power planner, and statistical
+scorer is `<skill-root>/scripts/eval_bench.py`. Run it with
+`<python> <skill-root>/scripts/eval_bench.py <subcommand>`.
+
+## When NOT to use this skill
+
+- One-off blinded A/B comparison of a skill on a single task: use `sparring-skills`.
+- Single code or design review: use `adequacy-review`.
+- Post-ship tracking (`keep`/`revise`/`revert`): use `reviewing-improvement-effects`.
+- Ordinary unit tests for deterministic code: write unit tests directly.
+
+## Core discipline (no eval theater)
+
+Every benchmark built or refined with this skill must pass six concrete gates
+before its scores can justify changing a prompt, skill, or workflow:
+
+1. **Real failure-mode corpus over contrived toys.**
+   Prefer real historical `(intro -> later_fix)` pairs from repositories the
+   operator owns, isolated at the `intro` snapshot so zero future commits leak.
+   Run `<python> <skill-root>/scripts/eval_bench.py mine-history --repo <path>`
+   to extract candidate pairs and regression-test coverage, then verify each
+   selected fix was genuinely catchable on day 1 (not a later requirement change
+   or external runtime quirk).
+2. **Paired positives + audited clean negatives + held-out split.**
+   Every detection, review, or classification benchmark must include:
+   - Real positive cases with explicit ground-truth oracles.
+   - At least 2 explicitly audited, test-verified **clean negative** cases
+     (zero defects / no trigger) to measure false-positive restraint. Never
+     assume an untouched historical commit is bug-free without auditing it.
+   - Separate **dev** and **held-out** (`>= 2` cases) splits. Inspect dev
+     failures during error analysis; never echo dev-case specifics into prompts
+     or rules, and require gains to hold on held-out cases.
+3. **Executable ground truth first; group-blinded grading when semantic.**
+   Prefer deterministic checks (unit tests that fail on `intro` and pass on
+   `fix`, schema/AST/exit-code assertions). When semantic matching is needed
+   (e.g., matching free-text findings to oracle keys), anonymize and coin-flip
+   arm labels (`Group X` / `Group Y`) per case before grading so graders cannot
+   favor the candidate arm, and audit every clean-case flag or miss by hand.
+4. **Three-tier discrimination & ceiling gate.**
+   Run `<python> <skill-root>/scripts/eval_bench.py sanity-gate --suite <suite.json>`:
+   - Dummy baselines (`always-negative`, `always-positive`) must fail.
+   - Gold oracle must hit ceiling (`1.0`).
+   - Run a **weak baseline** (e.g., a single naive prompt or lighter model on
+     the exact same inputs) and pass `--weak-recall <rate>` to `sanity-gate`.
+     If the weak baseline hits `>= 0.85` recall, the benchmark is
+     **ceiling-saturated** — replace toy fixtures with harder multi-file or
+     real historical diffs before drawing conclusions.
+5. **Do not skimp on replicates or statistical power.**
+   Never declare a winner from a single trial or a single ensemble draw.
+   - Plan sample size first with
+     `<python> <skill-root>/scripts/eval_bench.py plan-replicates --cases <N> --baseline-rate <P0> --target-lift <DELTA>`.
+   - Enforce a floor of **at least 6 independent agent runs per arm per case**
+     (e.g., `8` baseline + `6` candidate per case across `8+` cases, or
+     `>= 100` total independent agent evaluations for multi-case benchmarks)
+     when fanning out parallel workers.
+   - Score with
+     `<python> <skill-root>/scripts/eval_bench.py score-ab --results <results.json>`
+     to compute Wilson 95% confidence intervals, exact two-sided Fisher p-values,
+     exact hypergeometric combinatorial ensemble expectations (when comparing
+     ensembles such as `4 Core` vs. `2 Core + 2 Lens`), disjoint replicate
+     stability, and a per-case/per-defect flip table.
+   - If the scorer reports `underpowered` or `inconclusive`, collect more
+     replicates or harder cases instead of declaring victory.
+6. **Error-analysis refinement loop.**
+   After a baseline run, inspect misses and false positives in order:
+   - Fix under-specified oracles or buggy "clean" fixtures first, then re-run.
+   - Diagnose correlated blind spots across replicates before editing the
+     system under test.
+   - Separate **target metrics** (what the change is meant to improve) from
+     **guardrail metrics** (`false_positives`, `clean_specificity`,
+     `harmful_fixes`). Reject any change that lifts recall by spiking false
+     positives or breaking clean negatives.
+
+## Procedure
+
+1. Define the concrete claim, **target metric(s)**, and **guardrail metric(s)**.
+2. Build or mine the corpus (`mine-history` for repo history + audited clean
+   negatives), tagging every case `dev` or `heldout`.
+3. Run `sanity-gate` (including a weak-baseline ceiling check) and fix any
+   fixture or oracle defects before running the A/B comparison.
+4. Run `plan-replicates` to set an adequate replicate count (`>= 6` independent
+   runs per arm per case; never ship off 1 trial).
+5. Execute all arms in parallel with strict temporal isolation (no future
+   commits or workspace leakage), then grade with randomized group blinding.
+6. Run `score-ab` and inspect the per-defect flip table, dev vs. held-out
+   splits, Wilson CIs, exact p-values, and guardrails. Keep only changes that
+   improve target metrics on held-out without regressing guardrails; otherwise
+   diagnose failures and iterate.
