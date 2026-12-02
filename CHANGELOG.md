@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.33.0]
+
+- feat(building-evals): add interactive HTML report, case-level sign-flip, and ICC power (#58)
+
 ## [1.32.1]
 
 - fix(skills): harden building-evals scorer/miner and uncap blocking adequacy findings (#53)
