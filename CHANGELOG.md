@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.31.0]
+
+- feat(adequacy-review): add paired reviewer lenses and TUI-native labeled cards (#51)
+
 ## [1.30.0]
 
 - feat(retro_eval): add detector self-audit, due-followup nudge, and Antigravity unwrap (#50)
