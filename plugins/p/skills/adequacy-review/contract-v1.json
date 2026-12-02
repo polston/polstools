@@ -147,6 +147,7 @@
   "distillation": {
     "agreement_threshold": 2,
     "stable_cap": 5,
+    "stable_uncapped_severities": ["critical", "important"],
     "contested_cap": 5,
     "unchecked_cap": 5,
     "title_max_chars": 72,

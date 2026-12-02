@@ -39,6 +39,8 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertIn("score-ab", skill)
         self.assertIn("mine-history", skill)
         self.assertIn("ceiling-saturated", skill)
+        self.assertIn("--ensemble-draw", skill)
+        self.assertNotIn("disjoint replicate stability", skill)
 
     def test_mine_history_traces_real_intro_to_fix_pairs_and_untouched_feats(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -167,6 +169,191 @@ class BuildingEvalsTests(unittest.TestCase):
             )
             self.assertEqual(1, r.returncode)
             self.assertEqual("underpowered", json.loads(r.stdout)["verdict"])
+
+            # Non-object JSON root exits 2 (invalid input), not 1
+            bad_json = Path(tmp) / "bad.json"
+            bad_json.write_text("[]", encoding="utf-8")
+            r_bad = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "score-ab", "--results", str(bad_json)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(2, r_bad.returncode)
+
+            # directional_positive (not yet significant) exits 1, reserving 0 for supported
+            dir_pos = Path(tmp) / "dir_pos.json"
+            dir_pos.write_text(
+                json.dumps({
+                    "defects": [
+                        {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 2, "arm_a_trials": 6, "arm_b_hits": 3, "arm_b_trials": 6},
+                        {"case": "c2", "defect": "d2", "split": "heldout", "arm_a_hits": 2, "arm_a_trials": 6, "arm_b_hits": 3, "arm_b_trials": 6},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            r_dir = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "score-ab", "--results", str(dir_pos)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(1, r_dir.returncode)
+            self.assertEqual("directional_positive", json.loads(r_dir.stdout)["verdict"])
+
+    def test_mine_history_handles_long_abbrev_subdir_deletes_renames_and_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+            _git(repo, "config", "core.abbrev", "12")
+
+            (repo / "app.py").write_text("def clean(x):\n    return x.lstrip('./')\n", encoding="utf-8")
+            (repo / "legacy.py").write_text("def old():\n    return 1\n", encoding="utf-8")
+            (repo / "old_name.py").write_text("def calc(x):\n    return x - 1\n", encoding="utf-8")
+            (repo / "caf\u00e9.py").write_text("def brew():\n    return 'cold'\n", encoding="utf-8")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_app.py").write_text("assert True\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add initial modules")
+
+            (repo / "clean_mod.py").write_text("def ok():\n    return 42\n", encoding="utf-8")
+            (repo / "tests" / "test_clean_mod.py").write_text("assert True\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add untouched clean module")
+
+            # Fix commit edits app.py, deletes legacy.py, renames+fixes old_name.py, edits UTF-8 file
+            (repo / "app.py").write_text("def clean(x):\n    return x.removeprefix('./')\n", encoding="utf-8")
+            (repo / "legacy.py").unlink()
+            (repo / "old_name.py").unlink()
+            (repo / "new_name.py").write_text("def calc(x):\n    return x + 1\n", encoding="utf-8")
+            (repo / "caf\u00e9.py").write_text("def brew():\n    return 'hot'\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text("assert clean('.env') == '.env'\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: repair path, rename, and utf8 handlers")
+
+            # Passing a subdirectory inside the repo still resolves top-level and mines pairs
+            mined = self.bench.mine_history(repo / "tests")
+            self.assertEqual(1, len(mined["pairs"]))
+            pair = mined["pairs"][0]
+            self.assertEqual("feat: add initial modules", pair["intro_subject"])
+            self.assertEqual(12, len(pair["intro_sha"]))
+            self.assertIn("caf\u00e9.py", pair["code_files"])
+            self.assertIn("new_name.py", pair["code_files"])
+            # Buggy feat commit must NOT leak into clean_candidates when %h != 7
+            clean_subjects = [c["subject"] for c in mined["clean_candidates"]]
+            self.assertEqual(["feat: add untouched clean module"], clean_subjects)
+
+    def test_sanity_gate_allows_high_defect_density_and_rejects_non_dict(self):
+        high_density = {
+            "cases": [
+                {"id": f"d{i}", "split": "dev" if i < 2 else "heldout", "expected_verdict": "has-issues", "oracle_defects": [f"b{j}" for j in range(9)]}
+                for i in range(4)
+            ] + [
+                {"id": "c1", "split": "dev", "expected_verdict": "good", "oracle_defects": []},
+                {"id": "c2", "split": "heldout", "expected_verdict": "good", "oracle_defects": []},
+            ]
+        }
+        res = self.bench.run_sanity_gate(high_density)
+        self.assertTrue(res["passed"])
+        self.assertLess(res["baselines"]["always_complain"]["precision"], 0.75)
+
+        with self.assertRaises(ValueError):
+            self.bench.run_sanity_gate([])
+
+    def test_plan_replicates_uses_exact_normal_quantiles_and_validates_bounds(self):
+        base = self.bench.plan_replicates(cases=8, baseline_rate=0.35, target_lift=0.15, alpha=0.05, power=0.80)
+        strict_alpha = self.bench.plan_replicates(cases=8, baseline_rate=0.35, target_lift=0.15, alpha=0.01, power=0.80)
+        high_power = self.bench.plan_replicates(cases=8, baseline_rate=0.35, target_lift=0.15, alpha=0.05, power=0.95)
+        self.assertGreater(
+            strict_alpha["total_observations_per_arm_for_power"],
+            base["total_observations_per_arm_for_power"],
+        )
+        self.assertGreater(
+            high_power["total_observations_per_arm_for_power"],
+            base["total_observations_per_arm_for_power"],
+        )
+        for bad_kwargs in (
+            {"alpha": 0.0},
+            {"alpha": 1.0},
+            {"alpha": True},
+            {"power": 0.0},
+            {"power": 1.0},
+            {"power": float("nan")},
+        ):
+            with self.assertRaises(ValueError):
+                self.bench.plan_replicates(cases=8, baseline_rate=0.35, target_lift=0.15, **bad_kwargs)
+
+    def test_fisher_exact_handles_large_tables_without_overflow(self):
+        # Exact reference: [[1, 9], [11, 3]] -> p = 0.002759
+        self.assertAlmostEqual(0.002759, self.bench.fisher_exact_two_sided(1, 9, 11, 3), places=6)
+        # Pooled total = 2000 (> 1030 float64 math.comb overflow threshold)
+        p_large = self.bench.fisher_exact_two_sided(600, 400, 500, 500)
+        self.assertGreaterEqual(p_large, 0.0)
+        self.assertLess(p_large, 1e-5)
+        # Extreme table with p << 1e-12 is not inflated by additive tolerance
+        self.assertEqual(0.0, self.bench.fisher_exact_two_sided(100, 0, 0, 100))
+
+    def test_score_ab_rejects_zero_heldout_lift_and_validates_guardrails(self):
+        dev_overfit = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 8, "arm_b_hits": 8, "arm_b_trials": 8},
+                {"case": "c2", "defect": "d2", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 8, "arm_b_hits": 4, "arm_b_trials": 8},
+            ]
+        }
+        res_overfit = self.bench.score_ab(dev_overfit, min_replicates=6)
+        self.assertEqual("inconclusive", res_overfit["verdict"])
+
+        # Missing arm_a_clean_trials ('n/a') must not fabricate a 1.0 baseline regression
+        na_clean = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 8, "arm_b_hits": 7, "arm_b_trials": 8},
+                {"case": "c2", "defect": "d2", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 8, "arm_b_hits": 7, "arm_b_trials": 8},
+            ],
+            "guardrails": {"arm_b_clean_ok": 5, "arm_b_clean_trials": 6},
+        }
+        res_na = self.bench.score_ab(na_clean, min_replicates=6)
+        self.assertEqual("supported", res_na["verdict"])
+        self.assertEqual("n/a", res_na["guardrails"]["arm_a_clean_specificity"])
+
+        # Arm A ran clean trials while Arm B omitted them -> guardrail regression
+        missing_b_clean = json.loads(json.dumps(na_clean))
+        missing_b_clean["guardrails"] = {"arm_a_clean_ok": 8, "arm_a_clean_trials": 8}
+        self.assertEqual("regression", self.bench.score_ab(missing_b_clean, min_replicates=6)["verdict"])
+
+        # Unequal trials: same raw FP count (2 vs 2) is a higher FP rate when Arm B has fewer trials (12 vs 16)
+        unequal_fp = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 8, "arm_b_hits": 6, "arm_b_trials": 6},
+                {"case": "c2", "defect": "d2", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 8, "arm_b_hits": 6, "arm_b_trials": 6},
+            ],
+            "guardrails": {"arm_a_false_positives": 2, "arm_b_false_positives": 2},
+        }
+        res_fp = self.bench.score_ab(unequal_fp, min_replicates=6)
+        self.assertEqual("regression", res_fp["verdict"])
+
+        # Malformed guardrails / non-dict roots raise ValueError
+        for bad in (
+            [],
+            {"defects": dev_overfit["defects"], "guardrails": []},
+            {"defects": dev_overfit["defects"], "guardrails": {"arm_a_false_positives": None}},
+            {"defects": dev_overfit["defects"], "guardrails": {"arm_a_false_positives": -1}},
+            {"defects": dev_overfit["defects"], "guardrails": {"arm_a_clean_ok": 5, "arm_a_clean_trials": 4}},
+        ):
+            with self.assertRaises(ValueError):
+                self.bench.score_ab(bad, min_replicates=6)
+
+    def test_exact_ensemble_probs_distinguishes_pure_and_hybrid_modes(self):
+        pure = self.bench.exact_ensemble_probs(6, 6, 0, 6, draw=4, mode="pure")
+        self.assertEqual(1.0, pure["arm_a_p_any"])
+        self.assertEqual(0.0, pure["arm_b_p_any"])
+        self.assertEqual(0.0, pure["arm_b_p_2plus"])
+
+        hybrid = self.bench.exact_ensemble_probs(6, 6, 0, 6, draw=4, mode="hybrid")
+        self.assertEqual(1.0, hybrid["arm_a_p_any"])
+        self.assertEqual(1.0, hybrid["hybrid_ab_p_any"])
+        self.assertEqual(1.0, hybrid["hybrid_ab_p_2plus"])
+        self.assertNotIn("arm_b_p_any", hybrid)
+
+        with self.assertRaises(ValueError):
+            self.bench.exact_ensemble_probs(2, 3, 2, 3, draw=4, mode="pure")
 
 
 if __name__ == "__main__":

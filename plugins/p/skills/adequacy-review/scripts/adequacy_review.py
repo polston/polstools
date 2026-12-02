@@ -388,6 +388,7 @@ def load_contract(path=CONTRACT_PATH):
     required_distillation_fields = {
         "agreement_threshold",
         "stable_cap",
+        "stable_uncapped_severities",
         "contested_cap",
         "unchecked_cap",
         "title_max_chars",
@@ -463,6 +464,7 @@ def load_contract(path=CONTRACT_PATH):
     for field in required_distillation_fields - {
         "agreement_threshold",
         "stable_cap",
+        "stable_uncapped_severities",
         "contested_cap",
         "unchecked_cap",
         "title_max_chars",
@@ -480,6 +482,13 @@ def load_contract(path=CONTRACT_PATH):
         or len(blocking) != len(set(blocking))
     ):
         raise ContractError("clean blocking severities are invalid")
+    uncapped = distillation["stable_uncapped_severities"]
+    if (
+        not isinstance(uncapped, list)
+        or not all(item in severity_order for item in uncapped)
+        or len(uncapped) != len(set(uncapped))
+    ):
+        raise ContractError("stable uncapped severities are invalid")
     section_order = distillation["section_order"]
     if (
         not isinstance(section_order, list)
@@ -1114,9 +1123,16 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
     contested_cap = distillation["contested_cap"]
     unchecked_cap = distillation["unchecked_cap"]
     title_max_chars = distillation["title_max_chars"]
+    severity_order = distillation["severity_order"]
+    uncapped = set(distillation["stable_uncapped_severities"])
+    stable_selected = [
+        item
+        for idx, item in enumerate(stable_groups)
+        if severity_order[item["ranking"]["severity"]] in uncapped or idx < stable_cap
+    ]
     stable = [
         _display_finding(item["group"], len(checked), severity_rank, title_max_chars)
-        for item in stable_groups[:stable_cap]
+        for item in stable_selected
     ]
     contested = [
         _display_finding(item["group"], len(checked), severity_rank, title_max_chars)
@@ -1136,7 +1152,7 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
         item["severity"] in distillation["clean_blocking_severities"]
         for item in stable
     )
-    stable_omitted = max(0, len(stable_groups) - stable_cap)
+    stable_omitted = len(stable_groups) - len(stable_selected)
     contested_omitted = max(0, len(contested_groups) - contested_cap)
     sections = []
     if not important:
