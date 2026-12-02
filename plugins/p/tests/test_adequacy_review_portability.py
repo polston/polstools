@@ -565,7 +565,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         result = self.helper.distill_reviews(reviews, clusters, packet=packet)
         self.assertEqual(1, result["stable_omitted"])
         self.assertIn(
-            "Additional ensemble-stable findings omitted by cap: 1.",
+            "Additional agreed findings omitted by cap: 1.",
             result["distilled"],
         )
 
@@ -599,10 +599,10 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertEqual(5, len(result["contested"]))
         self.assertEqual(2, result["contested_omitted"])
         self.assertIn(
-            "Additional contested findings omitted by cap: 2.",
+            "Additional single-reviewer findings omitted by cap: 2.",
             result["distilled"],
         )
-        self.assertIn("Contested: 7", result["distilled"])
+        self.assertIn("Single-reviewer: 7", result["distilled"])
 
     def test_near_duplicate_unchecked_items_collapse_without_dropping_distinct_areas(self):
         reviews = [
@@ -636,43 +636,63 @@ class AdequacyReviewParityTests(unittest.TestCase):
             any("Frontend integration" in item for item in result["unchecked"])
         )
 
-    def test_summary_table_clips_long_issues_and_escapes_pipes(self):
-        long_issue = (
-            "Regex check `a|b|c` fails when input exceeds the boundary "
-            + ("details " * 25)
-            + "tail"
-        )
+    def test_paired_lenses_and_tui_cards_render_markers_and_fix_divergence(self):
+        packet_4 = self.helper.build_packet("antigravity", "main...HEAD", reviewers=4)
+        prompts_4 = [req["prompt"] for req in packet_4["canonical"]["review_requests"]]
+        self.assertIn("Two non-negotiable steps:", prompts_4[0])
+        self.assertIn("Two non-negotiable steps:", prompts_4[1])
+        self.assertIn("Assumptions & Failure-Modes lens", prompts_4[2])
+        self.assertIn("Assumptions & Failure-Modes lens", prompts_4[3])
+        self.assertIn("read both sides", prompts_4[2])
+
+        packet_2 = self.helper.build_packet("antigravity", "main...HEAD", reviewers=2)
+        for req in packet_2["canonical"]["review_requests"]:
+            self.assertNotIn("Assumptions & Failure-Modes lens", req["prompt"])
+
         reviews = [
             {
                 "verdict": "has-issues",
                 "unchecked": [],
                 "findings": [
-                    {"issue": long_issue, "severity": "critical", "where": "x.py:1|2"}
+                    {
+                        "title": "Adapter alters evidence without version bump",
+                        "issue": "Changing prompt text while keeping adapter_version = 5 breaks existing stores.",
+                        "severity": "critical",
+                        "where": "adapters/antigravity.py:74",
+                        "suggested_fix": "Bump adapter_version to 6.",
+                    }
                 ],
             },
             {
                 "verdict": "has-issues",
                 "unchecked": [],
                 "findings": [
-                    {"issue": long_issue, "severity": "critical", "where": "x.py:1|2"}
+                    {
+                        "title": "Adapter alters evidence without version bump",
+                        "issue": "Existing stores raise WorkflowError on re-capture.",
+                        "severity": "critical",
+                        "where": "adapters/antigravity.py:74",
+                        "suggested_fix": "Keep raw prompt evidence in the adapter and unwrap inside packs.py instead.",
+                    }
                 ],
             },
         ]
-        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
-        reviews = self._bound_reviews(reviews, packet)
-        request = self.helper.build_distiller_request(reviews, packet)
+        reviews = self._bound_reviews(reviews, packet_2)
+        request = self.helper.build_distiller_request(reviews, packet_2)
         clusters = self._bound_clusters(
             {"clusters": [{"finding_refs": [{"review": 1, "finding": 1}, {"review": 2, "finding": 1}]}]},
             request,
         )
-        result = self.helper.distill_reviews(reviews, clusters, packet=packet)
-        table_rows = [
-            line for line in result["distilled"].splitlines() if line.startswith("| 1 |")
-        ]
-        self.assertEqual(1, len(table_rows))
-        self.assertIn(r"`x.py:1\|2`", table_rows[0])
-        self.assertIn(r"a\|b\|c", table_rows[0])
-        self.assertIn("...", table_rows[0])
+        result = self.helper.distill_reviews(reviews, clusters, packet=packet_2)
+        text = result["distilled"]
+        self.assertNotIn("**", text)
+        self.assertNotIn("| # |", text)
+        self.assertIn("1. [CRITICAL] Adapter alters evidence without version bump (2/2)", text)
+        self.assertIn("- Where: `adapters/antigravity.py:74`", text)
+        self.assertIn("- Why: Changing prompt text while keeping adapter_version = 5 breaks existing stores.", text)
+        self.assertIn("- Suggested fixes (reviewers diverged):", text)
+        self.assertIn("Option 1: Bump adapter_version to 6.", text)
+        self.assertIn("Option 2: Keep raw prompt evidence in the adapter and unwrap inside packs.py instead.", text)
 
 
 class AdequacyReviewInstalledCopyTests(unittest.TestCase):
@@ -820,22 +840,28 @@ class AdequacyReviewInstalledCopyTests(unittest.TestCase):
                 heading_template="## {title}"
             ),
             "incomplete finding template": lambda value: value["distillation"].update(
-                finding_line_template="{index}. {issue}"
+                finding_line_template="{index}. {title}"
             ),
             "incomplete summary line": lambda value: value["distillation"].update(
                 summary_line_template="Verdicts: {verdicts}"
             ),
-            "incomplete summary row": lambda value: value["distillation"].update(
-                summary_table_row_template="| {index} | {summary} |"
+            "incomplete where line": lambda value: value["distillation"].update(
+                where_line_template="Where"
             ),
             "missing contested omitted count": lambda value: value["distillation"].update(
-                contested_omitted_line="Additional contested findings omitted."
+                contested_omitted_line="Additional single-reviewer findings omitted."
             ),
             "invalid contested cap": lambda value: value["distillation"].update(
                 contested_cap=0
             ),
-            "summary table max chars too small": lambda value: value["distillation"].update(
-                summary_table_max_chars=10
+            "title max chars too small": lambda value: value["distillation"].update(
+                title_max_chars=10
+            ),
+            "invalid unchecked cap": lambda value: value["distillation"].update(
+                unchecked_cap=0
+            ),
+            "invalid secondary lens min": lambda value: value["review"].update(
+                secondary_lens_min_reviewers=1
             ),
             "empty finding separator": lambda value: value["distillation"].update(
                 finding_separator=""
