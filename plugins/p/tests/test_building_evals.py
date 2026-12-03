@@ -1008,10 +1008,153 @@ class BuildingEvalsTests(unittest.TestCase):
             html_out = out_p.read_text(encoding="utf-8")
             self.assertIn("Proven Efficiency Win", html_out)
             self.assertIn("4e. Did Context read Drop Across Cases, or Just One Outlier?", html_out)
+            self.assertIn("two-sided p=", html_out)
+            self.assertIn("one-sided p=", html_out)
             self.assertIn('value="costsaved"', html_out)
             self.assertIn("40,000 bytes", html_out)
             self.assertNotIn("http://", html_out)
             self.assertNotIn("https://", html_out)
+
+    def test_per_case_cost_hardening_regressions(self):
+        def _base_rows(n_dev=6, n_ho=6, a_cost=40000, b_cost=16000):
+            rows = []
+            for i in range(n_dev + n_ho):
+                sp = "dev" if i < n_dev else "heldout"
+                rows.append({
+                    "case": f"c{i + 1}",
+                    "defect": "d1",
+                    "split": sp,
+                    "arm_a_hits": 9,
+                    "arm_a_trials": 10,
+                    "arm_b_hits": 9,
+                    "arm_b_trials": 10,
+                    "arm_a_cost": a_cost,
+                    "arm_b_cost": b_cost,
+                })
+            return rows
+
+        guardrails = {
+            "arm_a_false_positives": 0,
+            "arm_b_false_positives": 0,
+            "arm_a_clean_ok": 12,
+            "arm_a_clean_trials": 12,
+            "arm_b_clean_ok": 12,
+            "arm_b_clean_trials": 12,
+        }
+
+        # 1a. Dev-only cost (held-out rows omit cost) must NOT pass efficiency_supported
+        dev_only = _base_rows()
+        for row in dev_only:
+            if row["split"] == "heldout":
+                del row["arm_a_cost"]
+                del row["arm_b_cost"]
+        sc_dev_only = self.bench.score_ab(
+            {"cost": {"metric": "Context read", "unit": "bytes"}, "defects": dev_only, "guardrails": guardrails},
+            min_replicates=6, non_inferiority_margin=0.10, min_cost_reduction=0.15,
+        )
+        self.assertNotEqual("efficiency_supported", sc_dev_only["verdict"])
+        self.assertFalse(sc_dev_only["efficiency"]["heldout_cost_reduction_met"])
+        self.assertFalse(sc_dev_only["efficiency"]["cost_reduction_met"])
+
+        # 1b. Dev cost drops strongly while held-out regresses (+20%) must NOT pass efficiency_supported
+        ho_reg = _base_rows(n_dev=8, n_ho=4, a_cost=50000, b_cost=10000)
+        for row in ho_reg:
+            if row["split"] == "heldout":
+                row["arm_a_cost"] = 10000
+                row["arm_b_cost"] = 12000
+        sc_ho_reg = self.bench.score_ab(
+            {"cost": {"metric": "Context read", "unit": "bytes"}, "defects": ho_reg, "guardrails": guardrails},
+            min_replicates=6, non_inferiority_margin=0.10, min_cost_reduction=0.15,
+        )
+        self.assertNotEqual("efficiency_supported", sc_ho_reg["verdict"])
+        self.assertFalse(sc_ho_reg["efficiency"]["heldout_cost_reduction_met"])
+        self.assertFalse(sc_ho_reg["efficiency"]["cost_reduction_met"])
+
+        # 2. Scale-invariant outlier bypass (5 large cases 300k->100k, 10 normal cases 15k->18k, median -20%)
+        skew_rows = []
+        for i in range(15):
+            sp = "dev" if i < 9 else "heldout"
+            is_whale = i in (0, 1, 2, 9, 10)
+            skew_rows.append({
+                "case": f"s{i + 1}",
+                "defect": "d1",
+                "split": sp,
+                "arm_a_hits": 9,
+                "arm_a_trials": 10,
+                "arm_b_hits": 9,
+                "arm_b_trials": 10,
+                "arm_a_cost": 300000 if is_whale else 15000,
+                "arm_b_cost": 100000 if is_whale else 18000,
+            })
+        sc_skew = self.bench.score_ab(
+            {"cost": {"metric": "Tokens", "unit": "tok"}, "defects": skew_rows, "guardrails": guardrails},
+            min_replicates=6, non_inferiority_margin=0.10, min_cost_reduction=0.15,
+        )
+        self.assertNotEqual("efficiency_supported", sc_skew["verdict"])
+        self.assertFalse(sc_skew["efficiency"]["per_case_cost_significant"])
+        self.assertFalse(sc_skew["efficiency"]["cost_reduction_met"])
+        self.assertGreater(sc_skew["per_case_cost"]["all"]["sign_flip"]["p_positive"], 0.05)
+        self.assertTrue(any("outliers" in w for w in sc_skew["presumption_warnings"]))
+
+        # 3. Aggregate results.cost reconciliation: conflict raises ValueError, matching succeeds
+        conflict_rows = _base_rows(a_cost=100, b_cost=99)
+        with self.assertRaises(ValueError):
+            self.bench.score_ab(
+                {
+                    "cost": {"metric": "USD", "unit": "USD", "arm_a_cost": 5.0, "arm_b_cost": 3.0},
+                    "defects": conflict_rows,
+                    "guardrails": guardrails,
+                },
+                min_replicates=6, non_inferiority_margin=0.10, min_cost_reduction=0.15,
+            )
+        matching_rows = _base_rows(a_cost=40000, b_cost=16000)
+        sc_match = self.bench.score_ab(
+            {
+                "cost": {"metric": "Context read", "unit": "bytes", "arm_a_cost": 40000, "arm_b_cost": 16000},
+                "defects": matching_rows,
+                "guardrails": guardrails,
+            },
+            min_replicates=6, non_inferiority_margin=0.10, min_cost_reduction=0.15,
+        )
+        self.assertEqual("efficiency_supported", sc_match["verdict"])
+
+        # 4. Small positive sub-cent USD costs do not truncate to 0.0 before gating/warnings or in HTML
+        small_save_rows = _base_rows(a_cost=0.00008, b_cost=0.00004)
+        sc_small_save = self.bench.score_ab(
+            {"cost": {"metric": "API cost", "unit": "USD"}, "defects": small_save_rows, "guardrails": guardrails},
+            min_replicates=6, non_inferiority_margin=0.10, min_cost_reduction=0.15,
+        )
+        self.assertEqual("efficiency_supported", sc_small_save["verdict"])
+        self.assertGreater(sc_small_save["per_case_cost"]["all"]["mean_reduction"], 0.0)
+        self.assertAlmostEqual(0.5, sc_small_save["efficiency"]["cost_reduction_pct"], places=4)
+
+        small_inc_rows = _base_rows(a_cost=0.00002, b_cost=0.00006)
+        for row in small_inc_rows:
+            row["arm_a_hits"] = 2
+            row["arm_b_hits"] = 9
+        sc_small_inc = self.bench.score_ab(
+            {"cost": {"metric": "API cost", "unit": "USD"}, "defects": small_inc_rows, "guardrails": guardrails},
+            min_replicates=6,
+        )
+        self.assertEqual("supported", sc_small_inc["verdict"])
+        self.assertTrue(any("significantly increased API cost" in w for w in sc_small_inc["presumption_warnings"]))
+
+        # 5. Section 4e SVG negative-bar labels never collide with case names, and small costs render non-0.00
+        import re as _re
+        import importlib.util as _ilu
+        rep_spec = _ilu.spec_from_file_location(
+            "eval_report", SCRIPT_PATH.parent / "eval_report.py"
+        )
+        eval_report = _ilu.module_from_spec(rep_spec)
+        rep_spec.loader.exec_module(eval_report)
+
+        svg = eval_report._render_per_case_cost_svg(sc_small_inc["per_case_cost"])
+        self.assertNotIn("0.00 USD", svg)
+        # Extract x coordinate of case name labels (fill="#cbd5e1") and negative bar labels (fill="#f43f5e" with text-anchor="end")
+        case_xs = [float(m) for m in _re.findall(r'<text x="([0-9.]+)"[^>]*fill="#cbd5e1"', svg)]
+        neg_xs = [float(m) for m in _re.findall(r'<text x="([0-9.]+)"[^>]*text-anchor="end" fill="#f43f5e"', svg)]
+        self.assertTrue(case_xs and neg_xs)
+        self.assertGreater(min(neg_xs), max(case_xs) + 100.0)
 
 
 if __name__ == "__main__":

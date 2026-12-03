@@ -36,7 +36,14 @@ def _signed_pct(val: float | None) -> str:
 def _fmt_cost(val: float | None, unit: str = "") -> str:
     if val is None:
         return "n/a"
-    num = f"{int(round(val)):,}" if abs(val - round(val)) < 1e-6 else f"{val:,.2f}"
+    if val == 0.0:
+        num = "0"
+    elif abs(val) < 0.01:
+        num = f"{val:.4g}"
+    elif abs(val - round(val)) < 1e-6:
+        num = f"{int(round(val)):,}"
+    else:
+        num = f"{val:,.2f}"
     return f"{num} {unit}".strip() if unit else num
 
 
@@ -607,17 +614,20 @@ def _render_per_case_cost_svg(pcc: dict) -> str:
         return '<p class="muted">No per-case cost data.</p>'
     max_abs = max(abs(x["reduction"]) for x in items) or 1.0
     unit = pcc.get("unit", "")
-    w = 680
-    pad_l, pad_r, pad_t = 165, 130, 24
+    w = 780
+    label_col = 165
+    gutter_l, gutter_r, pad_t = 140, 140, 24
+    plot_l = label_col + gutter_l
+    plot_r = w - gutter_r
     row_h = 24
     h = pad_t + len(items) * row_h + 18
-    plot_w = w - pad_l - pad_r
-    mid_x = pad_l + plot_w / 2
+    plot_w = plot_r - plot_l
+    mid_x = plot_l + plot_w / 2
     parts = [
         f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Per-case paired cost reduction">',
         f'<line x1="{mid_x:.1f}" y1="{pad_t - 4}" x2="{mid_x:.1f}" y2="{h - 14}" stroke="#475569" stroke-dasharray="3 3"/>',
-        f'<text x="{pad_l}" y="15" fill="#f43f5e" font-size="10">&larr; Higher cost</text>',
-        f'<text x="{w - pad_r}" y="15" text-anchor="end" fill="#34d399" font-size="10">Cost saved &rarr;</text>',
+        f'<text x="{plot_l}" y="15" fill="#f43f5e" font-size="10">&larr; Higher cost</text>',
+        f'<text x="{plot_r}" y="15" text-anchor="end" fill="#34d399" font-size="10">Cost saved &rarr;</text>',
     ]
     for idx, item in enumerate(items):
         y = pad_t + idx * row_h + 3
@@ -630,7 +640,7 @@ def _render_per_case_cost_svg(pcc: dict) -> str:
         lbl = raw_lbl if len(raw_lbl) <= 28 else raw_lbl[:26] + "..."
         pct_s = f" ({-item['reduction_pct'] * 100:+.0f}%)" if item.get("reduction_pct") is not None else ""
         val_s = f"{'-' if red > 0 else ('+' if red < 0 else '')}{_fmt_cost(abs(red), unit)}{pct_s}"
-        parts.append(f'<text x="{pad_l - 6}" y="{y + 12}" text-anchor="end" fill="#cbd5e1" font-size="10">{_esc(lbl)}</text>')
+        parts.append(f'<text x="{label_col - 6}" y="{y + 12}" text-anchor="end" fill="#cbd5e1" font-size="10">{_esc(lbl)}</text>')
         parts.append(f'<rect x="{bx:.1f}" y="{y + 2}" width="{max(2.0, bw):.1f}" height="14" rx="3" fill="{fill}"/>')
         tx = (bx + bw + 4) if red >= 0 else (bx - 4)
         anchor = "start" if red >= 0 else "end"
@@ -778,7 +788,7 @@ def render_html_report(
         pa = pcc["all"]
         pho = pcc.get("heldout") or {}
         red_pct_s = f"{-pa['mean_reduction_pct'] * 100:+.1f}%" if pa.get("mean_reduction_pct") is not None else "n/a"
-        sf_s = f"case sign-flip p={pa['sign_flip']['p_two_sided']:.4f}"
+        sf_s = f"sign-flip p={pa['sign_flip']['p_two_sided']:.4f} (1-sided {pa['sign_flip']['p_positive']:.4f})"
         pcc_kpi_html = (
             f'<div class="kpi">'
             f'<div class="k">Per-Case {_esc(pcc_metric)} (Mean)</div>'
@@ -789,12 +799,16 @@ def render_html_report(
         pcc_section_html = (
             '<div class="card" style="margin-top:16px;">'
             f'<h2>4e. Did {_esc(pcc_metric)} Drop Across Cases, or Just One Outlier?</h2>'
-            '<div class="howto"><strong>How to read this:</strong> Every distinct case gets one equal vote on cost so a single outlier cannot fake an average cost drop. '
+            '<div class="howto"><strong>How to read this:</strong> Every distinct case gets an equal scale-invariant vote on cost so high-baseline outliers cannot fake an average cost drop. '
             'Green bars pointing right mean New used less cost; red bars pointing left mean New cost more. '
             f'Mean: <strong>{_esc(_fmt_cost(pa["arm_a_mean"], pcc_unit))} &rarr; {_esc(_fmt_cost(pa["arm_b_mean"], pcc_unit))}</strong> '
             f'(median: {_esc(_fmt_cost(pa["arm_a_median"], pcc_unit))} &rarr; {_esc(_fmt_cost(pa["arm_b_median"], pcc_unit))}; '
-            f'all sign-flip p={pa["sign_flip"]["p_two_sided"]:.4f}'
-            + (f', held-out p={pho["sign_flip"]["p_two_sided"]:.4f}' if pho.get("n_cases", 0) > 0 else "")
+            f'all two-sided p={pa["sign_flip"]["p_two_sided"]:.4f}, one-sided p={pa["sign_flip"]["p_positive"]:.4f}'
+            + (
+                f'; held-out two-sided p={pho["sign_flip"]["p_two_sided"]:.4f}, one-sided p={pho["sign_flip"]["p_positive"]:.4f}'
+                if pho.get("n_cases", 0) > 0
+                else ""
+            )
             + ').</div>'
             f'{_render_per_case_cost_svg(pcc)}'
             '</div>'

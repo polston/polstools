@@ -988,6 +988,60 @@ def exact_ensemble_probs(
     }
 
 
+def _round_cost(val: float) -> float:
+    if val == 0.0:
+        return 0.0
+    if abs(val) < 1e-3:
+        return float(f"{val:.6g}")
+    return round(val, 4)
+
+
+def _summarize_per_case_cost(items: list[tuple[str, float, float]]) -> tuple[dict, dict]:
+    """Return (serialized_summary, raw_unrounded_stats) using scale-invariant symmetric relative diffs."""
+    if not items:
+        return {"n_cases": 0}, {"n_cases": 0}
+    a_vals = [a for (_, a, _) in items]
+    b_vals = [b for (_, _, b) in items]
+    raw_diffs = [a - b for (_, a, b) in items]
+    # Scale-invariant antisymmetric per-case reduction in [-1, 1] so every case gets an equal vote
+    # and exact sign-flip symmetry holds under H0: A == B regardless of baseline scale.
+    scaled_diffs = [((a - b) / max(a, b)) if max(a, b) > 0.0 else 0.0 for (_, a, b) in items]
+    a_mean = sum(a_vals) / len(a_vals)
+    b_mean = sum(b_vals) / len(b_vals)
+    mean_red = a_mean - b_mean
+    mean_red_pct = (mean_red / a_mean) if a_mean > 0.0 else None
+    rel_reds = [(a - b) / a for (_, a, b) in items if a > 0.0]
+    med_red_pct = float(median(rel_reds)) if rel_reds else None
+    med_scaled = float(median(scaled_diffs))
+    sf = paired_sign_flip_p(scaled_diffs)
+    tol = 1e-12 * max(max(a, b) for (_, a, b) in items)
+    serialized = {
+        "n_cases": len(items),
+        "arm_a_mean": _round_cost(a_mean),
+        "arm_b_mean": _round_cost(b_mean),
+        "arm_a_median": _round_cost(float(median(a_vals))),
+        "arm_b_median": _round_cost(float(median(b_vals))),
+        "mean_reduction": _round_cost(mean_red),
+        "mean_reduction_pct": round(mean_red_pct, 4) if mean_red_pct is not None else None,
+        "median_reduction_pct": round(med_red_pct, 4) if med_red_pct is not None else None,
+        "sign_flip": sf,
+        "improved": sum(1 for d in raw_diffs if d > tol),
+        "regressed": sum(1 for d in raw_diffs if d < -tol),
+        "tied": sum(1 for d in raw_diffs if abs(d) <= tol),
+    }
+    raw = {
+        "n_cases": len(items),
+        "arm_a_mean": a_mean,
+        "arm_b_mean": b_mean,
+        "mean_reduction": mean_red,
+        "mean_reduction_pct": mean_red_pct,
+        "median_reduction_pct": med_red_pct,
+        "median_scaled_diff": med_scaled,
+        "sign_flip": sf,
+    }
+    return serialized, raw
+
+
 def score_ab(
     results: dict,
     *,
@@ -1027,7 +1081,7 @@ def score_ab(
         raise ValueError("results.guardrails must be an object")
 
     cost_raw = results.get("cost")
-    cost_a = cost_b = cost_reduction_pct = None
+    cost_a = cost_b = cost_reduction_pct = raw_cost_reduction_pct = None
     cost_metric = "cost"
     cost_unit = ""
     if cost_raw is not None:
@@ -1043,7 +1097,8 @@ def score_ab(
                     raise ValueError(f"{lbl} must be a positive finite number")
             cost_a = float(raw_ca)
             cost_b = float(raw_cb)
-            cost_reduction_pct = round((cost_a - cost_b) / cost_a, 4)
+            raw_cost_reduction_pct = (cost_a - cost_b) / cost_a
+            cost_reduction_pct = round(raw_cost_reduction_pct, 4)
         if cost_raw.get("metric") is not None:
             if not isinstance(cost_raw["metric"], str) or not cost_raw["metric"].strip():
                 raise ValueError("cost.metric must be a non-empty string")
@@ -1159,8 +1214,8 @@ def score_ab(
             entry["arm_a_fp"] = row_fp_a
             entry["arm_b_fp"] = row_fp_b
         if row_cost_a is not None:
-            entry["arm_a_cost"] = round(row_cost_a, 4)
-            entry["arm_b_cost"] = round(row_cost_b, 4)
+            entry["arm_a_cost"] = _round_cost(row_cost_a)
+            entry["arm_b_cost"] = _round_cost(row_cost_b)
         if ensemble_draw is not None:
             entry.update(
                 exact_ensemble_probs(h_a, n_a, h_b, n_b, draw=ensemble_draw, mode=ensemble_mode)
@@ -1337,57 +1392,49 @@ def score_ab(
         and fp_sf_ho["p_two_sided"] < alpha
     )
 
-    def summarize_cost(items: list[tuple[str, float, float]]) -> dict:
-        if not items:
-            return {"n_cases": 0}
-        a_vals = [a for (_, a, _) in items]
-        b_vals = [b for (_, _, b) in items]
-        diffs = [a - b for (_, a, b) in items]
-        a_mean = sum(a_vals) / len(a_vals)
-        b_mean = sum(b_vals) / len(b_vals)
-        rel_reds = [(a - b) / a for (_, a, b) in items if a > 0]
-        return {
-            "n_cases": len(items),
-            "arm_a_mean": round(a_mean, 4),
-            "arm_b_mean": round(b_mean, 4),
-            "arm_a_median": round(float(median(a_vals)), 4),
-            "arm_b_median": round(float(median(b_vals)), 4),
-            "mean_reduction": round(a_mean - b_mean, 4),
-            "mean_reduction_pct": round((a_mean - b_mean) / a_mean, 4) if a_mean > 0 else None,
-            "median_reduction_pct": round(float(median(rel_reds)), 4) if rel_reds else None,
-            "sign_flip": paired_sign_flip_p(diffs),
-            "improved": sum(1 for d in diffs if d > 1e-12),
-            "regressed": sum(1 for d in diffs if d < -1e-12),
-            "tied": sum(1 for d in diffs if abs(d) <= 1e-12),
-        }
-
     per_case_cost_stats: dict | None = None
+    pcc_raw: dict[str, dict] = {}
     if case_costs:
         all_cost_items = [(cid, a, b) for cid, (_, a, b) in case_costs.items()]
         dev_cost_items = [(cid, a, b) for cid, (sp, a, b) in case_costs.items() if sp == "dev"]
         ho_cost_items = [(cid, a, b) for cid, (sp, a, b) in case_costs.items() if sp == "heldout"]
+        all_ser, all_raw = _summarize_per_case_cost(all_cost_items)
+        dev_ser, dev_raw = _summarize_per_case_cost(dev_cost_items)
+        ho_ser, ho_raw = _summarize_per_case_cost(ho_cost_items)
+        pcc_raw = {"all": all_raw, "dev": dev_raw, "heldout": ho_raw}
         per_case_cost_stats = {
             "metric": cost_metric,
             "unit": cost_unit,
-            "all": summarize_cost(all_cost_items),
-            "dev": summarize_cost(dev_cost_items),
-            "heldout": summarize_cost(ho_cost_items),
+            "all": all_ser,
+            "dev": dev_ser,
+            "heldout": ho_ser,
             "per_case": [
                 {
                     "case": cid,
                     "split": sp,
-                    "arm_a_cost": round(a, 4),
-                    "arm_b_cost": round(b, 4),
-                    "reduction": round(a - b, 4),
-                    "reduction_pct": round((a - b) / a, 4) if a > 0 else None,
+                    "arm_a_cost": _round_cost(a),
+                    "arm_b_cost": _round_cost(b),
+                    "reduction": _round_cost(a - b),
+                    "reduction_pct": round((a - b) / a, 4) if a > 0.0 else None,
                 }
                 for cid, (sp, a, b) in case_costs.items()
             ],
         }
-        if cost_a is None and per_case_cost_stats["all"]["arm_a_mean"] > 0:
-            cost_a = per_case_cost_stats["all"]["arm_a_mean"]
-            cost_b = per_case_cost_stats["all"]["arm_b_mean"]
-            cost_reduction_pct = per_case_cost_stats["all"]["mean_reduction_pct"]
+        if cost_a is not None:
+            # Reconcile aggregate results.cost with per-case means so stale/different-unit aggregates cannot fail open.
+            if not (
+                math.isclose(cost_a, all_raw["arm_a_mean"], rel_tol=1e-2, abs_tol=1e-12)
+                and math.isclose(cost_b, all_raw["arm_b_mean"], rel_tol=1e-2, abs_tol=1e-12)
+            ):
+                raise ValueError(
+                    f"results.cost ({cost_a} -> {cost_b}) conflicts with per-case cost means "
+                    f"({all_raw['arm_a_mean']} -> {all_raw['arm_b_mean']}); omit aggregate arm_a_cost/arm_b_cost or align units"
+                )
+        elif all_raw["arm_a_mean"] > 0.0:
+            cost_a = all_ser["arm_a_mean"]
+            cost_b = all_ser["arm_b_mean"]
+            raw_cost_reduction_pct = all_raw["mean_reduction_pct"]
+            cost_reduction_pct = round(raw_cost_reduction_pct, 4) if raw_cost_reduction_pct is not None else None
 
     efficiency_stats: dict | None = None
     efficiency_win = False
@@ -1426,15 +1473,33 @@ def score_ab(
             )
             if not tango_res["non_inferior"]:
                 non_inferior_all = False
-        cost_met = cost_reduction_pct is not None and cost_reduction_pct >= min_cost_reduction - 1e-12
+        cost_met = raw_cost_reduction_pct is not None and raw_cost_reduction_pct >= min_cost_reduction - 1e-12
         per_case_cost_sig = True
+        heldout_cost_met = True
         if per_case_cost_stats is not None:
-            pcc_all = per_case_cost_stats["all"]
+            raw_all = pcc_raw["all"]
+            raw_ho = pcc_raw["heldout"]
+            all_pct = raw_all["mean_reduction_pct"]
+            ho_pct = raw_ho.get("mean_reduction_pct")
+            all_med_pct = raw_all["median_reduction_pct"]
+            ho_med_pct = raw_ho.get("median_reduction_pct")
             per_case_cost_sig = (
-                pcc_all["mean_reduction"] > 0
-                and pcc_all["sign_flip"]["p_positive"] < alpha
+                raw_all["mean_reduction"] > 0.0
+                and all_pct is not None
+                and all_pct >= min_cost_reduction - 1e-12
+                and (all_med_pct is None or all_med_pct > 0.0)
+                and raw_all["median_scaled_diff"] > 0.0
+                and raw_all["sign_flip"]["p_positive"] < alpha
             )
-            cost_met = cost_met and per_case_cost_sig
+            heldout_cost_met = (
+                raw_ho["n_cases"] > 0
+                and raw_ho["mean_reduction"] > 0.0
+                and ho_pct is not None
+                and ho_pct >= min_cost_reduction - 1e-12
+                and (ho_med_pct is None or ho_med_pct > 0.0)
+                and raw_ho["median_scaled_diff"] > 0.0
+            )
+            cost_met = cost_met and per_case_cost_sig and heldout_cost_met
         efficiency_win = non_inferior_all and non_inferior_ho and cost_met
 
         efficiency_stats = {
@@ -1460,6 +1525,7 @@ def score_ab(
             if per_case_cost_stats["heldout"].get("n_cases", 0) > 0:
                 efficiency_stats["per_case_cost_sign_flip_heldout"] = per_case_cost_stats["heldout"]["sign_flip"]
             efficiency_stats["per_case_cost_significant"] = per_case_cost_sig
+            efficiency_stats["heldout_cost_reduction_met"] = heldout_cost_met
         if tango_res is not None:
             efficiency_stats["tango_paired"] = tango_res
 
@@ -1566,39 +1632,43 @@ def score_ab(
                 f"Partial {cost_metric} coverage: only {len(case_costs)}/{len(seen_case_splits)} cases reported per-case arm_a_cost/arm_b_cost."
             )
         pcc_all = per_case_cost_stats["all"]
-        pcc_dev = per_case_cost_stats["dev"]
-        pcc_ho = per_case_cost_stats["heldout"]
+        raw_all = pcc_raw["all"]
+        raw_dev = pcc_raw["dev"]
+        raw_ho = pcc_raw["heldout"]
         unit_s = f" {cost_unit}" if cost_unit else ""
-        if pcc_all["mean_reduction"] < 0 and pcc_all["sign_flip"]["p_two_sided"] < alpha:
+        if raw_all["mean_reduction"] < 0.0 and raw_all["sign_flip"]["p_two_sided"] < alpha:
             inc_pct = (
-                f" (+{round(-pcc_all['mean_reduction_pct'] * 100, 1)}%)"
-                if pcc_all["mean_reduction_pct"] is not None
+                f" (+{round(-raw_all['mean_reduction_pct'] * 100, 1)}%)"
+                if raw_all["mean_reduction_pct"] is not None
                 else ""
             )
             presumption_warnings.append(
-                f"Arm B significantly increased {cost_metric} by {-pcc_all['mean_reduction']}{unit_s}/case{inc_pct} "
-                f"(case-level sign-flip p={pcc_all['sign_flip']['p_two_sided']}); verify the efficiency tradeoff is acceptable."
+                f"Arm B significantly increased {cost_metric} by {_round_cost(-raw_all['mean_reduction'])}{unit_s}/case{inc_pct} "
+                f"(case-level sign-flip p={raw_all['sign_flip']['p_two_sided']}); verify the efficiency tradeoff is acceptable."
             )
         if (
-            pcc_all["mean_reduction_pct"] is not None
-            and pcc_all["mean_reduction_pct"] >= min_cost_reduction - 1e-12
-            and pcc_all["sign_flip"]["p_positive"] >= alpha
+            raw_all["mean_reduction_pct"] is not None
+            and raw_all["mean_reduction_pct"] >= min_cost_reduction - 1e-12
+            and (
+                raw_all["sign_flip"]["p_positive"] >= alpha
+                or (raw_all["median_reduction_pct"] is not None and raw_all["median_reduction_pct"] <= 0.0)
+            )
         ):
             presumption_warnings.append(
-                f"Mean {cost_metric} dropped {round(pcc_all['mean_reduction_pct'] * 100, 1)}%, but case-level paired sign-flip "
-                f"one-sided p={pcc_all['sign_flip']['p_positive']} >= {alpha} across n={pcc_all['n_cases']} cases "
-                f"(improved={pcc_all['improved']}, regressed={pcc_all['regressed']}); savings may be driven by outliers."
+                f"Mean {cost_metric} dropped {round(raw_all['mean_reduction_pct'] * 100, 1)}%, but scale-invariant case-level sign-flip "
+                f"one-sided p={raw_all['sign_flip']['p_positive']} (median change {round(-(raw_all['median_reduction_pct'] or 0.0) * 100, 1):+.1f}%) "
+                f"across n={pcc_all['n_cases']} cases (improved={pcc_all['improved']}, regressed={pcc_all['regressed']}); savings may be driven by outliers."
             )
         if (
-            pcc_dev.get("n_cases", 0) > 0
-            and pcc_ho.get("n_cases", 0) > 0
-            and pcc_dev.get("mean_reduction_pct") is not None
-            and pcc_ho.get("mean_reduction_pct") is not None
-            and (pcc_dev["mean_reduction_pct"] - pcc_ho["mean_reduction_pct"]) >= 0.15
+            raw_dev["n_cases"] > 0
+            and raw_ho["n_cases"] > 0
+            and raw_dev["mean_reduction_pct"] is not None
+            and raw_ho["mean_reduction_pct"] is not None
+            and (raw_dev["mean_reduction_pct"] - raw_ho["mean_reduction_pct"]) >= 0.15
         ):
             presumption_warnings.append(
-                f"Dev {cost_metric} reduction ({round(pcc_dev['mean_reduction_pct'] * 100, 1)}%) exceeds held-out "
-                f"({round(pcc_ho['mean_reduction_pct'] * 100, 1)}%) by >= 15 pts; inspect for dev cost overfitting."
+                f"Dev {cost_metric} reduction ({round(raw_dev['mean_reduction_pct'] * 100, 1)}%) exceeds held-out "
+                f"({round(raw_ho['mean_reduction_pct'] * 100, 1)}%) by >= 15 pts; inspect for dev cost overfitting."
             )
 
     output = {
