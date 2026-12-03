@@ -99,6 +99,7 @@ When inactive, it exits `1` and prints the `/statusline <command>` line to run i
 | Skill activation | `home`, `work`, `managing-skill-activation` | Switch session profiles and manage defaults or overrides |
 | Repository safety | `auditing-a-repo-for-private-data`, `checking-branch-base-before-a-pr`, `finding-what-a-change-made-false` | Catch private data, branch-base mistakes, and documentation drift |
 | Workflow evidence | `auditing-workflow-rules-against-behavior`, `counting-stopped-promises`, `deciding-the-prompt-cache-ttl`, `finding-friction-in-recent-sessions`, `scouting-tools-for-open-frictions` | Measure recurring friction before changing rules or tools |
+| Global guidance | `tuning-global-guidance` | Audit bloated global instruction files and side-channel hooks, run calibrated isolated A/B benchmarks, and cut over reversibly |
 | Agent contracts | `auditing-agent-contracts` | Diagnose dispatch scope, missing inputs, unusable results, and parent rework before adding agent roles |
 | Improvement follow-up | `reviewing-improvement-effects` | Bind a reversible pilot to comparable evidence, quality constraints, and a keep/revise/revert or insufficient-evidence review |
 | Goals, plans and decisions | `writing-goals`, `writing-plans`, `robust-over-simple` | Bound autonomous work, plan executable dependencies and preserve expandable design seams |

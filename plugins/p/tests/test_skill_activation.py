@@ -85,6 +85,7 @@ class ActivationPolicyTests(unittest.TestCase):
                 "investigating-and-improving",
                 "reviewing-improvement-effects",
                 "scouting-tools-for-open-frictions",
+                "tuning-global-guidance",
             },
         )
 
@@ -592,6 +593,7 @@ class ActivationInstrumentationTests(unittest.TestCase):
         for component in (
             "auditing-agent-contracts",
             "scouting-tools-for-open-frictions",
+            "tuning-global-guidance",
         ):
             text = (PLUGIN_ROOT / "skills" / component / "SKILL.md").read_text("utf-8")
             self.assertIn(
