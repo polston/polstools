@@ -49,9 +49,10 @@ Before opening or merging a PR that changes agent behavior:
 - Prove the change on a blinded, leak-free multi-case benchmark (real historical
   failure pairs + audited clean negatives + a sealed, untouched `heldout` split)
   with adequate replicates and statistical scoring (`building-evals`).
-- Require a passing held-out verdict (`supported` or `precision_supported`)
-  showing measurable lift or false-positive reduction without regressing
-  guardrails (`false_positives`, `clean_specificity`, `harmful_fixes`).
+- Require a passing held-out verdict (`supported`, `precision_supported`, or
+  `efficiency_supported`) showing measurable lift, false-positive reduction, or
+  non-inferior cost reduction without regressing guardrails (`false_positives`,
+  `clean_specificity`, `harmful_fixes`).
 - Purely deterministic plumbing, packaging, bug fixes in scripts, or
   documentation edits still require unit tests and `p-validate`, and do not
   need an LLM A/B benchmark unless they alter skill prompts or judgment policy.

@@ -550,21 +550,25 @@ def _render_efficiency_svg(eff: dict, scored: dict) -> str:
 
     xm = _x(-margin)
     x0 = _x(0.0)
-    parts = [
-        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Non-inferiority lower bounds against margin">',
-        f'<rect x="{pad_l}" y="{pad_t}" width="{max(1.0, xm - pad_l):.1f}" height="78" fill="#4c0519" opacity="0.45"/>',
-        f'<line x1="{xm:.1f}" y1="{pad_t}" x2="{xm:.1f}" y2="{pad_t + 82}" stroke="#f43f5e" stroke-width="1.8" stroke-dasharray="4 3"/>',
-        f'<line x1="{x0:.1f}" y1="{pad_t}" x2="{x0:.1f}" y2="{pad_t + 82}" stroke="#475569" stroke-dasharray="3 3"/>',
-        f'<text x="{xm:.1f}" y="17" text-anchor="middle" fill="#fda4af" font-size="9.5">Non-inferiority cutoff (-{margin * 100:.1f} pts)</text>',
-        f'<text x="{x0:.1f}" y="17" text-anchor="middle" fill="#94a3b8" font-size="9.5">0 pts (parity)</text>',
-    ]
+    tango = eff.get("tango_paired")
     rows = [("All Cases", all_lo, all_d, eff["non_inferior_all"])]
     if ho_lo is not None and ho_d is not None:
         rows.append(("Unseen / Held-out", float(ho_lo), float(ho_d), eff["non_inferior_heldout"]))
+    if tango is not None:
+        rows.append((f"Tango Paired (p={tango['p_noninferiority']:.3f})", float(tango["one_sided_lower"]), float(tango["obs_delta"]), bool(tango["non_inferior"])))
+    h = 105 + len(rows) * 34
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Non-inferiority lower bounds against margin">',
+        f'<rect x="{pad_l}" y="{pad_t}" width="{max(1.0, xm - pad_l):.1f}" height="{len(rows) * 34 + 8}" fill="#4c0519" opacity="0.45"/>',
+        f'<line x1="{xm:.1f}" y1="{pad_t}" x2="{xm:.1f}" y2="{pad_t + len(rows) * 34 + 12}" stroke="#f43f5e" stroke-width="1.8" stroke-dasharray="4 3"/>',
+        f'<line x1="{x0:.1f}" y1="{pad_t}" x2="{x0:.1f}" y2="{pad_t + len(rows) * 34 + 12}" stroke="#475569" stroke-dasharray="3 3"/>',
+        f'<text x="{xm:.1f}" y="17" text-anchor="middle" fill="#fda4af" font-size="9.5">Non-inferiority cutoff (-{margin * 100:.1f} pts)</text>',
+        f'<text x="{x0:.1f}" y="17" text-anchor="middle" fill="#94a3b8" font-size="9.5">0 pts (parity)</text>',
+    ]
     for i, (lbl, bound, pt, ok) in enumerate(rows):
-        y = pad_t + 22 + i * 36
+        y = pad_t + 20 + i * 34
         col = "#34d399" if ok else "#f43f5e"
-        parts.append(f'<text x="{pad_l - 8}" y="{y + 4}" text-anchor="end" fill="#e2e8f0" font-size="11">{_esc(lbl)}</text>')
+        parts.append(f'<text x="{pad_l - 8}" y="{y + 4}" text-anchor="end" fill="#e2e8f0" font-size="10.5">{_esc(lbl)}</text>')
         parts.append(f'<line x1="{_x(bound):.1f}" y1="{y}" x2="{_x(pt):.1f}" y2="{y}" stroke="{col}" stroke-width="3"/>')
         parts.append(f'<circle cx="{_x(bound):.1f}" cy="{y}" r="4" fill="{col}"/>')
         parts.append(f'<circle cx="{_x(pt):.1f}" cy="{y}" r="5.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"/>')
@@ -573,11 +577,13 @@ def _render_efficiency_svg(eff: dict, scored: dict) -> str:
     ca, cb, cr = eff.get("arm_a_cost"), eff.get("arm_b_cost"), eff.get("cost_reduction_pct")
     if ca is not None and cb is not None and cr is not None:
         unit = f" {eff['cost_unit']}" if eff.get("cost_unit") else ""
+        pct_fill = "#34d399" if eff["cost_reduction_met"] else "#f59e0b"
         parts.append(
             f'<text x="{pad_l}" y="{h - 14}" fill="#cbd5e1" font-size="11">'
-            f'Cost ({_esc(eff.get("cost_metric", "cost"))}): <strong>{ca:g}{_esc(unit)}</strong> &rarr; '
-            f'<strong style="color:#34d399;">{cb:g}{_esc(unit)}</strong> '
-            f'(<strong style="color:{"#34d399" if eff["cost_reduction_met"] else "#f59e0b"};">{-cr * 100:+.1f}%</strong>; '
+            f'Cost ({_esc(eff.get("cost_metric", "cost"))}): '
+            f'<tspan font-weight="700" fill="#e2e8f0">{ca:g}{_esc(unit)}</tspan> &rarr; '
+            f'<tspan font-weight="700" fill="#34d399">{cb:g}{_esc(unit)}</tspan> '
+            f'(<tspan font-weight="700" fill="{pct_fill}">{-cr * 100:+.1f}%</tspan>; '
             f'target &le; -{eff["min_cost_reduction"] * 100:.0f}%)</text>'
         )
     parts.append("</svg>")

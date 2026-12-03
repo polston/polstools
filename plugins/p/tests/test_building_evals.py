@@ -811,8 +811,94 @@ class BuildingEvalsTests(unittest.TestCase):
             )
             self.assertEqual(0, r_seq.returncode, r_seq.stderr)
             seq_out = json.loads(r_seq.stdout)
-            self.assertEqual("stop_supported", seq_out["recommended_action"])
+            self.assertIn("stop_supported", seq_out["recommended_action"])
             self.assertIsNotNone(seq_out["e_process"]["first_stop_step"])
+
+    def test_step1_adequacy_review_regressions(self):
+        # 1. Failing tango_paired blocks efficiency_supported even when pooled Newcombe passes
+        defects = [
+            {"case": f"d{i}", "defect": "o", "split": "dev", "arm_a_hits": 10, "arm_a_trials": 20, "arm_b_hits": 10, "arm_b_trials": 20}
+            for i in range(4)
+        ] + [
+            {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 10, "arm_a_trials": 20, "arm_b_hits": 10, "arm_b_trials": 20}
+            for i in range(8)
+        ]
+        discordant_data = {
+            "defects": defects,
+            "cost": {"arm_a_cost": 5.0, "arm_b_cost": 3.0, "metric": "agents", "unit": "agents/case"},
+            "paired_counts": {"n11": 10, "n10": 110, "n01": 110, "n00": 10},
+        }
+        sc_tango = self.bench.score_ab(discordant_data, min_replicates=6, non_inferiority_margin=0.095)
+        self.assertFalse(sc_tango["efficiency"]["tango_paired"]["non_inferior"])
+        self.assertFalse(sc_tango["efficiency"]["non_inferior_all"])
+        self.assertNotEqual("efficiency_supported", sc_tango["verdict"])
+
+        # 2. SVG contains <tspan> (never HTML <strong> inside <svg>) and renders Tango row
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            res_p = tdir / "disc.json"
+            out_p = tdir / "disc.html"
+            res_p.write_text(json.dumps(discordant_data), encoding="utf-8")
+            r_rep = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "report", "--results", str(res_p), "--non-inferiority-margin", "0.095", "--out", str(out_p)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_rep.returncode, r_rep.stderr)
+            html_out = out_p.read_text(encoding="utf-8")
+            self.assertIn("Tango Paired (p=", html_out)
+            self.assertIn("<tspan font-weight=\"700\"", html_out)
+            # Ensure no <strong> appears inside any <svg>...</svg> block
+            import re as _re
+            for svg_block in _re.findall(r"<svg\b.*?</svg>", html_out, flags=_re.S):
+                self.assertNotIn("<strong", svg_block)
+
+        # 3. sequential_check refuses stop_supported when guardrails regress (returns stop_regression, exit 1)
+        bad_guard = {
+            "defects": [
+                {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 4, "arm_b_hits": 3, "arm_b_trials": 4}
+                for i in range(25)
+            ],
+            "guardrails": {"arm_a_false_positives": 0, "arm_b_false_positives": 20},
+        }
+        seq_gr = self.bench.sequential_check(bad_guard, split="heldout")
+        self.assertEqual("stop_regression", seq_gr["recommended_action"])
+        self.assertTrue(seq_gr["guardrail_issues"])
+
+        # 4. sequential_check does NOT latch stop_supported when early dev cases reverse on heldout
+        reversed_batch = {
+            "defects": [
+                {"case": f"d{i}", "defect": "o", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6}
+                for i in range(9)
+            ] + [
+                {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 6, "arm_a_trials": 6, "arm_b_hits": 0, "arm_b_trials": 6}
+                for i in range(9)
+            ]
+        }
+        seq_rev = self.bench.sequential_check(reversed_batch, split="all")
+        self.assertNotEqual("stop_supported", seq_rev["recommended_action"])
+        self.assertEqual("continue", seq_rev["e_process"]["stop_decision"])
+
+        # 5. Single-case presumption warning honors custom alpha (both alpha=0.01 and alpha=0.10)
+        custom_alpha_data = {
+            "defects": [
+                {"case": "d1", "defect": "a", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
+                {"case": "h1", "defect": "b", "split": "heldout", "arm_a_hits": 5, "arm_a_trials": 10, "arm_b_hits": 6, "arm_b_trials": 10},
+            ]
+        }
+        sc_a01 = self.bench.score_ab(custom_alpha_data, min_replicates=6, alpha=0.01)
+        self.assertLess(sc_a01["splits"]["all"]["pooled_fisher_p"], 0.01)
+        self.assertTrue(any("Pooled Fisher" in w for w in sc_a01["presumption_warnings"]))
+        # At alpha=0.10 with p_all in (0.05, 0.10), warning must also fire
+        alpha10_data = {
+            "defects": [
+                {"case": "d1", "defect": "a", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 7, "arm_b_trials": 10},
+                {"case": "h1", "defect": "b", "split": "heldout", "arm_a_hits": 5, "arm_a_trials": 10, "arm_b_hits": 6, "arm_b_trials": 10},
+            ]
+        }
+        sc_a10 = self.bench.score_ab(alpha10_data, min_replicates=6, alpha=0.10)
+        self.assertGreater(sc_a10["splits"]["all"]["pooled_fisher_p"], 0.05)
+        self.assertLess(sc_a10["splits"]["all"]["pooled_fisher_p"], 0.10)
+        self.assertTrue(any("Pooled Fisher" in w for w in sc_a10["presumption_warnings"]))
 
 
 if __name__ == "__main__":

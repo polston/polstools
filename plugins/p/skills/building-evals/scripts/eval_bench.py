@@ -735,6 +735,15 @@ def anytime_e_process(
     anytime_p_neg = min(1.0, math.exp(-max_log_neg))
     anytime_p_two = min(1.0, 2.0 * min(anytime_p_pos, anytime_p_neg))
 
+    # Current cumulative decision is permutation-invariant and cannot fail open if later
+    # cases in the same batch reverse an earlier prefix crossing.
+    if final_log_neg >= log_thresh_two:
+        current_decision = "stop_regression"
+    elif final_log_pos >= log_thresh_two:
+        current_decision = "stop_supported"
+    else:
+        current_decision = "continue"
+
     return {
         "n_steps": len(cleaned),
         "null_mean": null_mean,
@@ -748,8 +757,9 @@ def anytime_e_process(
         "anytime_p_pos": round(anytime_p_pos, 6),
         "anytime_p_neg": round(anytime_p_neg, 6),
         "anytime_p_two_sided": round(anytime_p_two, 6),
-        "stop_decision": stop_decision,
+        "stop_decision": current_decision,
         "first_stop_step": first_stop_step,
+        "first_stop_decision": stop_decision if first_stop_step is not None else None,
         "trajectory": trajectory,
         "method": "mixture_betting_e_process",
     }
@@ -1320,6 +1330,21 @@ def score_ab(
             and ho_nc is not None
             and ho_nc["one_sided_lower"] >= -non_inferiority_margin - 1e-12
         )
+        tango_res = None
+        paired_raw = results.get("paired_counts")
+        if paired_raw is not None:
+            if not isinstance(paired_raw, dict):
+                raise ValueError("results.paired_counts must be an object")
+            tango_res = tango_paired_noninferiority(
+                paired_raw.get("n11"),
+                paired_raw.get("n10"),
+                paired_raw.get("n01"),
+                paired_raw.get("n00"),
+                margin=non_inferiority_margin,
+                alpha=alpha,
+            )
+            if not tango_res["non_inferior"]:
+                non_inferior_all = False
         cost_met = cost_reduction_pct is not None and cost_reduction_pct >= min_cost_reduction - 1e-12
         efficiency_win = non_inferior_all and non_inferior_ho and cost_met
 
@@ -1341,18 +1366,8 @@ def score_ab(
             "non_inferior_heldout": non_inferior_ho,
             "cost_reduction_met": cost_met,
         }
-        paired_raw = results.get("paired_counts")
-        if paired_raw is not None:
-            if not isinstance(paired_raw, dict):
-                raise ValueError("results.paired_counts must be an object")
-            efficiency_stats["tango_paired"] = tango_paired_noninferiority(
-                paired_raw.get("n11"),
-                paired_raw.get("n10"),
-                paired_raw.get("n01"),
-                paired_raw.get("n00"),
-                margin=non_inferiority_margin,
-                alpha=alpha,
-            )
+        if tango_res is not None:
+            efficiency_stats["tango_paired"] = tango_res
 
     if underpowered:
         verdict = "underpowered"
@@ -1409,7 +1424,7 @@ def score_ab(
 
     presumption_warnings: list[str] = []
     case_sf_all = splits["all"]["case_level_sign_flip"]
-    if p_all < 0.05 and case_sf_all["p_two_sided"] >= 0.05:
+    if p_all < alpha and case_sf_all["p_two_sided"] >= alpha:
         presumption_warnings.append(
             f"Pooled Fisher p={p_all} assumes independent trials across replicates, but case-level paired sign-flip "
             f"p={case_sf_all['p_two_sided']} across n={case_sf_all['n_units']} cases (mean delta={case_sf_all['mean_diff']}); "
@@ -1507,16 +1522,38 @@ def sequential_check(
     sp = scored["splits"][split]
     diffs = [item["mean_delta"] for item in sp.get("per_case_deltas", [])]
     e_proc = anytime_e_process(diffs, null_mean=-margin, alpha=alpha)
-    return {
+    guardrail_issues = list(scored["guardrails"]["issues"])
+    ho_split = scored["splits"]["heldout"]
+    has_ho = ho_split.get("n_defects", 0) > 0
+    ho_regressed = has_ho and ho_split["delta"] < -margin - 1e-12
+
+    action = e_proc["stop_decision"]
+    stop_reason = None
+    if guardrail_issues:
+        action = "stop_regression"
+        stop_reason = "guardrail regression: " + "; ".join(guardrail_issues)
+    elif action == "stop_supported" and split == "all":
+        if not has_ho:
+            action = "continue"
+            stop_reason = "no heldout split present; refusing stop_supported on dev-only data"
+        elif ho_regressed:
+            action = "stop_regression"
+            stop_reason = f"heldout regressed (delta={ho_split['delta']} < -{margin})"
+
+    out = {
         "schema_version": 1,
         "split": split,
         "margin": margin,
         "null_mean": -margin,
         "alpha": alpha,
         "n_cases": len(diffs),
-        "recommended_action": e_proc["stop_decision"],
+        "recommended_action": action,
+        "guardrail_issues": guardrail_issues,
         "e_process": e_proc,
     }
+    if stop_reason is not None:
+        out["reason"] = stop_reason
+    return out
 
 
 def _parser() -> argparse.ArgumentParser:
