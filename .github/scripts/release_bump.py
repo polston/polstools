@@ -15,6 +15,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -34,7 +35,14 @@ PRIMARY_MANIFEST = "plugins/p/.claude-plugin/plugin.json"
 CHANGELOG_PATH = "CHANGELOG.md"
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 CONVENTIONAL_RE = re.compile(
-    r"^(?P<type>[a-zA-Z]+)(?:\([^)]+\))?(?P<bang>!)?:\s*(?P<desc>.+)$"
+    r"^(?P<type>[a-zA-Z]+)(?:\((?P<scope>[^)]+)\))?(?P<bang>!)?:\s*(?P<desc>.+)$"
+)
+CHANGELOG_SECTIONS = (
+    ("breaking", "Breaking Changes"),
+    ("feat", "Features"),
+    ("fix", "Bug Fixes"),
+    ("docs", "Documentation"),
+    ("other", "Other Changes"),
 )
 BREAKING_FOOTER_RE = re.compile(r"(?m)^BREAKING[ -]CHANGE:")
 TRAILING_P_TAG_RE = re.compile(
@@ -203,10 +211,40 @@ def next_version(current: str, bump: str) -> str:
     raise ReleaseBumpError(f"unsupported bump kind: {bump!r}")
 
 
+def commit_date_utc(repo: Path, rev: str) -> str:
+    raw = run_git(repo, "show", "-s", "--format=%ct", rev).strip()
+    try:
+        epoch = int(raw)
+    except ValueError as exc:
+        raise ReleaseBumpError(f"invalid commit timestamp for {rev}: {raw!r}") from exc
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def format_changelog_entry(commit: dict[str, str]) -> tuple[str, str]:
+    subject = TRAILING_P_TAG_RE.sub("", commit["subject"]).strip()
+    subject = re.sub(r"\s{2,}", " ", subject)
+    body = commit.get("body", "")
+    match = CONVENTIONAL_RE.match(subject)
+    if match:
+        commit_type = match.group("type").lower()
+        scope = (match.group("scope") or "").strip()
+        desc = match.group("desc").strip()
+        is_breaking = bool(match.group("bang") or BREAKING_FOOTER_RE.search(body))
+        if is_breaking:
+            bucket = "breaking"
+        elif commit_type in ("feat", "fix", "docs"):
+            bucket = commit_type
+        else:
+            bucket = "other"
+        bullet = f"- **{scope}**: {desc}" if scope else f"- {desc}"
+        return bucket, bullet
+    bucket = "breaking" if BREAKING_FOOTER_RE.search(body) else "other"
+    return bucket, f"- {subject}"
+
+
 def format_changelog_bullet(subject: str) -> str:
-    cleaned = TRAILING_P_TAG_RE.sub("", subject).strip()
-    cleaned = re.sub(r"\s{2,}", " ", cleaned)
-    return f"- {cleaned}"
+    _, bullet = format_changelog_entry({"subject": subject, "body": ""})
+    return bullet
 
 
 def update_manifest_text(rel_path: str, text: str, current: str, target: str) -> str:
@@ -225,20 +263,33 @@ def update_manifest_text(rel_path: str, text: str, current: str, target: str) ->
     return updated
 
 
-def update_changelog_text(text: str, target: str, subjects: list[str]) -> str:
+def update_changelog_text(
+    text: str,
+    target: str,
+    commits: list[dict[str, str] | str],
+    release_date: str | None = None,
+) -> str:
     duplicate_re = re.compile(r"(?m)^## \[?" + re.escape(target) + r"\]?(?:\s|$)")
     if duplicate_re.search(text):
         raise ReleaseBumpError(f"CHANGELOG.md already contains heading for {target}")
-    bullets: list[str] = []
-    seen: set[str] = set()
-    for subject in subjects:
-        bullet = format_changelog_bullet(subject)
-        if bullet not in seen:
-            seen.add(bullet)
-            bullets.append(bullet)
-    if not bullets:
-        bullets = [f"- Release {target}."]
-    section = f"## [{target}]\n\n" + "\n".join(bullets) + "\n\n"
+    grouped: dict[str, list[str]] = {key: [] for key, _ in CHANGELOG_SECTIONS}
+    seen: dict[str, set[str]] = {key: set() for key, _ in CHANGELOG_SECTIONS}
+    for item in commits:
+        entry = item if isinstance(item, dict) else {"subject": item, "body": ""}
+        bucket, bullet = format_changelog_entry(entry)
+        if bullet not in seen[bucket]:
+            seen[bucket].add(bullet)
+            grouped[bucket].append(bullet)
+
+    heading = f"## [{target}] ({release_date})" if release_date else f"## [{target}]"
+    blocks: list[str] = []
+    for key, title in CHANGELOG_SECTIONS:
+        if grouped[key]:
+            blocks.append(f"### {title}\n\n" + "\n".join(grouped[key]))
+    if blocks:
+        section = heading + "\n\n" + "\n\n".join(blocks) + "\n\n"
+    else:
+        section = f"{heading}\n\n- Release {target}.\n\n"
     first_heading = re.search(r"(?m)^## \[", text)
     if first_heading:
         pos = first_heading.start()
@@ -300,14 +351,14 @@ def compute_bump(repo: Path, base: str, head: str, bump_mode: str) -> tuple[dict
     if bump_mode != "auto":
         chosen_bump = bump_mode
         bumped = True
-        subjects = [c["subject"] for c in releasable] or [
-            c["subject"] for c in all_commits if not c["subject"].lower().startswith("chore(release):")
+        included = releasable or [
+            c for c in all_commits if not c["subject"].lower().startswith("chore(release):")
         ]
     else:
         if not releasable or not range_plugin_paths or not effective_plugin_paths:
             chosen_bump = "none"
             bumped = False
-            subjects = []
+            included = []
         else:
             tests_only = all(path.startswith("plugins/p/tests/") for path in effective_plugin_paths)
             chosen_bump = "none"
@@ -316,8 +367,10 @@ def compute_bump(repo: Path, base: str, head: str, bump_mode: str) -> tuple[dict
                 if BUMP_RANK[candidate] > BUMP_RANK[chosen_bump]:
                     chosen_bump = candidate
             bumped = chosen_bump != "none"
-            subjects = [c["subject"] for c in releasable]
+            included = releasable if bumped else []
 
+    subjects = [c["subject"] for c in included]
+    release_date = commit_date_utc(repo, head_sha) if bumped else None
     target_version = next_version(current, chosen_bump) if bumped else None
     result = {
         "bumped": bumped,
@@ -326,7 +379,9 @@ def compute_bump(repo: Path, base: str, head: str, bump_mode: str) -> tuple[dict
         "current_version": current,
         "new_version": target_version,
         "bump": chosen_bump,
+        "release_date": release_date,
         "commits": subjects,
+        "commit_entries": included,
         "changed_plugin_paths": effective_plugin_paths,
     }
     return result, raw_manifests
@@ -347,7 +402,13 @@ def apply_bump(repo: Path, result: dict, raw_manifests: dict[str, str]) -> None:
         rel_path: update_manifest_text(rel_path, raw_manifests[rel_path], current, target)
         for rel_path in MANIFEST_PATHS
     }
-    updated_changelog = update_changelog_text(changelog_text, target, result["commits"])
+    entries = result.get("commit_entries") or result["commits"]
+    updated_changelog = update_changelog_text(
+        changelog_text,
+        target,
+        entries,
+        release_date=result.get("release_date"),
+    )
 
     for rel_path, content in updated_manifests.items():
         atomic_write_text(repo / rel_path, content)

@@ -209,14 +209,13 @@ SIGNAL_POPULATION = {
 # population to divide it by.
 #
 # Every one was re-earned by counting the corpus, not carried over from an
-# earlier attempt whose categories a recount disproved. The measurement and the
-# checks each category had to pass are in
-# docs/plans/2026-08-20-plan-subagent-lens-rebuild.md.
+# earlier attempt whose categories a recount disproved; see
+# docs/adr/0005-cross-harness-measurement-invariants.md.
 SUBAGENT_COUNTERS = list(SIGNAL_POPULATION)
 
-# No "abandoned session" counter, deliberately. See the metric-definitions
-# section of docs/plans/2026-08-12-retro-design.md for the measurement that
-# ruled it out.
+# No "abandoned session" counter, deliberately. See
+# docs/adr/0005-cross-harness-measurement-invariants.md for the measurement
+# that ruled it out.
 
 # --- Labelling -------------------------------------------------------------
 # The sample the thresholds above are argued from. 150 a side is enough to
@@ -2616,7 +2615,7 @@ def cmd_effect(args):
         return EXIT_CANNOT_RUN
 
     if args.harness == "antigravity":
-        # Recorded in docs/plans/2026-09-24-antigravity-history-ingestion.md:
+        # Recorded in docs/adr/0005-cross-harness-measurement-invariants.md:
         # the export provides no authoritative parent/main classification, so
         # there is no main-session cohort to compare on either side.
         print("cannot compare: antigravity exports do not say whether a session "

@@ -17,8 +17,8 @@ CONTRACT_PATH = SKILL_ROOT / "contract-v1.json"
 HELPER_PATH = SKILL_ROOT / "scripts" / "adequacy_review.py"
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "adequacy-review-v1.json"
 VALIDATOR_PATH = PLUGIN_ROOT / "bin" / "p_validate.py"
-SEALED_SPEC_PATH = (
-    REPO_ROOT / "docs" / "plans" / "2026-08-25-portable-adequacy-review-spec.md"
+ADR_PATH = (
+    REPO_ROOT / "docs" / "adr" / "0004-portable-blinded-adequacy-review.md"
 )
 
 
@@ -132,13 +132,13 @@ class AdequacyReviewContractTests(unittest.TestCase):
     def test_legacy_claude_only_workflow_is_removed(self):
         self.assertFalse((PLUGIN_ROOT / "workflows" / "adequacy-review.js").exists())
 
-    def test_sealed_spec_contains_requirements_without_review_history(self):
-        spec = SEALED_SPEC_PATH.read_text(encoding="utf-8")
-        self.assertIn("## Requirements", spec)
-        self.assertIn("## Acceptance evidence", spec)
-        self.assertIn("## Protected scope", spec)
+    def test_adequacy_review_adr_contains_decision_without_review_history(self):
+        adr = ADR_PATH.read_text(encoding="utf-8")
+        self.assertIn("## Context", adr)
+        self.assertIn("## Decision", adr)
+        self.assertIn("## Consequences", adr)
         for leaked_history in ("Progress log", "Codex review", "review-fix", "commit `"):
-            self.assertNotIn(leaked_history, spec)
+            self.assertNotIn(leaked_history, adr)
 
 
 class AdequacyReviewParityTests(unittest.TestCase):
