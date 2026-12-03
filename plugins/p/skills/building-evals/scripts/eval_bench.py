@@ -28,6 +28,8 @@ CODE_EXTS = frozenset({".py", ".sh", ".ps1", ".js", ".ts", ".tsx", ".go", ".rs",
 
 DEFAULT_MIN_REPLICATES = 6
 DEFAULT_CEILING_MAX_WEAK_RECALL = 0.85
+DEFAULT_MIN_COST_REDUCTION = 0.15
+DEFAULT_E_LAMBDAS = (0.05, 0.15, 0.30, 0.50, 0.75)
 
 
 def _git(*args: str, cwd: Path) -> str:
@@ -480,12 +482,8 @@ def plan_replicates(
     return out
 
 
-def wilson_ci(hits: int, total: int, z: float = 1.959964) -> tuple[float, float]:
-    """Wilson score 95% confidence interval for a binomial proportion."""
-    _require_nonneg_int(hits, "hits")
-    _require_nonneg_int(total, "total")
-    if hits > total:
-        raise ValueError("hits cannot exceed total")
+def _wilson_bounds(hits: int, total: int, z: float) -> tuple[float, float]:
+    """Unrounded Wilson score interval bounds for a binomial proportion."""
     if total == 0:
         return (0.0, 1.0)
     p = hits / total
@@ -493,7 +491,268 @@ def wilson_ci(hits: int, total: int, z: float = 1.959964) -> tuple[float, float]
     denom = 1.0 + z2 / total
     center = (p + z2 / (2.0 * total)) / denom
     margin = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)) / denom
-    return (round(max(0.0, center - margin), 4), round(min(1.0, center + margin), 4))
+    return (max(0.0, center - margin), min(1.0, center + margin))
+
+
+def wilson_ci(hits: int, total: int, z: float = 1.959964) -> tuple[float, float]:
+    """Wilson score 95% confidence interval for a binomial proportion."""
+    _require_nonneg_int(hits, "hits")
+    _require_nonneg_int(total, "total")
+    if hits > total:
+        raise ValueError("hits cannot exceed total")
+    lo, hi = _wilson_bounds(hits, total, z)
+    return (round(lo, 4), round(hi, 4))
+
+
+def newcombe_score_ci(
+    hits_a: int,
+    total_a: int,
+    hits_b: int,
+    total_b: int,
+    *,
+    alpha: float = 0.05,
+) -> dict:
+    """Newcombe (1998) Method 10 Wilson-score CI for difference in proportions (p_B - p_A)."""
+    _require_nonneg_int(hits_a, "hits_a")
+    _require_nonneg_int(total_a, "total_a")
+    _require_nonneg_int(hits_b, "hits_b")
+    _require_nonneg_int(total_b, "total_b")
+    if total_a == 0 or total_b == 0 or hits_a > total_a or hits_b > total_b:
+        raise ValueError("invalid hits/total counts for newcombe_score_ci")
+    alpha = _require_open_unit_float(alpha, "alpha")
+
+    nd = NormalDist()
+    z_two = nd.inv_cdf(1.0 - alpha / 2.0)
+    z_one = nd.inv_cdf(1.0 - alpha)
+    pa = hits_a / total_a
+    pb = hits_b / total_b
+    delta = pb - pa
+
+    la2, ua2 = _wilson_bounds(hits_a, total_a, z_two)
+    lb2, ub2 = _wilson_bounds(hits_b, total_b, z_two)
+    ci_lo = max(-1.0, delta - math.sqrt((pb - lb2) ** 2 + (ua2 - pa) ** 2))
+    ci_hi = min(1.0, delta + math.sqrt((ub2 - pb) ** 2 + (pa - la2) ** 2))
+
+    _, ua1 = _wilson_bounds(hits_a, total_a, z_one)
+    lb1, _ = _wilson_bounds(hits_b, total_b, z_one)
+    one_sided_lo = max(-1.0, delta - math.sqrt((pb - lb1) ** 2 + (ua1 - pa) ** 2))
+
+    return {
+        "delta": round(delta, 4),
+        "ci_lower": round(ci_lo, 4),
+        "ci_upper": round(ci_hi, 4),
+        "one_sided_lower": round(one_sided_lo, 4),
+        "alpha": alpha,
+        "method": "newcombe_wilson_score",
+    }
+
+
+def _tango_score_z(n11: int, n10: int, n01: int, n00: int, delta0: float) -> float:
+    """Tango (1998) exact paired score statistic for H0: p_B - p_A = delta0."""
+    n = n11 + n10 + n01 + n00
+    a = 2.0 * n
+    b = delta0 * (2.0 * n + n10 - n01) - (n10 + n01)
+    c = -n10 * delta0 * (1.0 - delta0)
+    disc = max(0.0, b * b - 4.0 * a * c)
+    q = (-b + math.sqrt(disc)) / (2.0 * a)
+    var_term = 2.0 * q + delta0 * (1.0 - delta0)
+    numer = (n01 - n10) - n * delta0
+    if var_term <= 0.0:
+        if abs(numer) <= 1e-12:
+            return 0.0
+        return math.copysign(float("inf"), numer)
+    return numer / math.sqrt(n * var_term)
+
+
+def tango_paired_noninferiority(
+    n11: int,
+    n10: int,
+    n01: int,
+    n00: int,
+    *,
+    margin: float = 0.05,
+    alpha: float = 0.05,
+) -> dict:
+    """Tango (1998) paired binary non-inferiority score test & inverted score CI (H0: p_B - p_A <= -margin)."""
+    for label, val in (("n11", n11), ("n10", n10), ("n01", n01), ("n00", n00)):
+        _require_nonneg_int(val, label)
+    n = n11 + n10 + n01 + n00
+    if n == 0:
+        raise ValueError("total paired count N must be positive")
+    margin = _require_open_unit_float(margin, "margin")
+    alpha = _require_open_unit_float(alpha, "alpha")
+
+    nd = NormalDist()
+    z_stat = _tango_score_z(n11, n10, n01, n00, -margin)
+    if math.isinf(z_stat):
+        p_noninf = 0.0 if z_stat > 0 else 1.0
+    else:
+        p_noninf = 1.0 - nd.cdf(z_stat)
+
+    # Invert Tango score equation via monotone bisection for exact score CI bounds
+    def _invert_bound(z_target: float) -> float:
+        lo, hi = -1.0 + 1e-12, 1.0 - 1e-12
+        for _ in range(64):
+            mid = 0.5 * (lo + hi)
+            if _tango_score_z(n11, n10, n01, n00, mid) > z_target:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
+    z_two = nd.inv_cdf(1.0 - alpha / 2.0)
+    z_one = nd.inv_cdf(1.0 - alpha)
+    ci_lo = _invert_bound(z_two)
+    ci_hi = _invert_bound(-z_two)
+    one_sided_lo = _invert_bound(z_one)
+    obs_delta = (n01 - n10) / n
+
+    return {
+        "n_pairs": n,
+        "obs_delta": round(obs_delta, 4),
+        "margin": margin,
+        "alpha": alpha,
+        "z_stat": round(z_stat, 4) if math.isfinite(z_stat) else None,
+        "p_noninferiority": round(min(1.0, max(0.0, p_noninf)), 6),
+        "non_inferior": p_noninf < alpha,
+        "one_sided_lower": round(one_sided_lo, 4),
+        "ci_lower": round(ci_lo, 4),
+        "ci_upper": round(ci_hi, 4),
+        "method": "tango_paired_score",
+    }
+
+
+def _log_mean_exp(vals: list[float]) -> float:
+    m = max(vals)
+    return m + math.log(sum(math.exp(v - m) for v in vals) / len(vals))
+
+
+def anytime_e_process(
+    diffs: list[float],
+    *,
+    null_mean: float = 0.0,
+    alpha: float = 0.05,
+    lambdas: tuple[float, ...] = DEFAULT_E_LAMBDAS,
+) -> dict:
+    """Anytime-valid fixed-grid mixture betting e-process (Ville's inequality, finite-sample exact).
+
+    Tests H0+: E[d_t] <= null_mean (positive evidence E+) and H0-: E[d_t] >= null_mean (harm E-)
+    simultaneously for paired case-level differences d_t in [-1, 1]. Uses log-space updates for
+    numerical stability and two-sided Bonferroni stopping threshold (2 / alpha) so peeking after
+    every single case preserves Type I error <= alpha.
+    """
+    if not isinstance(diffs, list):
+        raise ValueError("diffs must be a list of numbers")
+    if isinstance(null_mean, bool) or not isinstance(null_mean, (int, float)) or not math.isfinite(null_mean):
+        raise ValueError("null_mean must be a finite number in (-1, 1)")
+    null_mean = float(null_mean)
+    if not (-1.0 < null_mean < 1.0):
+        raise ValueError("null_mean must lie strictly in (-1, 1)")
+    alpha = _require_open_unit_float(alpha, "alpha")
+    if not lambdas:
+        raise ValueError("lambdas must be non-empty")
+    clean_lams = []
+    for lam in lambdas:
+        if isinstance(lam, bool) or not isinstance(lam, (int, float)) or not math.isfinite(lam) or not (0.0 < lam < 1.0):
+            raise ValueError("every lambda must lie strictly in (0, 1)")
+        clean_lams.append(float(lam))
+
+    cleaned: list[float] = []
+    for val in diffs:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ValueError("diffs entries must be finite numbers")
+        fv = float(val)
+        if fv < -1.0 - 1e-9 or fv > 1.0 + 1e-9:
+            raise ValueError(f"diff entry {fv} outside [-1, 1]")
+        cleaned.append(max(-1.0, min(1.0, fv)))
+
+    one_sided_thresh = 1.0 / alpha
+    two_sided_thresh = 2.0 / alpha
+    log_thresh_two = math.log(two_sided_thresh)
+
+    if not cleaned:
+        return {
+            "n_steps": 0,
+            "null_mean": null_mean,
+            "alpha": alpha,
+            "one_sided_threshold": round(one_sided_thresh, 4),
+            "two_sided_threshold": round(two_sided_thresh, 4),
+            "e_pos": 1.0,
+            "e_neg": 1.0,
+            "max_e_pos": 1.0,
+            "max_e_neg": 1.0,
+            "anytime_p_pos": 1.0,
+            "anytime_p_neg": 1.0,
+            "anytime_p_two_sided": 1.0,
+            "stop_decision": "continue",
+            "first_stop_step": None,
+            "trajectory": [],
+            "method": "mixture_betting_e_process",
+        }
+
+    log_pos = [0.0 for _ in clean_lams]
+    log_neg = [0.0 for _ in clean_lams]
+    max_log_pos = 0.0
+    max_log_neg = 0.0
+    first_stop_step: int | None = None
+    stop_decision = "continue"
+    cum_sum = 0.0
+    trajectory = []
+
+    scale_pos = 1.0 + null_mean
+    scale_neg = 1.0 - null_mean
+
+    for step, d in enumerate(cleaned, 1):
+        cum_sum += d
+        y_pos = max(-1.0, (d - null_mean) / scale_pos)
+        y_neg = max(-1.0, (null_mean - d) / scale_neg)
+        for k, lam in enumerate(clean_lams):
+            log_pos[k] += math.log(1.0 + lam * y_pos)
+            log_neg[k] += math.log(1.0 + lam * y_neg)
+        cur_log_pos = _log_mean_exp(log_pos)
+        cur_log_neg = _log_mean_exp(log_neg)
+        if cur_log_pos > max_log_pos:
+            max_log_pos = cur_log_pos
+        if cur_log_neg > max_log_neg:
+            max_log_neg = cur_log_neg
+        if first_stop_step is None:
+            if cur_log_pos >= log_thresh_two:
+                first_stop_step = step
+                stop_decision = "stop_supported"
+            elif cur_log_neg >= log_thresh_two:
+                first_stop_step = step
+                stop_decision = "stop_regression"
+        trajectory.append({
+            "step": step,
+            "e_pos": round(math.exp(min(cur_log_pos, 50.0)), 4),
+            "e_neg": round(math.exp(min(cur_log_neg, 50.0)), 4),
+            "cum_mean": round(cum_sum / step, 4),
+        })
+
+    final_log_pos = _log_mean_exp(log_pos)
+    final_log_neg = _log_mean_exp(log_neg)
+    anytime_p_pos = min(1.0, math.exp(-max_log_pos))
+    anytime_p_neg = min(1.0, math.exp(-max_log_neg))
+    anytime_p_two = min(1.0, 2.0 * min(anytime_p_pos, anytime_p_neg))
+
+    return {
+        "n_steps": len(cleaned),
+        "null_mean": null_mean,
+        "alpha": alpha,
+        "one_sided_threshold": round(one_sided_thresh, 4),
+        "two_sided_threshold": round(two_sided_thresh, 4),
+        "e_pos": round(math.exp(min(final_log_pos, 50.0)), 4),
+        "e_neg": round(math.exp(min(final_log_neg, 50.0)), 4),
+        "max_e_pos": round(math.exp(min(max_log_pos, 50.0)), 4),
+        "max_e_neg": round(math.exp(min(max_log_neg, 50.0)), 4),
+        "anytime_p_pos": round(anytime_p_pos, 6),
+        "anytime_p_neg": round(anytime_p_neg, 6),
+        "anytime_p_two_sided": round(anytime_p_two, 6),
+        "stop_decision": stop_decision,
+        "first_stop_step": first_stop_step,
+        "trajectory": trajectory,
+        "method": "mixture_betting_e_process",
+    }
 
 
 def fisher_exact_distribution(a: int, b: int, c: int, d: int, *, max_bins: int = 41) -> dict:
@@ -714,12 +973,26 @@ def score_ab(
     min_replicates: int = DEFAULT_MIN_REPLICATES,
     ensemble_draw: int | None = None,
     ensemble_mode: str = "pure",
+    non_inferiority_margin: float | None = None,
+    min_cost_reduction: float = DEFAULT_MIN_COST_REDUCTION,
+    alpha: float = 0.05,
 ) -> dict:
-    """Score multi-replicate A vs. B results with exact statistics and power enforcement."""
+    """Score multi-replicate A vs. B results with exact statistics, power, non-inferiority, and e-values."""
     if not isinstance(results, dict):
         raise ValueError("results must be a JSON object")
     if type(min_replicates) is not int or min_replicates < 1:
         raise ValueError("min_replicates must be >= 1")
+    alpha = _require_open_unit_float(alpha, "alpha")
+    if non_inferiority_margin is not None:
+        if (
+            isinstance(non_inferiority_margin, bool)
+            or not isinstance(non_inferiority_margin, (int, float))
+            or not math.isfinite(non_inferiority_margin)
+            or not (0.0 < float(non_inferiority_margin) <= 0.5)
+        ):
+            raise ValueError("non_inferiority_margin must lie in (0.0, 0.5]")
+        non_inferiority_margin = float(non_inferiority_margin)
+    min_cost_reduction = _require_open_unit_float(min_cost_reduction, "min_cost_reduction")
     defects = results.get("defects")
     if not isinstance(defects, list) or not defects:
         raise ValueError("results.defects must be a non-empty list")
@@ -731,6 +1004,33 @@ def score_ab(
         guardrails = guardrails_raw
     else:
         raise ValueError("results.guardrails must be an object")
+
+    cost_raw = results.get("cost")
+    cost_a = cost_b = cost_reduction_pct = None
+    cost_metric = "cost"
+    cost_unit = ""
+    if cost_raw is not None:
+        if not isinstance(cost_raw, dict):
+            raise ValueError("results.cost must be an object")
+        raw_ca = cost_raw.get("arm_a_cost")
+        raw_cb = cost_raw.get("arm_b_cost")
+        if (raw_ca is None) != (raw_cb is None):
+            raise ValueError("results.cost must provide both arm_a_cost and arm_b_cost")
+        if raw_ca is not None:
+            for lbl, v in (("cost.arm_a_cost", raw_ca), ("cost.arm_b_cost", raw_cb)):
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or float(v) <= 0.0:
+                    raise ValueError(f"{lbl} must be a positive finite number")
+            cost_a = float(raw_ca)
+            cost_b = float(raw_cb)
+            cost_reduction_pct = round((cost_a - cost_b) / cost_a, 4)
+        if cost_raw.get("metric") is not None:
+            if not isinstance(cost_raw["metric"], str) or not cost_raw["metric"].strip():
+                raise ValueError("cost.metric must be a non-empty string")
+            cost_metric = cost_raw["metric"].strip()
+        if cost_raw.get("unit") is not None:
+            if not isinstance(cost_raw["unit"], str):
+                raise ValueError("cost.unit must be a string")
+            cost_unit = cost_raw["unit"].strip()
 
     per_defect = []
     min_n_a = min_n_b = None
@@ -846,7 +1146,10 @@ def score_ab(
             {"case": cid, "mean_delta": round(sum(ds) / len(ds), 4)}
             for cid, ds in by_case.items()
         ]
-        case_sign_flip = paired_sign_flip_p([item["mean_delta"] for item in per_case_deltas])
+        raw_case_deltas = [sum(ds) / len(ds) for ds in by_case.values()]
+        case_sign_flip = paired_sign_flip_p(raw_case_deltas)
+        e_proc = anytime_e_process(raw_case_deltas, null_mean=0.0, alpha=alpha)
+        nc_ci = newcombe_score_ci(tot_ha, tot_na, tot_hb, tot_nb, alpha=alpha)
 
         out = {
             "n_defects": len(rows),
@@ -858,8 +1161,10 @@ def score_ab(
             "arm_a_wilson_95ci": list(wilson_ci(tot_ha, tot_na)),
             "arm_b_wilson_95ci": list(wilson_ci(tot_hb, tot_nb)),
             "delta": round(rate_b - rate_a, 4),
+            "newcombe_ci": nc_ci,
             "pooled_fisher_p": fisher_exact_two_sided(tot_ha, tot_na - tot_ha, tot_hb, tot_nb - tot_hb),
             "case_level_sign_flip": case_sign_flip,
+            "e_process": e_proc,
             "per_case_deltas": per_case_deltas,
             "improved": sum(1 for r in rows if r["direction"] == "improved"),
             "regressed": sum(1 for r in rows if r["direction"] == "regressed"),
@@ -985,13 +1290,69 @@ def score_ab(
         clean_delta is not None
         and clean_delta > 0
         and clean_fisher_p is not None
-        and clean_fisher_p < 0.05
+        and clean_fisher_p < alpha
     )
     fp_ho_sig_win = (
         fp_sf_ho is not None
         and fp_sf_ho["mean_diff"] > 0
-        and fp_sf_ho["p_two_sided"] < 0.05
+        and fp_sf_ho["p_two_sided"] < alpha
     )
+
+    efficiency_stats: dict | None = None
+    efficiency_win = False
+    if non_inferiority_margin is not None:
+        all_case_diffs = [item["mean_delta"] for item in splits["all"]["per_case_deltas"]]
+        ho_case_diffs = [item["mean_delta"] for item in splits["heldout"]["per_case_deltas"]] if has_heldout else []
+        all_shift_sf = paired_sign_flip_p([d + non_inferiority_margin for d in all_case_diffs])
+        ho_shift_sf = paired_sign_flip_p([d + non_inferiority_margin for d in ho_case_diffs]) if ho_case_diffs else None
+        all_nc = splits["all"]["newcombe_ci"]
+        ho_nc = splits["heldout"]["newcombe_ci"] if has_heldout else None
+        e_noninf = anytime_e_process(all_case_diffs, null_mean=-non_inferiority_margin, alpha=alpha)
+
+        non_inferior_all = (
+            all_delta >= -non_inferiority_margin - 1e-12
+            and all_nc["one_sided_lower"] >= -non_inferiority_margin - 1e-12
+            and all_shift_sf["p_positive"] < alpha
+        )
+        non_inferior_ho = (
+            has_heldout
+            and heldout_delta >= -non_inferiority_margin - 1e-12
+            and ho_nc is not None
+            and ho_nc["one_sided_lower"] >= -non_inferiority_margin - 1e-12
+        )
+        cost_met = cost_reduction_pct is not None and cost_reduction_pct >= min_cost_reduction - 1e-12
+        efficiency_win = non_inferior_all and non_inferior_ho and cost_met
+
+        efficiency_stats = {
+            "margin": non_inferiority_margin,
+            "min_cost_reduction": min_cost_reduction,
+            "alpha": alpha,
+            "all_newcombe_one_sided_lower": all_nc["one_sided_lower"],
+            "heldout_newcombe_one_sided_lower": ho_nc["one_sided_lower"] if ho_nc else None,
+            "all_shifted_sign_flip": all_shift_sf,
+            "heldout_shifted_sign_flip": ho_shift_sf,
+            "e_process_noninferiority": e_noninf,
+            "cost_metric": cost_metric,
+            "cost_unit": cost_unit,
+            "arm_a_cost": cost_a,
+            "arm_b_cost": cost_b,
+            "cost_reduction_pct": cost_reduction_pct,
+            "non_inferior_all": non_inferior_all,
+            "non_inferior_heldout": non_inferior_ho,
+            "cost_reduction_met": cost_met,
+        }
+        paired_raw = results.get("paired_counts")
+        if paired_raw is not None:
+            if not isinstance(paired_raw, dict):
+                raise ValueError("results.paired_counts must be an object")
+            efficiency_stats["tango_paired"] = tango_paired_noninferiority(
+                paired_raw.get("n11"),
+                paired_raw.get("n10"),
+                paired_raw.get("n01"),
+                paired_raw.get("n00"),
+                margin=non_inferiority_margin,
+                alpha=alpha,
+            )
 
     if underpowered:
         verdict = "underpowered"
@@ -999,13 +1360,23 @@ def score_ab(
     elif guardrail_issues:
         verdict = "regression"
         reason = "; ".join(guardrail_issues)
-    elif all_delta < 0 or (has_heldout and heldout_delta < 0):
+    elif non_inferiority_margin is None and (all_delta < 0 or (has_heldout and heldout_delta < 0)):
         verdict = "regression"
         reason = f"recall regressed (all delta={all_delta}, heldout delta={heldout_delta})"
+    elif non_inferiority_margin is not None and (
+        all_delta < -non_inferiority_margin - 1e-12
+        or (has_heldout and heldout_delta < -non_inferiority_margin - 1e-12)
+        or (
+            (all_delta < 0 or (has_heldout and heldout_delta < 0))
+            and not (efficiency_stats and efficiency_stats["cost_reduction_met"])
+        )
+    ):
+        verdict = "regression"
+        reason = f"recall regressed beyond non-inferiority/cost criteria (all delta={all_delta}, heldout delta={heldout_delta}, margin=-{non_inferiority_margin})"
     elif not has_heldout:
         verdict = "inconclusive"
         reason = "no heldout split present; cannot rule out dev overfitting"
-    elif all_delta > 0 and heldout_delta > 0 and p_all < 0.05:
+    elif all_delta > 0 and heldout_delta > 0 and p_all < alpha:
         verdict = "supported"
         reason = f"statistically significant lift (all delta=+{all_delta}, heldout delta=+{heldout_delta}, Fisher p={p_all}) with clean guardrails"
     elif all_delta >= 0 and heldout_delta >= 0 and (clean_sig_win or fp_ho_sig_win):
@@ -1020,9 +1391,18 @@ def score_ab(
                 f"clean specificity +{round(clean_delta * 100, 1)} pts ({clean_a_ok}/{clean_a_n} -> {clean_b_ok}/{clean_b_n}, Fisher p={clean_fisher_p})"
             )
         reason = f"statistically significant precision improvement ({'; '.join(parts)}) with non-inferior recall (all delta={all_delta}, heldout delta={heldout_delta})"
+    elif efficiency_win and efficiency_stats is not None:
+        verdict = "efficiency_supported"
+        reason = (
+            f"non-inferior within -{round(non_inferiority_margin * 100, 1)} pts margin "
+            f"(all Newcombe lower={efficiency_stats['all_newcombe_one_sided_lower']}, "
+            f"heldout lower={efficiency_stats['heldout_newcombe_one_sided_lower']}, "
+            f"shifted sign-flip p={efficiency_stats['all_shifted_sign_flip']['p_positive']}) "
+            f"with -{round(efficiency_stats['cost_reduction_pct'] * 100, 1)}% {cost_metric} reduction and clean guardrails"
+        )
     elif all_delta > 0 and heldout_delta > 0 and splits["all"]["regressed"] == 0:
         verdict = "directional_positive"
-        reason = f"consistent zero-regression lift across splits (all delta=+{all_delta}, heldout delta=+{heldout_delta}, Fisher p={p_all}); more cases or replicates needed for p < 0.05"
+        reason = f"consistent zero-regression lift across splits (all delta=+{all_delta}, heldout delta=+{heldout_delta}, Fisher p={p_all}); more cases or replicates needed for p < {alpha}"
     else:
         verdict = "inconclusive"
         reason = f"no clear lift over noise (all delta={all_delta}, heldout delta={heldout_delta}, Fisher p={p_all})"
@@ -1060,6 +1440,17 @@ def score_ab(
                 f"{unobs}/{len(per_defect)} ({round(unobs / len(per_defect) * 100, 1)}%) defects lacked sufficient context in the frozen packet "
                 f"(context_sufficient=false); raw recall mixes unobservable bugs with observable ones — inspect the Observable split too."
             )
+    if (
+        efficiency_stats is not None
+        and efficiency_stats["non_inferior_heldout"]
+        and efficiency_stats["heldout_shifted_sign_flip"] is not None
+        and efficiency_stats["heldout_shifted_sign_flip"]["p_positive"] >= alpha
+    ):
+        ho_sf = efficiency_stats["heldout_shifted_sign_flip"]
+        presumption_warnings.append(
+            f"Held-out pooled Newcombe lower bound cleared -{non_inferiority_margin}, but case-level shifted sign-flip on held-out "
+            f"(n={ho_sf['n_units']} cases) is p={ho_sf['p_positive']} >= {alpha}; add independent held-out cases to confirm case-level non-inferiority."
+        )
 
     output = {
         "schema_version": 1,
@@ -1085,12 +1476,47 @@ def score_ab(
         "presumption_warnings": presumption_warnings,
         "per_defect": per_defect,
     }
+    if efficiency_stats is not None:
+        output["efficiency"] = efficiency_stats
     if by_lang:
         output["by_lang"] = by_lang
     if ensemble_draw is not None:
         output["ensemble_draw"] = ensemble_draw
         output["ensemble_mode"] = ensemble_mode
     return output
+
+
+def sequential_check(
+    results: dict,
+    *,
+    split: str = "all",
+    margin: float = 0.0,
+    alpha: float = 0.05,
+) -> dict:
+    """Anytime-valid sequential stopping check over streaming case-level A/B differences."""
+    if split not in ("all", "dev", "heldout"):
+        raise ValueError("split must be 'all', 'dev', or 'heldout'")
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(margin):
+        raise ValueError("margin must be a finite number in [0.0, 0.5]")
+    margin = float(margin)
+    if not (0.0 <= margin <= 0.5):
+        raise ValueError("margin must lie in [0.0, 0.5]")
+    alpha = _require_open_unit_float(alpha, "alpha")
+
+    scored = score_ab(results, min_replicates=1, alpha=alpha)
+    sp = scored["splits"][split]
+    diffs = [item["mean_delta"] for item in sp.get("per_case_deltas", [])]
+    e_proc = anytime_e_process(diffs, null_mean=-margin, alpha=alpha)
+    return {
+        "schema_version": 1,
+        "split": split,
+        "margin": margin,
+        "null_mean": -margin,
+        "alpha": alpha,
+        "n_cases": len(diffs),
+        "recommended_action": e_proc["stop_decision"],
+        "e_process": e_proc,
+    }
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1118,7 +1544,7 @@ def _parser() -> argparse.ArgumentParser:
     plan.add_argument("--power", type=float, default=0.80, help="Target statistical power in (0, 1) (default: 0.80)")
     plan.add_argument("--icc", type=float, default=0.0, help="Assumed intra-case correlation in [0.0, 1.0) (default: 0.0)")
 
-    score = sub.add_parser("score-ab", help="Score multi-replicate A/B eval results with CIs, Fisher p-value, case-level sign-flip, and power gate")
+    score = sub.add_parser("score-ab", help="Score multi-replicate A/B eval results with CIs, Fisher p-value, case-level sign-flip, e-values, and non-inferiority gate")
     score.add_argument("--results", type=Path, required=True)
     score.add_argument("--min-replicates", type=int, default=DEFAULT_MIN_REPLICATES)
     score.add_argument(
@@ -1132,6 +1558,24 @@ def _parser() -> argparse.ArgumentParser:
         default="pure",
         help="Ensemble comparison mode: 'pure' (draw of A vs draw of B) or 'hybrid' (draw of A vs draw/2 A + draw/2 B)",
     )
+    score.add_argument(
+        "--non-inferiority-margin",
+        type=float,
+        help="Optional non-inferiority margin in (0, 0.5] to enable efficiency_supported verdict when paired with cost reduction",
+    )
+    score.add_argument(
+        "--min-cost-reduction",
+        type=float,
+        default=DEFAULT_MIN_COST_REDUCTION,
+        help="Minimum fractional cost reduction in (0, 1) required for efficiency_supported (default: 0.15)",
+    )
+    score.add_argument("--alpha", type=float, default=0.05, help="Significance level in (0, 1) (default: 0.05)")
+
+    seq = sub.add_parser("sequential-check", help="Anytime-valid sequential e-value stopping check over streaming case-level A/B differences")
+    seq.add_argument("--results", type=Path, required=True)
+    seq.add_argument("--split", choices=("all", "dev", "heldout"), default="all")
+    seq.add_argument("--margin", type=float, default=0.0, help="Non-inferiority margin in [0.0, 0.5] (0.0 = superiority test)")
+    seq.add_argument("--alpha", type=float, default=0.05, help="Two-sided anytime Type I error bound in (0, 1)")
 
     rep = sub.add_parser("report", help="Generate a self-contained interactive HTML report explaining stats, power, and presumptions")
     rep.add_argument("--results", type=Path, required=True)
@@ -1142,6 +1586,9 @@ def _parser() -> argparse.ArgumentParser:
     rep.add_argument("--min-replicates", type=int, default=DEFAULT_MIN_REPLICATES)
     rep.add_argument("--ensemble-draw", type=int)
     rep.add_argument("--ensemble-mode", choices=("pure", "hybrid"), default="pure")
+    rep.add_argument("--non-inferiority-margin", type=float)
+    rep.add_argument("--min-cost-reduction", type=float, default=DEFAULT_MIN_COST_REDUCTION)
+    rep.add_argument("--alpha", type=float, default=0.05)
 
     return p
 
@@ -1173,6 +1620,15 @@ def main(argv=None) -> int:
                 icc=args.icc,
             )
             code = 0 if out["replicates_reachable_at_icc"] else 1
+        elif args.command == "sequential-check":
+            results = json.loads(args.results.read_text(encoding="utf-8-sig"))
+            out = sequential_check(
+                results,
+                split=args.split,
+                margin=args.margin,
+                alpha=args.alpha,
+            )
+            code = 0 if out["recommended_action"] == "stop_supported" else 1
         elif args.command == "report":
             script_dir = str(Path(__file__).resolve().parent)
             if script_dir not in sys.path:
@@ -1185,6 +1641,9 @@ def main(argv=None) -> int:
                 min_replicates=args.min_replicates,
                 ensemble_draw=args.ensemble_draw,
                 ensemble_mode=args.ensemble_mode,
+                non_inferiority_margin=args.non_inferiority_margin,
+                min_cost_reduction=args.min_cost_reduction,
+                alpha=args.alpha,
             )
             weak_recall_val = None
             if args.weak_recall is not None:
@@ -1220,8 +1679,11 @@ def main(argv=None) -> int:
                 min_replicates=args.min_replicates,
                 ensemble_draw=args.ensemble_draw,
                 ensemble_mode=args.ensemble_mode,
+                non_inferiority_margin=args.non_inferiority_margin,
+                min_cost_reduction=args.min_cost_reduction,
+                alpha=args.alpha,
             )
-            code = 0 if out["verdict"] in ("supported", "precision_supported") else 1
+            code = 0 if out["verdict"] in ("supported", "precision_supported", "efficiency_supported") else 1
     except (ValueError, OSError, UnicodeError, json.JSONDecodeError, subprocess.CalledProcessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

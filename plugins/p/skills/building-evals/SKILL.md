@@ -81,17 +81,26 @@ before its scores can justify changing a prompt, skill, or workflow:
      when fanning out parallel workers.
    - Score with
      `<python> <skill-root>/scripts/eval_bench.py score-ab --results <results.json>`
-     to compute Wilson 95% confidence intervals, exact two-sided Fisher p-values,
-     case-level exact paired sign-flip permutation p-values (valid under
-     intra-case correlation), automatic presumption warnings, optional exact
-     hypergeometric combinatorial ensemble expectations
+     to compute Wilson 95% confidence intervals, Newcombe-Wilson difference CIs,
+     exact two-sided Fisher p-values, case-level exact paired sign-flip
+     permutation p-values (valid under intra-case correlation), anytime-valid
+     sequential e-values (Ville's inequality), automatic presumption warnings,
+     optional non-inferiority + cost-efficiency gating
+     (`--non-inferiority-margin <delta> --min-cost-reduction <frac>`, enabling
+     `efficiency_supported` with optional Tango paired score test), optional
+     exact hypergeometric combinatorial ensemble expectations
      (`--ensemble-draw <K> --ensemble-mode {pure,hybrid}`, e.g. `4 Core` vs.
      `4 Candidate` or `2 Core + 2 Lens`), rate-normalized guardrails, and a
      per-case/per-defect flip table.
+   - Stream/early-stop checks: run
+     `<python> <skill-root>/scripts/eval_bench.py sequential-check --results <results.json> [--split all|heldout|dev --margin 0.0 --alpha 0.05]`
+     after any batch of cases to decide `stop_supported`, `stop_regression`, or
+     `continue` without inflating Type I error from peeking.
    - Generate a zero-dependency interactive HTML report with
-     `<python> <skill-root>/scripts/eval_bench.py report --results <results.json> [--suite <suite.json> --weak-recall <rate>] --out <report.html>`
+     `<python> <skill-root>/scripts/eval_bench.py report --results <results.json> [--suite <suite.json> --weak-recall <rate> --non-inferiority-margin <delta>] --out <report.html>`
      to visually inspect ceiling saturation, dev vs. held-out CIs, exact Fisher
-     tail bars, case-level paired deltas, and interactive power/ICC curves.
+     tail bars, case-level paired deltas, anytime-valid e-value curves,
+     non-inferiority/cost panels, and interactive power/ICC curves.
    - If the scorer reports `underpowered` or `inconclusive`, collect more
      replicates or harder cases instead of declaring victory.
 6. **Error-analysis refinement loop.**
@@ -125,6 +134,6 @@ before its scores can justify changing a prompt, skill, or workflow:
 - `suite.json` (for `sanity-gate` / `report --suite`):
   `{"cases": [{"id": "c1", "split": "dev" | "heldout", "expected_verdict": "has-issues" | "good", "oracle_defects": ["key1"]}]}`
   (`good` cases must declare `oracle_defects: []`; `has-issues` cases must declare at least one key; `heldout` must include at least one positive case).
-- `results.json` (for `score-ab` / `report`):
-  `{"defects": [{"case": "c1", "defect": "key1", "split": "dev" | "heldout", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6, "lang": ".py", "context_sufficient": true, "arm_a_fp": 2, "arm_b_fp": 0}], "guardrails": {"arm_a_false_positives": 0, "arm_b_false_positives": 0, "arm_a_harmful_fixes": 0, "arm_b_harmful_fixes": 0, "arm_a_clean_ok": 15, "arm_a_clean_trials": 16, "arm_b_clean_ok": 12, "arm_b_clean_trials": 12}}`
-  (each `(case, defect)` pair must be unique, and each `case` must belong to a single split; `lang`, `category`, `context_sufficient`, and paired `arm_a_fp`/`arm_b_fp` are optional and unlock the observable split, language breakdown, per-case FP sign-flip, `precision_supported` verdict, and interactive report filters).
+- `results.json` (for `score-ab` / `sequential-check` / `report`):
+  `{"defects": [{"case": "c1", "defect": "key1", "split": "dev" | "heldout", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6, "lang": ".py", "context_sufficient": true, "arm_a_fp": 2, "arm_b_fp": 0}], "guardrails": {"arm_a_false_positives": 0, "arm_b_false_positives": 0, "arm_a_harmful_fixes": 0, "arm_b_harmful_fixes": 0, "arm_a_clean_ok": 15, "arm_a_clean_trials": 16, "arm_b_clean_ok": 12, "arm_b_clean_trials": 12}, "cost": {"arm_a_cost": 5.0, "arm_b_cost": 3.0, "metric": "agents", "unit": "agents/case"}, "paired_counts": {"n11": 50, "n10": 1, "n01": 1, "n00": 8}}`
+  (each `(case, defect)` pair must be unique, and each `case` must belong to a single split; `lang`, `category`, `context_sufficient`, paired `arm_a_fp`/`arm_b_fp`, `cost`, and `paired_counts` are optional and unlock the observable split, language breakdown, per-case FP sign-flip, `precision_supported` / `efficiency_supported` verdicts, Tango paired non-inferiority, and interactive report filters).
