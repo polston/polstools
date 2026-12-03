@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.37.0] (2026-12-03)
+
+### Features
+
+- **building-evals**: add per-case cost sign-flip and outlier guardrails (#66)
+
 ## [1.36.2] (2026-12-03)
 
 ### Documentation
