@@ -900,6 +900,119 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertLess(sc_a10["splits"]["all"]["pooled_fisher_p"], 0.10)
         self.assertTrue(any("Pooled Fisher" in w for w in sc_a10["presumption_warnings"]))
 
+    def test_per_case_cost_sign_flip_outlier_gate_warnings_and_section_4e_html(self):
+        # 1. Consistent per-case cost drop across 12 cases (auto-deriving aggregate cost) -> efficiency_supported
+        defects = []
+        for i in range(12):
+            sp = "dev" if i < 6 else "heldout"
+            defects.append({
+                "case": f"c{i + 1}",
+                "defect": "d1",
+                "split": sp,
+                "arm_a_hits": 9,
+                "arm_a_trials": 10,
+                "arm_b_hits": 9,
+                "arm_b_trials": 10,
+                "arm_a_cost": 40000 + i * 500,
+                "arm_b_cost": 16000 + i * 200,
+            })
+        data = {
+            "cost": {"metric": "Context read", "unit": "bytes"},
+            "defects": defects,
+            "guardrails": {
+                "arm_a_false_positives": 0,
+                "arm_b_false_positives": 0,
+                "arm_a_clean_ok": 12,
+                "arm_a_clean_trials": 12,
+                "arm_b_clean_ok": 12,
+                "arm_b_clean_trials": 12,
+            },
+        }
+        sc = self.bench.score_ab(data, min_replicates=6, non_inferiority_margin=0.10, min_cost_reduction=0.15)
+        self.assertEqual("efficiency_supported", sc["verdict"])
+        pcc = sc["per_case_cost"]
+        self.assertEqual("Context read", pcc["metric"])
+        self.assertEqual("bytes", pcc["unit"])
+        self.assertEqual(12, pcc["all"]["improved"])
+        self.assertLess(pcc["all"]["sign_flip"]["p_positive"], 0.001)
+        self.assertTrue(sc["efficiency"]["per_case_cost_significant"])
+        self.assertTrue(sc["efficiency"]["cost_reduction_met"])
+
+        # 2. Single-outlier cost drop (mean drops > 40% from 1 case while 11 cases regressed) must NOT pass efficiency_supported!
+        outlier_data = json.loads(json.dumps(data))
+        for i, row in enumerate(outlier_data["defects"]):
+            if i == 0:
+                row["arm_a_cost"] = 500000
+                row["arm_b_cost"] = 1000
+            else:
+                row["arm_a_cost"] = 10000
+                row["arm_b_cost"] = 12000
+        sc_out = self.bench.score_ab(outlier_data, min_replicates=6, non_inferiority_margin=0.10, min_cost_reduction=0.15)
+        self.assertNotEqual("efficiency_supported", sc_out["verdict"])
+        self.assertFalse(sc_out["efficiency"]["per_case_cost_significant"])
+        self.assertFalse(sc_out["efficiency"]["cost_reduction_met"])
+        self.assertTrue(any("outliers" in w for w in sc_out["presumption_warnings"]))
+
+        # 3. Significant cost increase warns even when recall wins 'supported'
+        cost_up = json.loads(json.dumps(data))
+        for row in cost_up["defects"]:
+            row["arm_a_hits"] = 2
+            row["arm_b_hits"] = 9
+            row["arm_a_cost"], row["arm_b_cost"] = row["arm_b_cost"], row["arm_a_cost"]
+        sc_up = self.bench.score_ab(cost_up, min_replicates=6)
+        self.assertEqual("supported", sc_up["verdict"])
+        self.assertTrue(any("significantly increased Context read" in w for w in sc_up["presumption_warnings"]))
+
+        # 4. Partial cost coverage & dev cost overfitting warnings
+        overfit = json.loads(json.dumps(data))
+        for row in overfit["defects"]:
+            if row["split"] == "heldout":
+                row["arm_a_cost"] = 20000
+                row["arm_b_cost"] = 18000  # 10% vs ~60% on dev -> >= 15 pts gap
+        del overfit["defects"][0]["arm_a_cost"]
+        del overfit["defects"][0]["arm_b_cost"]
+        sc_of = self.bench.score_ab(overfit, min_replicates=6)
+        self.assertTrue(any("Partial Context read coverage" in w for w in sc_of["presumption_warnings"]))
+        self.assertTrue(any("dev cost overfitting" in w for w in sc_of["presumption_warnings"]))
+
+        # 5. Strict validation on per-case cost fields
+        for bad_defects in (
+            [{"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6, "arm_a_cost": 100}],
+            [{"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6, "arm_a_cost": -5, "arm_b_cost": 10}],
+            [{"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6, "arm_a_cost": True, "arm_b_cost": 10}],
+            [{"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6, "arm_a_cost": float("nan"), "arm_b_cost": 10}],
+            [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6, "arm_a_cost": 100, "arm_b_cost": 50},
+                {"case": "c1", "defect": "d2", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6, "arm_a_cost": 200, "arm_b_cost": 50},
+            ],
+        ):
+            with self.assertRaises(ValueError):
+                self.bench.score_ab({"defects": bad_defects}, min_replicates=6)
+
+        # 6. HTML report renders Section 4e, KPI, Cost column, and Cost Reduced filter with zero external URLs
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            res_p = tdir / "res.json"
+            out_p = tdir / "report.html"
+            res_p.write_text(json.dumps(data), encoding="utf-8")
+            r_sc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "score-ab", "--results", str(res_p), "--non-inferiority-margin", "0.10"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_sc.returncode, r_sc.stderr)
+            r_rep = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "report", "--results", str(res_p), "--non-inferiority-margin", "0.10", "--out", str(out_p)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_rep.returncode, r_rep.stderr)
+            html_out = out_p.read_text(encoding="utf-8")
+            self.assertIn("Proven Efficiency Win", html_out)
+            self.assertIn("4e. Did Context read Drop Across Cases, or Just One Outlier?", html_out)
+            self.assertIn('value="costsaved"', html_out)
+            self.assertIn("40,000 bytes", html_out)
+            self.assertNotIn("http://", html_out)
+            self.assertNotIn("https://", html_out)
+
 
 if __name__ == "__main__":
     unittest.main()
