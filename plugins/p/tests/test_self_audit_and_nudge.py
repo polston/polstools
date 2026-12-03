@@ -168,12 +168,15 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
             self.assertEqual(1, after_json["due_count"])
             self.assertEqual("[1 due, 1 noisy]", after_json["badge"])
 
-            # 4. Verify statusline badge respects home vs work profile & P_STATUSLINE_NUDGE=0
+            # 4. Verify statusline badge respects home/work profiles, component overrides & P_STATUSLINE_NUDGE=0
             policy = skill_activation.load_manifest(
                 PLUGIN_ROOT / "profiles" / "skill-activation-v1.json"
             )
             home_res = skill_activation._resolution(policy, "home", {}, "default")
             work_res = skill_activation._resolution(policy, "work", {}, "global")
+            work_disabled_res = skill_activation._resolution(
+                policy, "work", {"finding-friction-in-recent-sessions": False}, "global"
+            )
             self.assertEqual(
                 "p:h [1 noisy]",
                 skill_activation.label_with_nudge(home_res, env=env, now="2026-12-05T00:00:00Z"),
@@ -183,8 +186,12 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
                 skill_activation.label_with_nudge(home_res, env=env, now="2026-12-09T00:00:00Z"),
             )
             self.assertEqual(
-                "p:w",
+                "p:w [1 due, 1 noisy]",
                 skill_activation.label_with_nudge(work_res, env=env, now="2026-12-09T00:00:00Z"),
+            )
+            self.assertEqual(
+                "p:w",
+                skill_activation.label_with_nudge(work_disabled_res, env=env, now="2026-12-09T00:00:00Z"),
             )
             self.assertEqual(
                 "p:h",

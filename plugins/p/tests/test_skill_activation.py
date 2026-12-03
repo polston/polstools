@@ -53,7 +53,7 @@ class ActivationPolicyTests(unittest.TestCase):
             )
         )
 
-    def test_work_disables_private_workflows_and_limits_mixed_components(self):
+    def test_work_disables_repository_publication_and_allows_local_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = self.env(Path(tmp))
             env["P_SKILL_PROFILE"] = "work"
@@ -63,31 +63,28 @@ class ActivationPolicyTests(unittest.TestCase):
             for component in self.manifest["components"]
             if self.activation.component_state(resolved, component) == "disabled"
         }
-        self.assertEqual(
-            disabled,
-            {
-                "auditing-a-repo-for-private-data",
-                "auditing-workflow-rules-against-behavior",
-                "counting-stopped-promises",
-                "deciding-the-prompt-cache-ttl",
-                "finding-friction-in-recent-sessions",
-                "reviewing-evaluation-taxonomies",
-            },
-        )
+        self.assertEqual(disabled, {"auditing-a-repo-for-private-data"})
         self.assertEqual(
             {
                 component
                 for component in self.manifest["components"]
                 if self.activation.component_state(resolved, component) == "limited"
             },
-            {
-                "auditing-agent-contracts",
-                "investigating-and-improving",
-                "reviewing-improvement-effects",
-                "scouting-tools-for-open-frictions",
-                "tuning-global-guidance",
-            },
+            set(),
         )
+        for component in (
+            "auditing-workflow-rules-against-behavior",
+            "counting-stopped-promises",
+            "deciding-the-prompt-cache-ttl",
+            "finding-friction-in-recent-sessions",
+            "reviewing-evaluation-taxonomies",
+            "auditing-agent-contracts",
+            "investigating-and-improving",
+            "reviewing-improvement-effects",
+            "scouting-tools-for-open-frictions",
+            "tuning-global-guidance",
+        ):
+            self.assertEqual(self.activation.component_state(resolved, component), "enabled")
 
     def test_precedence_is_environment_then_session_then_global_then_default(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,19 +162,25 @@ class ActivationPolicyTests(unittest.TestCase):
                 self.activation.set_override(self.manifest, "home", False, "session", env=env)
 
     def test_component_override_enables_its_conditional_capability(self):
+        restricted_manifest = json.loads(json.dumps(self.manifest))
+        restricted_manifest["profiles"]["work"]["capabilities"] = ["control-plane", "core"]
         with tempfile.TemporaryDirectory() as tmp:
             env = self.env(Path(tmp))
-            self.activation.set_profile(self.manifest, "work", "session", env=env)
-            resolved = self.activation.resolve(self.manifest, env=env)
+            self.activation.set_profile(restricted_manifest, "work", "session", env=env)
+            resolved = self.activation.resolve(restricted_manifest, env=env)
+            self.assertEqual(
+                self.activation.component_state(resolved, "auditing-agent-contracts"),
+                "limited",
+            )
             self.assertFalse(
                 self.activation.capability_enabled(
                     resolved, "local-session-history", "auditing-agent-contracts"
                 )
             )
             self.activation.set_override(
-                self.manifest, "auditing-agent-contracts", True, "session", env=env
+                restricted_manifest, "auditing-agent-contracts", True, "session", env=env
             )
-            resolved = self.activation.resolve(self.manifest, env=env)
+            resolved = self.activation.resolve(restricted_manifest, env=env)
             self.assertTrue(
                 self.activation.capability_enabled(
                     resolved, "local-session-history", "auditing-agent-contracts"
@@ -277,12 +280,9 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertIn('name = "unrelated"', updated)
         self.assertIn('status_line = ["model"]', updated)
         self.assertEqual(updated.count(self.activation.NATIVE_BEGIN), 1)
-        self.assertEqual(updated.count("[[skills.config]]"), 7)
-        for component in (
-            "auditing-a-repo-for-private-data",
-            "reviewing-evaluation-taxonomies",
-        ):
-            self.assertIn(component, updated)
+        self.assertEqual(updated.count("[[skills.config]]"), 2)
+        self.assertIn("auditing-a-repo-for-private-data", updated)
+        self.assertNotIn("reviewing-evaluation-taxonomies", updated)
 
     def test_adapter_replaces_stale_owned_paths_and_home_removes_only_owned_region(self):
         stale = (
