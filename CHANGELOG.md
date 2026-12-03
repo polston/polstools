@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.36.0]
+
+- feat(building-evals): add Newcombe/Tango non-inferiority, efficiency_supported verdict, and anytime e-values (#67)
+- docs: require documenting experiment findings on tracking issues (#64)
+- docs: codify benchmark proof gate and auto p-update policy (#61)
+
 ## [1.35.0]
 
 - feat(building-evals): add precision-win scoring, observable split, language/FP charts, and table filters (#60)
