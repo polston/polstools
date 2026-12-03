@@ -588,6 +588,82 @@ class BuildingEvalsTests(unittest.TestCase):
             self.assertNotIn("All automated guardrail and statistical presumption checks passed cleanly.", html_out)
             self.assertNotIn("c1<!--<script>", html_out)
 
+    def test_precision_supported_observable_split_lang_breakdown_and_interactive_filters(self):
+        # Recall tied on heldout, but huge statistically significant FP drop & clean specificity jump -> precision_supported!
+        data = {
+            "defects": [
+                {"case": "d1", "defect": "o", "split": "dev", "lang": ".py", "context_sufficient": True, "arm_a_hits": 2, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
+                {"case": "d2", "defect": "o", "split": "dev", "lang": ".go", "context_sufficient": False, "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 0, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
+                {"case": "h1", "defect": "o", "split": "heldout", "lang": ".py", "context_sufficient": True, "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 3, "arm_b_fp": 0},
+                {"case": "h2", "defect": "o", "split": "heldout", "lang": ".rs", "context_sufficient": True, "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
+                {"case": "h3", "defect": "o", "split": "heldout", "lang": ".go", "context_sufficient": False, "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 0, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
+                {"case": "h4", "defect": "o", "split": "heldout", "lang": ".ts", "context_sufficient": False, "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 0, "arm_b_trials": 6, "arm_a_fp": 3, "arm_b_fp": 0},
+                {"case": "h5", "defect": "o", "split": "heldout", "lang": ".ps1", "context_sufficient": True, "arm_a_hits": 2, "arm_a_trials": 6, "arm_b_hits": 2, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
+                {"case": "h6", "defect": "o", "split": "heldout", "lang": ".ts", "context_sufficient": True, "arm_a_hits": 2, "arm_a_trials": 6, "arm_b_hits": 2, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
+            ],
+            "guardrails": {
+                "arm_a_false_positives": 18,
+                "arm_b_false_positives": 0,
+                "arm_a_clean_ok": 4,
+                "arm_a_clean_trials": 20,
+                "arm_b_clean_ok": 16,
+                "arm_b_clean_trials": 20,
+            },
+        }
+        scored = self.bench.score_ab(data, min_replicates=6)
+        self.assertEqual("precision_supported", scored["verdict"])
+        self.assertIn("observable", scored["splits"])
+        self.assertEqual(5, scored["splits"]["observable"]["n_defects"])
+        self.assertIn(".py", scored["by_lang"])
+        self.assertLess(scored["precision"]["clean_fisher_p"], 0.001)
+        self.assertLess(scored["precision"]["fp_sign_flip_heldout"]["p_two_sided"], 0.05)
+        self.assertTrue(any("context_sufficient=false" in w for w in scored["presumption_warnings"]))
+
+        # Validation rejects non-bool context_sufficient, unpaired fp, or conflicting per-case fp
+        for bad_row in (
+            {"case": "x", "defect": "d1", "split": "dev", "context_sufficient": "yes", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6},
+            {"case": "x", "defect": "d1", "split": "dev", "arm_a_fp": 1, "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6},
+        ):
+            with self.assertRaises(ValueError):
+                self.bench.score_ab({"defects": [bad_row]}, min_replicates=6)
+        with self.assertRaises(ValueError):
+            self.bench.score_ab(
+                {
+                    "defects": [
+                        {"case": "x", "defect": "d1", "split": "dev", "arm_a_fp": 1, "arm_b_fp": 0, "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6},
+                        {"case": "x", "defect": "d2", "split": "dev", "arm_a_fp": 2, "arm_b_fp": 0, "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6},
+                    ]
+                },
+                min_replicates=6,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            res_p = tdir / "res.json"
+            out_p = tdir / "report.html"
+            res_p.write_text(json.dumps(data), encoding="utf-8")
+            # CLI score-ab returns exit 0 on precision_supported
+            r_sc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "score-ab", "--results", str(res_p)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_sc.returncode, r_sc.stderr)
+            r_rep = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "report", "--results", str(res_p), "--out", str(out_p)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_rep.returncode, r_rep.stderr)
+            html_out = out_p.read_text(encoding="utf-8")
+            self.assertIn("Proven Precision Win", html_out)
+            self.assertIn("Observable Bugs Only", html_out)
+            self.assertIn("Did False Alarms Drop?", html_out)
+            self.assertIn("How Did It Perform By Language?", html_out)
+            self.assertIn("id=\"flt-lang\"", html_out)
+            self.assertIn("id=\"flt-obs\"", html_out)
+            self.assertIn("id=\"flt-search\"", html_out)
+            self.assertNotIn("http://", html_out)
+            self.assertNotIn("https://", html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

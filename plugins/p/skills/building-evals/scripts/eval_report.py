@@ -48,7 +48,9 @@ def _build_plain_tldr(scored: dict, sanity_gate: dict | None, weak_recall: float
     verdict = scored["verdict"]
     all_s = scored["splits"]["all"]
     ho_s = scored["splits"]["heldout"]
+    obs_s = scored["splits"].get("observable")
     gr = scored["guardrails"]
+    prec = scored.get("precision") or {}
     p_all = all_s["pooled_fisher_p"]
     case_sf = all_s["case_level_sign_flip"]
 
@@ -57,14 +59,41 @@ def _build_plain_tldr(scored: dict, sanity_gate: dict | None, weak_recall: float
         f"{_pct(all_s['arm_a_rate'])} for the old version (Arm A) — a {_signed_pct(all_s['delta'])} change "
         f"({all_s['improved']} bugs improved, {all_s['tied']} tied, {all_s['regressed']} got worse)."
     )
+    if obs_s and obs_s.get("n_defects", 0) > 0 and obs_s["n_defects"] < all_s["n_defects"]:
+        what_happened += (
+            f" Counting only observable bugs with sufficient context ({obs_s['n_defects']}/{all_s['n_defects']}), "
+            f"catch rate moved from {_pct(obs_s['arm_a_rate'])} to {_pct(obs_s['arm_b_rate'])} ({_signed_pct(obs_s['delta'])})."
+        )
     if ho_s.get("n_defects", 0) > 0:
-        what_happened += f" On unseen hold-out tests, the change was {_signed_pct(ho_s['delta'])}."
+        what_happened += f" On unseen hold-out tests, bug catch rate changed by {_signed_pct(ho_s['delta'])}."
+    if prec.get("fp_reduction_pct") is not None and prec["fp_reduction_pct"] > 0:
+        what_happened += (
+            f" False alarms dropped by {prec['fp_reduction_pct'] * 100:.1f}% "
+            f"({gr['arm_a_false_positives']} -> {gr['arm_b_false_positives']})."
+        )
+    if prec.get("clean_delta") is not None and prec["clean_delta"] > 0:
+        what_happened += (
+            f" Clean-code accuracy jumped from {_pct(prec['arm_a_clean_rate'])} to {_pct(prec['arm_b_clean_rate'])}."
+        )
 
-    luck_line = (
-        f"If Old and New were actually identical, random luck alone would create a gap this big "
-        f"{_odds_phrase(p_all)} across all runs (and {_odds_phrase(case_sf['p_two_sided'])} when each test case gets one equal vote). "
-        f"The standard bar to call a win 'proven' is under 5% (less than 1 in 20)."
-    )
+    if verdict == "precision_supported":
+        odds_bits = []
+        fp_ho = prec.get("fp_sign_flip_heldout")
+        if fp_ho and fp_ho.get("mean_diff", 0) > 0:
+            odds_bits.append(f"held-out false-alarm drop by luck: {_odds_phrase(fp_ho['p_two_sided'])}")
+        if prec.get("clean_fisher_p") is not None and (prec.get("clean_delta") or 0) > 0:
+            odds_bits.append(f"clean-code accuracy jump by luck: {_odds_phrase(prec['clean_fisher_p'])}")
+        luck_line = (
+            "Random luck is ruled out on precision ("
+            + "; ".join(odds_bits)
+            + f") — well below the 1-in-20 (5%) bar — while bug recall stayed non-inferior (recall luck chance: {_odds_phrase(p_all)})."
+        )
+    else:
+        luck_line = (
+            f"If Old and New were actually identical, random luck alone would create a recall gap this big "
+            f"{_odds_phrase(p_all)} across all runs (and {_odds_phrase(case_sf['p_two_sided'])} when each test case gets one equal vote). "
+            f"The standard bar to call a win 'proven' is under 5% (less than 1 in 20)."
+        )
 
     gate_failed = (
         (sanity_gate is not None and not sanity_gate.get("passed", True))
@@ -79,6 +108,11 @@ def _build_plain_tldr(scored: dict, sanity_gate: dict | None, weak_recall: float
         next_step = (
             "Looks solid to keep: New beat Old on unseen tests, cleared the <5% luck bar, "
             "and kept false alarms clean."
+        )
+    elif verdict == "precision_supported":
+        next_step = (
+            "Proven precision win — safe to ship: New dramatically cut false alarms / improved clean-code accuracy "
+            "below the 5% luck bar without losing bug-catching recall on unseen tests."
         )
     elif verdict == "directional_positive":
         next_step = (
@@ -158,130 +192,251 @@ def _render_ceiling_gauge_svg(
 
 
 def _render_forest_plot_svg(scored: dict) -> str:
-    splits = scored["splits"]
     rows = []
-    for key, label in (("all", "All Tests"), ("dev", "Practice (Dev)"), ("heldout", "Unseen (Held-out)")):
-        s = splits.get(key) or {}
-        if s.get("n_defects", 0) > 0:
-            rows.append((label, s))
+    for key, label in (
+        ("all", "All Bugs"),
+        ("dev", "Practice (Dev)"),
+        ("heldout", "Unseen (Held-out)"),
+        ("observable", "Observable Only"),
+        ("observable_heldout", "Observable Unseen"),
+    ):
+        sp = scored["splits"].get(key) or {}
+        if sp.get("n_defects", 0) > 0:
+            rows.append((label, sp))
+
+    w = 680
+    row_h = 52
+    pad_l, pad_r, pad_t, pad_b = 148, 36, 30, 32
+    plot_w = w - pad_l - pad_r
+    h = pad_t + row_h * max(1, len(rows)) + pad_b
+
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Old vs New bug catch rates with 95 percent confidence ranges">',
+        f'<text x="{pad_l}" y="16" fill="#38bdf8" font-size="11" font-weight="600">&#9679; Old (Arm A)</text>',
+        f'<text x="{pad_l + 100}" y="16" fill="#34d399" font-size="11" font-weight="600">&#9679; New (Arm B)</text>',
+        f'<text x="{w - pad_r}" y="16" text-anchor="end" fill="#94a3b8" font-size="10">Horizontal line = 95% uncertainty range</text>',
+    ]
+    for tick in (0, 25, 50, 75, 100):
+        tx = pad_l + (tick / 100.0) * plot_w
+        parts.append(f'<line x1="{tx:.1f}" y1="{pad_t}" x2="{tx:.1f}" y2="{h - pad_b}" stroke="#1e293b"/>')
+        parts.append(f'<text x="{tx:.1f}" y="{h - 10}" text-anchor="middle" fill="#94a3b8" font-size="10">{tick}%</text>')
+
+    for idx, (label, sp) in enumerate(rows):
+        yc = pad_t + idx * row_h + row_h / 2
+        parts.append(f'<text x="{pad_l - 10}" y="{yc - 3:.1f}" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-weight="600">{_esc(label)}</text>')
+        parts.append(f'<text x="{pad_l - 10}" y="{yc + 11:.1f}" text-anchor="end" fill="#94a3b8" font-size="9.5">{sp["n_cases"]} cases, {sp["n_defects"]} bugs</text>')
+
+        for arm_idx, (rate_k, ci_k, color, dy) in enumerate((
+            ("arm_a_rate", "arm_a_wilson_95ci", "#38bdf8", -9),
+            ("arm_b_rate", "arm_b_wilson_95ci", "#34d399", 9),
+        )):
+            rate = sp[rate_k]
+            lo, hi = sp[ci_k]
+            y = yc + dy
+            x_lo = pad_l + lo * plot_w
+            x_hi = pad_l + hi * plot_w
+            x_pt = pad_l + rate * plot_w
+            parts.append(f'<line x1="{x_lo:.1f}" y1="{y:.1f}" x2="{x_hi:.1f}" y2="{y:.1f}" stroke="{color}" stroke-width="2.5" stroke-linecap="round"/>')
+            parts.append(f'<circle cx="{x_pt:.1f}" cy="{y:.1f}" r="4.5" fill="{color}" stroke="#0f172a" stroke-width="1.5"/>')
+            tx = min(x_hi + 6, w - pad_r - 28) if arm_idx == 0 else min(x_hi + 6, w - pad_r - 28)
+            parts.append(f'<text x="{tx:.1f}" y="{y + 3.5:.1f}" fill="{color}" font-size="10">{rate * 100:.1f}%</text>')
+
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _render_precision_svg(scored: dict) -> str:
+    gr = scored["guardrails"]
+    prec = scored.get("precision") or {}
+    bars = []
+
+    if prec.get("arm_a_clean_rate") is not None and prec.get("arm_b_clean_rate") is not None:
+        p_txt = f"p={prec['clean_fisher_p']:.4f}" if prec.get("clean_fisher_p") is not None else ""
+        bars.append((
+            "Clean-Code Accuracy",
+            f"Higher is better ({p_txt})",
+            prec["arm_a_clean_rate"],
+            prec["arm_b_clean_rate"],
+            f"{gr['arm_a_clean_specificity']} ({prec['arm_a_clean_rate']*100:.1f}%)",
+            f"{gr['arm_b_clean_specificity']} ({prec['arm_b_clean_rate']*100:.1f}%)",
+            True,
+        ))
+
+    max_fp_rate = max(gr["arm_a_fp_per_trial"], gr["arm_b_fp_per_trial"], 0.01)
+    bars.append((
+        "False Alarms / Run",
+        f"Lower is better ({gr['arm_a_false_positives']} -> {gr['arm_b_false_positives']} total)",
+        gr["arm_a_fp_per_trial"] / max_fp_rate,
+        gr["arm_b_fp_per_trial"] / max_fp_rate,
+        f"{gr['arm_a_fp_per_trial']:.3f}/run",
+        f"{gr['arm_b_fp_per_trial']:.3f}/run",
+        False,
+    ))
+
+    fp_ho = prec.get("fp_sign_flip_heldout")
+    if fp_ho and fp_ho.get("n_units", 0) > 0:
+        ho_cases = [x for x in (prec.get("per_case_fp_diffs") or []) if x["split"] == "heldout"]
+        ho_a = sum(x["arm_a_fp"] for x in ho_cases)
+        ho_b = sum(x["arm_b_fp"] for x in ho_cases)
+        denom = max(ho_a, ho_b, 1)
+        bars.append((
+            "Unseen (Held-out) FPs",
+            f"Lower is better (sign-flip p={fp_ho['p_two_sided']:.4f})",
+            ho_a / denom,
+            ho_b / denom,
+            f"{ho_a} FPs",
+            f"{ho_b} FPs",
+            False,
+        ))
 
     w = 680
     row_h = 58
-    h = 40 + len(rows) * row_h + 24
-    pad_l, pad_r = 128, 162
+    pad_l, pad_r, pad_t, pad_b = 178, 128, 28, 16
     plot_w = w - pad_l - pad_r
+    h = pad_t + row_h * len(bars) + pad_b
 
-    parts = [f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Practice vs Unseen score ranges">']
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Precision and false alarm reduction comparison">',
+        f'<text x="{pad_l}" y="15" fill="#38bdf8" font-size="11" font-weight="600">&#9632; Old (Arm A)</text>',
+        f'<text x="{pad_l + 96}" y="15" fill="#34d399" font-size="11" font-weight="600">&#9632; New (Arm B)</text>',
+    ]
+    for idx, (label, sub, va, vb, la, lb, higher_good) in enumerate(bars):
+        yt = pad_t + idx * row_h + 6
+        parts.append(f'<text x="{pad_l - 10}" y="{yt + 13}" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-weight="600">{_esc(label)}</text>')
+        parts.append(f'<text x="{pad_l - 10}" y="{yt + 27}" text-anchor="end" fill="#94a3b8" font-size="9.5">{_esc(sub)}</text>')
+
+        wa = max(3.0, min(1.0, va) * plot_w) if va > 0 else 2.0
+        wb = max(3.0, min(1.0, vb) * plot_w) if vb > 0 else 2.0
+        b_color = "#34d399" if ((vb >= va) if higher_good else (vb <= va)) else "#f43f5e"
+        parts.append(f'<rect x="{pad_l}" y="{yt + 2}" width="{wa:.1f}" height="14" rx="3" fill="#38bdf8" fill-opacity="0.85"/>')
+        parts.append(f'<text x="{pad_l + wa + 6:.1f}" y="{yt + 13}" fill="#7dd3fc" font-size="10">{_esc(la)}</text>')
+        parts.append(f'<rect x="{pad_l}" y="{yt + 20}" width="{wb:.1f}" height="14" rx="3" fill="{b_color}" fill-opacity="0.9"/>')
+        parts.append(f'<text x="{pad_l + wb + 6:.1f}" y="{yt + 31}" fill="{b_color}" font-size="10" font-weight="600">{_esc(lb)}</text>')
+
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _render_lang_breakdown_svg(by_lang: dict) -> str:
+    items = sorted(by_lang.items(), key=lambda kv: (-kv[1]["n_defects"], kv[0]))
+    w = 680
+    row_h = 44
+    pad_l, pad_r, pad_t, pad_b = 112, 138, 28, 22
+    plot_w = w - pad_l - pad_r
+    h = pad_t + row_h * max(1, len(items)) + pad_b
+
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Catch rate and false alarms by language">',
+        f'<text x="{pad_l}" y="15" fill="#38bdf8" font-size="11" font-weight="600">&#9632; Old (Arm A)</text>',
+        f'<text x="{pad_l + 96}" y="15" fill="#34d399" font-size="11" font-weight="600">&#9632; New (Arm B)</text>',
+        f'<text x="{w - pad_r}" y="15" text-anchor="end" fill="#94a3b8" font-size="10">Catch rate (0-100%)</text>',
+    ]
     for tick in (0, 25, 50, 75, 100):
         tx = pad_l + (tick / 100.0) * plot_w
-        parts.append(f'<line x1="{tx:.1f}" y1="24" x2="{tx:.1f}" y2="{h - 24}" stroke="#1e293b" stroke-width="1"/>')
-        parts.append(f'<text x="{tx:.1f}" y="{h - 8}" text-anchor="middle" fill="#94a3b8" font-size="10">{tick}%</text>')
+        parts.append(f'<line x1="{tx:.1f}" y1="{pad_t}" x2="{tx:.1f}" y2="{h - pad_b}" stroke="#1e293b"/>')
+        parts.append(f'<text x="{tx:.1f}" y="{h - 6}" text-anchor="middle" fill="#94a3b8" font-size="9.5">{tick}%</text>')
 
-    label_x = pad_l + plot_w + 10
-    for idx, (label, s) in enumerate(rows):
-        y0 = 42 + idx * row_h
-        parts.append(f'<text x="10" y="{y0 + 8}" fill="#e2e8f0" font-size="12" font-weight="600">{_esc(label)}</text>')
+    for idx, (lang, st) in enumerate(items):
+        yt = pad_t + idx * row_h + 4
+        parts.append(f'<text x="{pad_l - 8}" y="{yt + 14}" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-weight="600">{_esc(lang)}</text>')
+        parts.append(f'<text x="{pad_l - 8}" y="{yt + 27}" text-anchor="end" fill="#94a3b8" font-size="9.5">{st["n_cases"]} cases</text>')
+        wa = max(2.0, st["arm_a_rate"] * plot_w)
+        wb = max(2.0, st["arm_b_rate"] * plot_w)
+        parts.append(f'<rect x="{pad_l}" y="{yt + 3}" width="{wa:.1f}" height="12" rx="3" fill="#38bdf8" fill-opacity="0.85"/>')
+        parts.append(f'<rect x="{pad_l}" y="{yt + 18}" width="{wb:.1f}" height="12" rx="3" fill="#34d399" fill-opacity="0.9"/>')
+        fp_txt = ""
+        if st.get("arm_a_fp") is not None and st.get("arm_b_fp") is not None:
+            fp_txt = f" | FP {st['arm_a_fp']}->{st['arm_b_fp']}"
         parts.append(
-            f'<text x="10" y="{y0 + 23}" fill="#94a3b8" font-size="10">'
-            f'{s["n_cases"]} cases, {s["n_defects"]} bugs ({_signed_pct(s["delta"])})</text>'
+            f'<text x="{w - pad_r + 8}" y="{yt + 18}" fill="#cbd5e1" font-size="10">'
+            f'{st["arm_a_rate"]*100:.0f}%&rarr;{st["arm_b_rate"]*100:.0f}%{_esc(fp_txt)}</text>'
         )
-        for offset, rate_key, ci_key, color, arm_lbl in (
-            (0, "arm_a_rate", "arm_a_wilson_95ci", "#38bdf8", "Old"),
-            (18, "arm_b_rate", "arm_b_wilson_95ci", "#34d399", "New"),
-        ):
-            y = y0 + offset
-            lo, hi = s[ci_key]
-            r = s[rate_key]
-            x_lo = pad_l + lo * plot_w
-            x_hi = pad_l + hi * plot_w
-            x_r = pad_l + r * plot_w
-            parts.append(f'<line x1="{x_lo:.1f}" y1="{y}" x2="{x_hi:.1f}" y2="{y}" stroke="{color}" stroke-width="3.5" stroke-linecap="round"/>')
-            parts.append(f'<circle cx="{x_r:.1f}" cy="{y}" r="4.5" fill="{color}" stroke="#0f172a" stroke-width="1.5"/>')
-            parts.append(
-                f'<text x="{label_x:.1f}" y="{y + 3.5}" fill="{color}" font-size="10">'
-                f'{arm_lbl}: {r * 100:.1f}% (range {lo * 100:.0f}–{hi * 100:.0f}%)</text>'
-            )
+
     parts.append("</svg>")
     return "".join(parts)
 
 
 def _render_fisher_histogram_svg(fisher_dist: dict) -> str:
-    bins = fisher_dist.get("bins") or []
-    w, h = 420, 215
-    pad_l, pad_r, pad_t, pad_b = 42, 16, 28, 38
+    bins = fisher_dist["bins"]
+    obs_x = fisher_dist["observed_x"]
+    p_two = fisher_dist["p_two_sided"]
+    max_prob = max((b["prob"] for b in bins), default=1.0) or 1.0
+
+    w, h = 680, 214
+    pad_l, pad_r, pad_t, pad_b = 52, 24, 30, 44
     plot_w = w - pad_l - pad_r
     plot_h = h - pad_t - pad_b
-    max_p = max((b["prob"] for b in bins), default=1.0) or 1.0
     n = max(1, len(bins))
-    bar_w = max(2.0, plot_w / n - 1.5)
+    bar_w = max(4.0, (plot_w / n) - 3.0)
 
     parts = [
-        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Coin-flip luck distribution (Fisher exact test)">',
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Chance distribution if Old and New were identical">',
+        f'<text x="{pad_l}" y="16" fill="#e2e8f0" font-size="11" font-weight="600">Luck chance: {p_two * 100:.1f}% (Fisher p = {p_two:.4f})</text>',
+        f'<text x="{w - pad_r}" y="16" text-anchor="end" fill="#94a3b8" font-size="10">Yellow/Red = at least as extreme as our run</text>',
         f'<line x1="{pad_l}" y1="{pad_t + plot_h}" x2="{w - pad_r}" y2="{pad_t + plot_h}" stroke="#475569"/>',
-        f'<text x="{pad_l}" y="16" fill="#cbd5e1" font-size="10.5">Actual Old hits: {fisher_dist.get("observed_x")} (red) | Expected if identical: {fisher_dist.get("expected_x")}</text>',
     ]
-    for i, b in enumerate(bins):
-        bx = pad_l + i * (plot_w / n)
-        bh = (b["prob"] / max_p) * plot_h
+    step_label = max(1, n // 12)
+    for idx, b in enumerate(bins):
+        bh = (b["prob"] / max_prob) * (plot_h - 6)
+        bx = pad_l + (idx + 0.5) * (plot_w / n) - bar_w / 2
         by = pad_t + plot_h - bh
-        if b["is_observed"]:
-            fill = "#f43f5e"
-        elif b["in_tail"]:
+        is_obs = b.get("is_observed") or b["x"] == obs_x
+        if is_obs:
             fill = "#f59e0b"
+        elif b["in_tail"]:
+            fill = "#ef4444"
         else:
-            fill = "#334155"
-        parts.append(
-            f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{max(1.0, bh):.1f}" fill="{fill}" rx="1">'
-            f'<title>If Old got {b["x"]} hits: {b["prob"] * 100:.2f}% chance ({"counts toward luck %" if b["in_tail"] else "ordinary luck"})</title></rect>'
-        )
-        if b["is_observed"]:
-            parts.append(f'<text x="{bx + bar_w / 2:.1f}" y="{max(pad_t + 10, by - 4):.1f}" text-anchor="middle" fill="#fda4af" font-size="10" font-weight="700">you</text>')
-    if bins:
-        step = max(1, len(bins) // 6)
-        for i in range(0, len(bins), step):
-            bx = pad_l + i * (plot_w / n) + bar_w / 2
-            parts.append(f'<text x="{bx:.1f}" y="{h - 17}" text-anchor="middle" fill="#94a3b8" font-size="9">{bins[i]["x"]}</text>')
-    p_pct = (fisher_dist.get("p_two_sided") or 0.0) * 100
-    if fisher_dist.get("window_clipped") and not fisher_dist.get("observed_in_window", True):
-        caption = f"Center shown; your score ({fisher_dist.get('observed_x')}) is way out in the rare tail (luck = {p_pct:.2f}%)"
-    elif fisher_dist.get("window_clipped"):
-        caption = f"Zoomed center window (total colored tail luck = {p_pct:.1f}%)"
-    else:
-        caption = f"Colored bars (yellow + red) add up to {p_pct:.1f}% luck chance (goal: < 5%)"
-    parts.append(f'<text x="{pad_l + plot_w / 2:.1f}" y="{h - 3}" text-anchor="middle" fill="#94a3b8" font-size="9">{_esc(caption)}</text>')
+            fill = "#475569"
+        parts.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{max(1.5, bh):.1f}" rx="2" fill="{fill}"/>')
+        if idx % step_label == 0 or is_obs:
+            lbl_color = "#fbbf24" if is_obs else "#94a3b8"
+            parts.append(f'<text x="{bx + bar_w / 2:.1f}" y="{pad_t + plot_h + 14}" text-anchor="middle" fill="{lbl_color}" font-size="9.5">{b["x"]}</text>')
+        if is_obs:
+            parts.append(f'<text x="{bx + bar_w / 2:.1f}" y="{max(pad_t + 10, by - 5):.1f}" text-anchor="middle" fill="#fbbf24" font-size="10" font-weight="700">Our run ({obs_x})</text>')
+
+    parts.append(f'<text x="{pad_l + plot_w / 2:.1f}" y="{h - 6}" text-anchor="middle" fill="#94a3b8" font-size="10">Old (Arm A) hits if Old and New had identical skill</text>')
     parts.append("</svg>")
     return "".join(parts)
 
 
 def _render_case_deltas_svg(scored: dict) -> str:
-    cases = scored["splits"]["all"].get("per_case_deltas") or []
-    w = 420
-    row_h = 26
-    h = max(145, 38 + len(cases) * row_h + 26)
-    pad_l, pad_r, gutter = 148, 12, 50
-    plot_w = w - pad_l - pad_r - 2 * gutter
-    mid_x = pad_l + gutter + plot_w / 2
-    max_abs = max((abs(c["mean_delta"]) for c in cases), default=0.25)
-    scale = max(0.25, max_abs)
+    deltas = scored["splits"]["all"]["per_case_deltas"]
+    # Show moving cases first when there are many cases so the chart stays readable
+    ordered = sorted(deltas, key=lambda x: (-abs(x["mean_delta"]), x["case"]))
+    shown = ordered[:20]
+    omitted_ties = len(ordered) - len(shown)
+
+    w = 680
+    row_h = 24
+    pad_l, pad_r, pad_t, pad_b = 200, 62, 26, 26
+    plot_w = w - pad_l - pad_r
+    h = pad_t + row_h * max(1, len(shown)) + pad_b + (18 if omitted_ties else 0)
+    mid_x = pad_l + plot_w / 2
 
     parts = [
-        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Case-by-case win or loss chart">',
-        f'<line x1="{mid_x:.1f}" y1="22" x2="{mid_x:.1f}" y2="{h - 22}" stroke="#64748b" stroke-dasharray="3 3"/>',
-        f'<text x="{mid_x - 10:.1f}" y="14" text-anchor="end" fill="#fca5a5" font-size="9.5">&larr; Old better</text>',
-        f'<text x="{mid_x + 10:.1f}" y="14" text-anchor="start" fill="#6ee7b7" font-size="9.5">New better &rarr;</text>',
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Per-case score difference between Old and New">',
+        f'<line x1="{mid_x:.1f}" y1="{pad_t - 4}" x2="{mid_x:.1f}" y2="{pad_t + row_h * max(1, len(shown))}" stroke="#64748b" stroke-dasharray="3 3"/>',
+        f'<text x="{mid_x:.1f}" y="15" text-anchor="middle" fill="#94a3b8" font-size="10">No change (0)</text>',
+        f'<text x="{pad_l}" y="15" fill="#f43f5e" font-size="10">&larr; Old won</text>',
+        f'<text x="{w - pad_r}" y="15" text-anchor="end" fill="#34d399" font-size="10">New won &rarr;</text>',
     ]
-    for idx, c in enumerate(cases):
-        y = 32 + idx * row_h
-        d = c["mean_delta"]
-        bw = (abs(d) / scale) * (plot_w / 2)
+    for idx, item in enumerate(shown):
+        y = pad_t + idx * row_h + 3
+        d = item["mean_delta"]
+        bw = abs(d) * (plot_w / 2)
         bx = mid_x if d >= 0 else mid_x - bw
         fill = "#34d399" if d > 0 else ("#f43f5e" if d < 0 else "#64748b")
-        lbl = c["case"] if len(c["case"]) <= 20 else c["case"][:19] + "…"
+        lbl = item["case"] if len(item["case"]) <= 28 else item["case"][:26] + "..."
         parts.append(f'<text x="{pad_l - 6}" y="{y + 12}" text-anchor="end" fill="#cbd5e1" font-size="10">{_esc(lbl)}</text>')
         parts.append(f'<rect x="{bx:.1f}" y="{y + 2}" width="{max(2.0, bw):.1f}" height="14" rx="3" fill="{fill}"/>')
         tx = (bx + bw + 4) if d >= 0 else (bx - 4)
         anchor = "start" if d >= 0 else "end"
         parts.append(f'<text x="{tx:.1f}" y="{y + 12}" text-anchor="{anchor}" fill="{fill}" font-size="10">{_signed_pct(d)}</text>')
+    if omitted_ties:
+        parts.append(
+            f'<text x="{mid_x:.1f}" y="{h - 6}" text-anchor="middle" fill="#94a3b8" font-size="10">'
+            f'+ {omitted_ties} additional tied cases omitted from chart (see table below)</text>'
+        )
     parts.append("</svg>")
     return "".join(parts)
 
@@ -294,10 +449,11 @@ def render_html_report(
     weak_recall: float | None = None,
     title: str = "Evaluation Report",
 ) -> str:
-    """Render a zero-dependency interactive HTML report explaining eval scores, power, and presumptions."""
+    """Render a zero-dependency interactive HTML report explaining eval scores, power, precision, and presumptions."""
     verdict = scored["verdict"]
     verdict_labels = {
         "supported": ("Proven Win", "badge-good"),
+        "precision_supported": ("Proven Precision Win", "badge-good"),
         "directional_positive": ("Promising — Needs More Data", "badge-warn"),
         "inconclusive": ("Inconclusive / Noise", "badge-muted"),
         "underpowered": ("Too Few Runs", "badge-bad"),
@@ -307,13 +463,15 @@ def render_html_report(
 
     all_s = scored["splits"]["all"]
     ho_s = scored["splits"]["heldout"]
+    obs_s = scored["splits"].get("observable")
     gr = scored["guardrails"]
+    prec = scored.get("precision") or {}
+    by_lang = scored.get("by_lang") or {}
     case_sf = all_s["case_level_sign_flip"]
     sf_method_label = "Exact" if case_sf.get("method") == "exact" else "Monte Carlo"
     warnings = scored.get("presumption_warnings") or []
     what_happened, luck_line, next_step = _build_plain_tldr(scored, sanity_gate, weak_recall)
 
-    # Build presumption, sanity-gate, and guardrail audit items
     audit_items = []
     if sanity_gate is not None:
         for check_name, passed in (sanity_gate.get("checks") or {}).items():
@@ -332,39 +490,101 @@ def render_html_report(
     if not audit_items:
         audit_items.append('<li class="audit-ok">All automated guardrail and statistical presumption checks passed cleanly.</li>')
 
-    # Per-defect table rows
     has_ens = "ensemble_draw" in scored
     ens_mode = scored.get("ensemble_mode", "pure")
     ens_draw = scored.get("ensemble_draw", 4)
     ens_b_key = "hybrid_ab_p_2plus" if ens_mode == "hybrid" else "arm_b_p_2plus"
     ens_label = f"{ens_draw}-Agent Team (Hybrid 2+)" if ens_mode == "hybrid" else f"{ens_draw}-Agent Team (New 2+)"
+    has_lang = any("lang" in r for r in scored["per_defect"])
+    has_ctx = any("context_sufficient" in r for r in scored["per_defect"])
+    has_row_fp = any("arm_a_fp" in r for r in scored["per_defect"])
 
     defect_rows = []
     for row in scored["per_defect"]:
         dir_cls = {"improved": "dir-up", "regressed": "dir-down", "tied": "dir-tie"}[row["direction"]]
         split_human = "Practice" if row["split"] == "dev" else "Unseen"
+        lang_val = row.get("lang", "")
+        ctx_val = row.get("context_sufficient")
+        fp_fixed = (row.get("arm_a_fp", 0) > row.get("arm_b_fp", 0)) if has_row_fp else False
+        lang_cell = f'<td><span class="pill pill-lang">{_esc(lang_val or "-")}</span></td>' if has_lang else ""
+        ctx_cell = ""
+        if has_ctx:
+            ctx_lbl = "Yes" if ctx_val is True else ("No (blocked)" if ctx_val is False else "-")
+            ctx_cls = "dir-up" if ctx_val is True else "muted"
+            ctx_cell = f'<td class="{ctx_cls}">{ctx_lbl}</td>'
+        fp_cell = ""
+        if has_row_fp:
+            fa, fb = row.get("arm_a_fp"), row.get("arm_b_fp")
+            if fa is not None and fb is not None:
+                fcls = "dir-up" if fb < fa else ("dir-down" if fb > fa else "muted")
+                fp_cell = f'<td class="{fcls}">{fa} &rarr; {fb}</td>'
+            else:
+                fp_cell = '<td class="muted">-</td>'
         ens_cell = ""
         if has_ens:
             ens_cell = f'<td>{_pct(row.get("arm_a_p_2plus"))} &rarr; <strong>{_pct(row.get(ens_b_key))}</strong></td>'
         defect_rows.append(
-            f'<tr data-split="{_esc(row["split"])}">'
+            f'<tr data-split="{_esc(row["split"])}" data-dir="{_esc(row["direction"])}" '
+            f'data-lang="{_esc(lang_val)}" data-obs="{"1" if ctx_val is True else "0"}" '
+            f'data-fpfixed="{"1" if fp_fixed else "0"}" data-search="{_esc((row["case"] + " " + row["defect"] + " " + lang_val).lower())}">'
             f'<td><code>{_esc(row["case"])}</code></td>'
             f'<td>{_esc(row["defect"])}</td>'
+            f'{lang_cell}'
             f'<td><span class="pill pill-{_esc(row["split"])}">{split_human}</span></td>'
+            f'{ctx_cell}'
             f'<td>{_esc(row["arm_a"])} ({_pct(row["arm_a_rate"])})</td>'
             f'<td>{_esc(row["arm_b"])} ({_pct(row["arm_b_rate"])})</td>'
             f'<td class="{dir_cls}">{_signed_pct(row["delta"])}</td>'
+            f'{fp_cell}'
             f'<td>{row["fisher_p"] * 100:.1f}% <span class="muted">(p={row["fisher_p"]:.3f})</span></td>'
             f'{ens_cell}'
             f'</tr>'
         )
 
+    lang_options = "".join(f'<option value="{_esc(k)}">{_esc(k)} ({by_lang[k]["n_cases"]})</option>' for k in sorted(by_lang))
+    fp_kpi_sub = f"FP/run: {gr['arm_a_fp_per_trial']:.3f} &rarr; {gr['arm_b_fp_per_trial']:.3f}"
+    if prec.get("clean_fisher_p") is not None:
+        fp_kpi_sub += f" (clean p={prec['clean_fisher_p']:.4f})"
+    obs_kpi_html = ""
+    if obs_s and obs_s.get("n_defects", 0) > 0:
+        obs_kpi_html = (
+            f'<div class="kpi">'
+            f'<div class="k">Observable Bugs Only</div>'
+            f'<div class="v">{_pct(obs_s["arm_a_rate"])} &rarr; {_pct(obs_s["arm_b_rate"])}</div>'
+            f'<div class="s">{_signed_pct(obs_s["delta"])} across {obs_s["n_defects"]} context-sufficient bugs</div>'
+            f'</div>'
+        )
+    precision_section_html = (
+        '<div class="grid2" style="margin-top:16px;">'
+        '<div class="card" style="margin-bottom:0;">'
+        '<h2>3b. Did False Alarms Drop? (Precision &amp; Clean-Code Restraint)</h2>'
+        '<div class="howto"><strong>How to read this:</strong> Catching bugs is useless if New cries wolf on clean code. '
+        'For <strong>Clean-Code Accuracy</strong>, a longer green bar is better. For <strong>False Alarms</strong>, a shorter green bar is better.</div>'
+        f'{_render_precision_svg(scored)}'
+        '</div>'
+        + (
+            '<div class="card" style="margin-bottom:0;">'
+            '<h2>3c. How Did It Perform By Language?</h2>'
+            '<div class="howto"><strong>How to read this:</strong> Breaks down bug-catching and false-alarm changes by language so you immediately see where New wins vs. where blind spots remain.</div>'
+            f'{_render_lang_breakdown_svg(by_lang)}'
+            '</div>'
+            if by_lang
+            else '<div class="card" style="margin-bottom:0;"><h2>3c. Safety &amp; False-Alarm Summary</h2>'
+                 '<div class="howto"><strong>How to read this:</strong> Add optional <code>"lang"</code> tags on defect rows to unlock a per-language breakdown chart here.</div>'
+                 f'<p class="sub">Total false positives: <strong>{gr["arm_a_false_positives"]} &rarr; {gr["arm_b_false_positives"]}</strong> '
+                 f'| Harmful fixes: <strong>{gr["arm_a_harmful_fixes"]} &rarr; {gr["arm_b_harmful_fixes"]}</strong> '
+                 f'| Clean-code specificity: <strong>{_esc(gr["arm_a_clean_specificity"])} &rarr; {_esc(gr["arm_b_clean_specificity"])}</strong>.</p></div>'
+        )
+        + '</div>'
+    )
+
+    slider_max_cases = max(60, all_s["n_cases"] + 10)
     sim_init = {
         "p0": max(0.05, min(0.90, round(all_s["arm_a_rate"], 2))),
         "lift": max(0.02, min(0.40, round(max(0.05, abs(all_s["delta"])), 2))),
-        "cases": max(2, min(40, all_s["n_cases"])),
+        "cases": max(2, min(slider_max_cases, all_s["n_cases"])),
         "reps": max(1, min(20, min(scored["observed_min_replicates"]["arm_a"], scored["observed_min_replicates"]["arm_b"]))),
-        "icc": 0.40,
+        "icc": 0.30,
     }
     raw_payload = {"scored": scored, "sanity_gate": sanity_gate, "fisher_dist": fisher_dist}
 
@@ -381,7 +601,7 @@ def render_html_report(
   }}
   * {{ box-sizing: border-box; }}
   body {{ margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.55; }}
-  .wrap {{ max-width: 1120px; margin: 0 auto; padding: 24px 20px 64px; }}
+  .wrap {{ max-width: 1160px; margin: 0 auto; padding: 24px 20px 64px; }}
   h1 {{ margin: 0 0 6px; font-size: 1.65rem; }}
   h2 {{ margin: 0 0 8px; font-size: 1.12rem; color: #f8fafc; }}
   p.sub {{ margin: 0 0 12px; color: var(--muted); font-size: 0.9rem; }}
@@ -396,12 +616,12 @@ def render_html_report(
   .badge-warn {{ background: rgba(245,158,11,0.16); color: var(--warn); border: 1px solid rgba(245,158,11,0.4); }}
   .badge-bad {{ background: rgba(244,63,94,0.16); color: var(--bad); border: 1px solid rgba(244,63,94,0.4); }}
   .badge-muted {{ background: rgba(148,163,184,0.16); color: var(--muted); border: 1px solid rgba(148,163,184,0.35); }}
-  .kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; margin-top: 16px; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-top: 16px; }}
   .kpi {{ background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }}
   .kpi .k {{ font-size: 0.78rem; color: #cbd5e1; font-weight: 600; }}
-  .kpi .v {{ font-size: 1.25rem; font-weight: 700; margin-top: 4px; color: #f8fafc; }}
+  .kpi .v {{ font-size: 1.22rem; font-weight: 700; margin-top: 4px; color: #f8fafc; }}
   .kpi .s {{ font-size: 0.78rem; color: var(--muted); margin-top: 3px; }}
-  .grid2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; margin-bottom: 16px; }}
+  .grid2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); gap: 16px; margin-bottom: 16px; }}
   .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 16px; }}
   .chart-svg {{ width: 100%; height: auto; display: block; }}
   ul.audit {{ list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }}
@@ -409,18 +629,21 @@ def render_html_report(
   .audit-ok {{ background: rgba(52,211,153,0.1); border-left: 3px solid var(--good); }}
   .audit-warn {{ background: rgba(245,158,11,0.1); border-left: 3px solid var(--warn); }}
   .audit-fail {{ background: rgba(244,63,94,0.12); border-left: 3px solid var(--bad); }}
-  table {{ width: 100%; border-collapse: collapse; font-size: 0.88rem; }}
-  th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }}
-  th {{ color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.86rem; }}
+  th, td {{ text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); }}
+  th {{ color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; }}
   .dir-up {{ color: var(--good); font-weight: 600; }}
   .dir-down {{ color: var(--bad); font-weight: 600; }}
   .dir-tie {{ color: var(--muted); }}
-  .pill {{ padding: 2px 7px; border-radius: 6px; font-size: 0.75rem; font-weight: 600; }}
+  .pill {{ padding: 2px 7px; border-radius: 6px; font-size: 0.74rem; font-weight: 600; }}
   .pill-dev {{ background: rgba(56,189,248,0.15); color: var(--accent); }}
   .pill-heldout {{ background: rgba(167,139,250,0.18); color: #c4b5fd; }}
+  .pill-lang {{ background: rgba(148,163,184,0.16); color: #e2e8f0; }}
   .controls {{ display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center; }}
-  button.btn {{ background: #1e293b; color: var(--text); border: 1px solid #334155; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 0.83rem; }}
+  button.btn, select.ctrl, input.ctrl {{ background: #1e293b; color: var(--text); border: 1px solid #334155; border-radius: 6px; padding: 6px 10px; font-size: 0.82rem; }}
+  button.btn {{ cursor: pointer; }}
   button.btn.active, button.btn:hover {{ background: #334155; border-color: var(--accent); }}
+  label.chk {{ display: inline-flex; align-items: center; gap: 5px; font-size: 0.82rem; color: #cbd5e1; cursor: pointer; padding: 4px 8px; border: 1px solid #334155; border-radius: 6px; background: #1e293b; }}
   .preset-bar {{ display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; align-items: center; }}
   .preset-bar span {{ font-size: 0.82rem; color: var(--muted); font-weight: 600; }}
   .sliders {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 14px; }}
@@ -457,32 +680,28 @@ def render_html_report(
         <div class="v">{_pct(all_s["arm_a_rate"])} &rarr; {_pct(all_s["arm_b_rate"])}</div>
         <div class="s">{_signed_pct(all_s["delta"])} ({_esc(all_s["arm_a_pooled"])} vs {_esc(all_s["arm_b_pooled"])} bug checks)</div>
       </div>
+      {obs_kpi_html}
       <div class="kpi">
         <div class="k">Score on Unseen Tests</div>
         <div class="v">{_signed_pct(ho_s.get("delta"))}</div>
         <div class="s">{ho_s.get("n_cases", 0)} unseen cases / {ho_s.get("n_defects", 0)} bugs &mdash; did it generalize?</div>
       </div>
       <div class="kpi">
-        <div class="k">Luck Chance (All Runs)</div>
-        <div class="v">{all_s["pooled_fisher_p"] * 100:.1f}%</div>
-        <div class="s">Goal: &lt; 5% (Fisher p = {all_s["pooled_fisher_p"]:.4f})</div>
-      </div>
-      <div class="kpi">
-        <div class="k">Luck Chance (Per Test Case)</div>
-        <div class="v">{case_sf["p_two_sided"] * 100:.1f}%</div>
-        <div class="s">{_esc(sf_method_label)} Case-Level Sign-Flip p = {case_sf["p_two_sided"]:.4f} across {case_sf["n_units"]} cases</div>
+        <div class="k">Recall Luck Chance (All / Per Case)</div>
+        <div class="v">{all_s["pooled_fisher_p"] * 100:.1f}% / {case_sf["p_two_sided"] * 100:.1f}%</div>
+        <div class="s">Fisher p = {all_s["pooled_fisher_p"]:.4f} | {_esc(sf_method_label)} Case-Level Sign-Flip p = {case_sf["p_two_sided"]:.4f}</div>
       </div>
       <div class="kpi">
         <div class="k">False-Alarm Check (Clean Code)</div>
         <div class="v">{_esc(gr["arm_a_clean_specificity"])} &rarr; {_esc(gr["arm_b_clean_specificity"])}</div>
-        <div class="s">Stayed quiet on bug-free code (FP/run: {gr["arm_a_fp_per_trial"]:.3f} &rarr; {gr["arm_b_fp_per_trial"]:.3f})</div>
+        <div class="s">{fp_kpi_sub}</div>
       </div>
     </div>
   </div>
 
   <div class="card">
     <h2>1. Could This Test Be Tricking Us? (Presumptions &amp; Safety Audit)</h2>
-    <div class="howto"><strong>How to read this:</strong> Even a big score jump can be fake if the test was too easy, if one lucky case drove everything, if New memorized the practice cases, or if New just started complaining about everything. Any red or yellow box below tells you what to watch out for.</div>
+    <div class="howto"><strong>How to read this:</strong> Even a big score jump can be fake if the test was too easy, if one lucky case drove everything, if New memorized the practice cases, if many packets lacked context, or if New just started complaining about everything.</div>
     <ul class="audit">{"".join(audit_items)}</ul>
   </div>
 
@@ -494,20 +713,22 @@ def render_html_report(
     </div>
     <div class="card" style="margin-bottom:0;">
       <h2>3. Did It Generalize — or Just Memorize Practice Tests?</h2>
-      <div class="howto"><strong>How to read this:</strong> Each dot is the measured catch rate; the horizontal line is the 95% uncertainty range (shorter line = more runs = more certainty). If <strong>New beats Old on Practice (Dev)</strong> but falls back on <strong>Unseen (Held-out)</strong>, you overfit.</div>
+      <div class="howto"><strong>How to read this:</strong> Each dot is the measured catch rate; the horizontal line is the 95% uncertainty range (shorter line = more certainty). If <strong>New beats Old on Practice (Dev)</strong> but falls back on <strong>Unseen (Held-out)</strong>, you overfit.</div>
       {_render_forest_plot_svg(scored)}
     </div>
   </div>
 
+  {precision_section_html}
+
   <div class="grid2" style="margin-top:16px;">
     <div class="card" style="margin-bottom:0;">
-      <h2>4a. How Likely Is This Gap From Pure Luck?</h2>
-      <div class="howto"><strong>How to read this:</strong> Pretend Old and New were identical twins. Each bar shows how likely a score is by coin-flip luck. <strong>Grey</strong> = ordinary luck. <strong>Yellow + Red</strong> = results at least as lopsided as ours. Add up all colored bars to get the luck % (we want <strong>under 5%</strong>).</div>
+      <h2>4a. How Likely Is This Recall Gap From Pure Luck?</h2>
+      <div class="howto"><strong>How to read this:</strong> Pretend Old and New were identical twins. Each bar shows how likely a score is by coin-flip luck. <strong>Grey</strong> = ordinary luck. <strong>Yellow + Red</strong> = results at least as lopsided as ours. Add up all colored bars to get the luck % (goal: <strong>under 5%</strong>).</div>
       {_render_fisher_histogram_svg(fisher_dist)}
     </div>
     <div class="card" style="margin-bottom:0;">
       <h2>4b. Did It Help Across Different Cases, or Just One?</h2>
-      <div class="howto"><strong>How to read this:</strong> One easy case tested 20 times can fool Chart 4a. Here, every distinct test case gets <strong>one equal vote</strong>. Green bars pointing right mean New won that case; red bars pointing left mean Old won. ({_esc(sf_method_label)} Case-Level Sign-Flip p = {case_sf["p_two_sided"]:.4f}, one-sided p = {case_sf["p_positive"]:.4f}.)</div>
+      <div class="howto"><strong>How to read this:</strong> One easy case tested 20 times can fool Chart 4a. Here, every distinct test case gets <strong>one equal vote</strong>. Green bars pointing right mean New won; red bars pointing left mean Old won. ({_esc(sf_method_label)} Case-Level Sign-Flip p = {case_sf["p_two_sided"]:.4f}, one-sided p = {case_sf["p_positive"]:.4f}.)</div>
       {_render_case_deltas_svg(scored)}
     </div>
   </div>
@@ -540,7 +761,7 @@ def render_html_report(
       <div class="slider-box">
         <label>Different test cases<strong id="lbl-cases"></strong></label>
         <div class="hint">Distinct bugs/commits. Adding new cases is the #1 way to get certainty.</div>
-        <input id="sl-cases" type="range" min="2" max="40" step="1">
+        <input id="sl-cases" type="range" min="2" max="{slider_max_cases}" step="1">
       </div>
       <div class="slider-box">
         <label>Retries per case<strong id="lbl-reps"></strong></label>
@@ -559,16 +780,35 @@ def render_html_report(
 
   <div class="card">
     <h2>6. Every Single Bug, Side by Side</h2>
-    <p class="sub">Filter between Practice (Dev) and Unseen (Held-out) bugs to see exactly which ones flipped from misses to catches.</p>
+    <p class="sub">Slice by split, outcome, language, or search term to inspect exact per-case catches and false-alarm fixes. <strong id="row-count"></strong></p>
     <div class="controls">
-      <button class="btn active" type="button" onclick="filterSplit('all', this)">All ({all_s["n_defects"]})</button>
-      <button class="btn" type="button" onclick="filterSplit('dev', this)">Practice / Dev ({scored["splits"]["dev"]["n_defects"]})</button>
-      <button class="btn" type="button" onclick="filterSplit('heldout', this)">Unseen / Held-out ({ho_s["n_defects"]})</button>
+      <button class="btn split-btn active" type="button" onclick="setSplit('all', this)">All ({all_s["n_defects"]})</button>
+      <button class="btn split-btn" type="button" onclick="setSplit('dev', this)">Practice / Dev ({scored["splits"]["dev"]["n_defects"]})</button>
+      <button class="btn split-btn" type="button" onclick="setSplit('heldout', this)">Unseen / Held-out ({ho_s["n_defects"]})</button>
+      <select id="flt-outcome" class="ctrl" onchange="applyTableFilters()">
+        <option value="all">Outcome: Any</option>
+        <option value="improved">Recall Improved</option>
+        <option value="tied">Recall Tied</option>
+        <option value="regressed">Recall Regressed</option>
+        {'<option value="fpfixed">False Alarms Reduced</option>' if has_row_fp else ''}
+      </select>
+      {f'<select id="flt-lang" class="ctrl" onchange="applyTableFilters()"><option value="all">Language: All</option>{lang_options}</select>' if has_lang else ''}
+      {'<label class="chk"><input id="flt-obs" type="checkbox" onchange="applyTableFilters()"> Observable only</label>' if has_ctx else ''}
+      <input id="flt-search" class="ctrl" type="search" placeholder="Search case or bug..." oninput="applyTableFilters()">
     </div>
     <div style="overflow-x:auto;">
       <table id="defect-table">
         <thead>
-          <tr><th>Test Case</th><th>Bug</th><th>Split</th><th>Old Caught</th><th>New Caught</th><th>Change</th><th>Luck Chance</th>{f"<th>{_esc(ens_label)}</th>" if has_ens else ""}</tr>
+          <tr>
+            <th>Test Case</th><th>Bug</th>
+            {'<th>Lang</th>' if has_lang else ''}
+            <th>Split</th>
+            {'<th>Observable</th>' if has_ctx else ''}
+            <th>Old Caught</th><th>New Caught</th><th>Change</th>
+            {'<th>False Alarms</th>' if has_row_fp else ''}
+            <th>Luck Chance</th>
+            {f"<th>{_esc(ens_label)}</th>" if has_ens else ""}
+          </tr>
         </thead>
         <tbody>{"".join(defect_rows)}</tbody>
       </table>
@@ -590,13 +830,39 @@ def render_html_report(
 <script>
 const SIM_INIT = {_safe_json_for_script(sim_init)};
 const RAW_PAYLOAD = {_safe_json_for_script(raw_payload)};
+let ACTIVE_SPLIT = 'all';
 
-function filterSplit(split, btn) {{
-  document.querySelectorAll('.controls .btn').forEach(b => b.classList.remove('active'));
+function setSplit(split, btn) {{
+  ACTIVE_SPLIT = split;
+  document.querySelectorAll('.split-btn').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
-  document.querySelectorAll('#defect-table tbody tr').forEach(tr => {{
-    tr.style.display = (split === 'all' || tr.dataset.split === split) ? '' : 'none';
+  applyTableFilters();
+}}
+
+function applyTableFilters() {{
+  const outcome = document.getElementById('flt-outcome').value;
+  const langEl = document.getElementById('flt-lang');
+  const lang = langEl ? langEl.value : 'all';
+  const obsEl = document.getElementById('flt-obs');
+  const obsOnly = obsEl ? obsEl.checked : false;
+  const q = (document.getElementById('flt-search').value || '').trim().toLowerCase();
+  const rows = document.querySelectorAll('#defect-table tbody tr');
+  let shown = 0;
+  rows.forEach(tr => {{
+    let ok = true;
+    if (ACTIVE_SPLIT !== 'all' && tr.dataset.split !== ACTIVE_SPLIT) ok = false;
+    if (outcome === 'fpfixed') {{
+      if (tr.dataset.fpfixed !== '1') ok = false;
+    }} else if (outcome !== 'all' && tr.dataset.dir !== outcome) {{
+      ok = false;
+    }}
+    if (lang !== 'all' && tr.dataset.lang !== lang) ok = false;
+    if (obsOnly && tr.dataset.obs !== '1') ok = false;
+    if (q && !(tr.dataset.search || '').includes(q)) ok = false;
+    tr.style.display = ok ? '' : 'none';
+    if (ok) shown++;
   }});
+  document.getElementById('row-count').textContent = `Showing ${{shown}} of ${{rows.length}} rows.`;
 }}
 
 function copyJson(btn) {{
@@ -610,7 +876,7 @@ function applyPreset(name) {{
   let cfg = SIM_INIT;
   if (name === 'one_retry') cfg = {{ p0: 0.35, lift: 0.12, cases: 5, reps: 1, icc: 0.40 }};
   else if (name === 'repeat_trap') cfg = {{ p0: 0.35, lift: 0.10, cases: 6, reps: 20, icc: 0.50 }};
-  else if (name === 'works') cfg = {{ p0: 0.35, lift: 0.15, cases: 28, reps: 6, icc: 0.40 }};
+  else if (name === 'works') cfg = {{ p0: 0.35, lift: 0.20, cases: 40, reps: 6, icc: 0.30 }};
   document.getElementById('sl-p0').value = cfg.p0;
   document.getElementById('sl-lift').value = cfg.lift;
   document.getElementById('sl-cases').value = cfg.cases;
@@ -619,7 +885,6 @@ function applyPreset(name) {{
   updateSim();
 }}
 
-// Abramowitz & Stegun 7.1.26 erf approximation for normal CDF (zero external libs)
 function normCdf(x) {{
   const sign = x < 0 ? -1 : 1;
   const ax = Math.abs(x) / Math.SQRT2;
@@ -629,16 +894,16 @@ function normCdf(x) {{
 }}
 
 function computePower(p0, lift, cases, reps, icc) {{
-  const p2 = Math.min(0.999, Math.max(0.001, p0 + lift));
+  const p1 = Math.min(0.99, p0 + lift);
   const deff = 1.0 + (reps - 1) * icc;
   const nEff = (cases * reps) / deff;
-  const pBar = (p0 + p2) / 2.0;
+  const pBar = (p0 + p1) / 2.0;
   const seNull = Math.sqrt(2.0 * pBar * (1.0 - pBar) / nEff);
-  const seAlt = Math.sqrt((p0 * (1.0 - p0) + p2 * (1.0 - p2)) / nEff);
-  if (seAlt <= 0) return 0;
-  const zCrit = 1.959964;
-  const z = (Math.abs(p2 - p0) - zCrit * seNull) / seAlt;
-  return Math.max(0, Math.min(1, normCdf(z)));
+  const seAlt = Math.sqrt((p0 * (1.0 - p0) + p1 * (1.0 - p1)) / nEff);
+  if (seAlt <= 0) return 1.0;
+  const zCrit = 1.959963984540054;
+  const zPow = (Math.abs(p1 - p0) - zCrit * seNull) / seAlt;
+  return Math.max(0.0, Math.min(1.0, normCdf(zPow)));
 }}
 
 function updateSim() {{
@@ -704,6 +969,7 @@ function updateSim() {{
 }}
 
 applyPreset('actual');
+applyTableFilters();
 ['sl-p0', 'sl-lift', 'sl-cases', 'sl-reps', 'sl-icc'].forEach(id => document.getElementById(id).addEventListener('input', updateSim));
 </script>
 </body>

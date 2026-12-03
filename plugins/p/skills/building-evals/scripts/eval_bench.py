@@ -738,6 +738,8 @@ def score_ab(
     seen_pairs: set[tuple[str, str]] = set()
     case_runs_a: dict[str, int] = {}
     case_runs_b: dict[str, int] = {}
+    case_fps: dict[str, tuple[str, int, int]] = {}
+    has_ctx_flag = False
     for idx, row in enumerate(defects):
         if not isinstance(row, dict):
             raise ValueError(f"defect row {idx} must be an object")
@@ -769,6 +771,32 @@ def score_ab(
         case_runs_a[cid] = max(case_runs_a.get(cid, 0), n_a)
         case_runs_b[cid] = max(case_runs_b.get(cid, 0), n_b)
 
+        ctx_ok = row.get("context_sufficient")
+        if ctx_ok is not None:
+            if type(ctx_ok) is not bool:
+                raise ValueError(f"defect {cid}/{dk} context_sufficient must be a boolean")
+            has_ctx_flag = True
+        lang = row.get("lang")
+        if lang is not None:
+            if not isinstance(lang, str) or not lang.strip():
+                raise ValueError(f"defect {cid}/{dk} lang must be a non-empty string")
+            lang = lang.strip()
+        category = row.get("category")
+        if category is not None:
+            if not isinstance(category, str) or not category.strip():
+                raise ValueError(f"defect {cid}/{dk} category must be a non-empty string")
+            category = category.strip()
+        row_fp_a = row.get("arm_a_fp")
+        row_fp_b = row.get("arm_b_fp")
+        if (row_fp_a is None) != (row_fp_b is None):
+            raise ValueError(f"defect {cid}/{dk} must provide both arm_a_fp and arm_b_fp together")
+        if row_fp_a is not None:
+            _require_nonneg_int(row_fp_a, f"defect {cid}/{dk} arm_a_fp")
+            _require_nonneg_int(row_fp_b, f"defect {cid}/{dk} arm_b_fp")
+            if cid in case_fps and (case_fps[cid][1], case_fps[cid][2]) != (row_fp_a, row_fp_b):
+                raise ValueError(f"case {cid!r} has conflicting per-case arm_a_fp/arm_b_fp counts across defects")
+            case_fps[cid] = (split, row_fp_a, row_fp_b)
+
         rate_a = h_a / n_a
         rate_b = h_b / n_b
         p_val = fisher_exact_two_sided(h_a, n_a - h_a, h_b, n_b - h_b)
@@ -785,6 +813,15 @@ def score_ab(
             "fisher_p": p_val,
             "direction": direction,
         }
+        if ctx_ok is not None:
+            entry["context_sufficient"] = ctx_ok
+        if lang is not None:
+            entry["lang"] = lang
+        if category is not None:
+            entry["category"] = category
+        if row_fp_a is not None:
+            entry["arm_a_fp"] = row_fp_a
+            entry["arm_b_fp"] = row_fp_b
         if ensemble_draw is not None:
             entry.update(
                 exact_ensemble_probs(h_a, n_a, h_b, n_b, draw=ensemble_draw, mode=ensemble_mode)
@@ -844,6 +881,33 @@ def score_ab(
         "dev": summarize([r for r in per_defect if r["split"] == "dev"]),
         "heldout": summarize([r for r in per_defect if r["split"] == "heldout"]),
     }
+    if has_ctx_flag:
+        obs_rows = [r for r in per_defect if r.get("context_sufficient") is True]
+        splits["observable"] = summarize(obs_rows)
+        splits["observable_heldout"] = summarize([r for r in obs_rows if r["split"] == "heldout"])
+
+    by_lang: dict[str, dict] = {}
+    lang_rows_map: dict[str, list[dict]] = {}
+    for r in per_defect:
+        if "lang" in r:
+            lang_rows_map.setdefault(r["lang"], []).append(r)
+    for lang_key in sorted(lang_rows_map):
+        lrows = lang_rows_map[lang_key]
+        lsum = summarize(lrows)
+        l_cases = {r["case"] for r in lrows}
+        l_fp_a = sum(case_fps[c][1] for c in l_cases if c in case_fps)
+        l_fp_b = sum(case_fps[c][2] for c in l_cases if c in case_fps)
+        by_lang[lang_key] = {
+            "n_defects": lsum["n_defects"],
+            "n_cases": lsum["n_cases"],
+            "arm_a_rate": lsum["arm_a_rate"],
+            "arm_b_rate": lsum["arm_b_rate"],
+            "delta": lsum["delta"],
+            "arm_a_pooled": lsum["arm_a_pooled"],
+            "arm_b_pooled": lsum["arm_b_pooled"],
+            "arm_a_fp": l_fp_a if any(c in case_fps for c in l_cases) else None,
+            "arm_b_fp": l_fp_b if any(c in case_fps for c in l_cases) else None,
+        }
 
     fp_a = _require_nonneg_int(guardrails.get("arm_a_false_positives", 0), "guardrails.arm_a_false_positives")
     fp_b = _require_nonneg_int(guardrails.get("arm_b_false_positives", 0), "guardrails.arm_b_false_positives")
@@ -867,6 +931,34 @@ def score_ab(
     clean_rate_a = (clean_a_ok / clean_a_n) if clean_a_n > 0 else None
     clean_rate_b = (clean_b_ok / clean_b_n) if clean_b_n > 0 else None
 
+    clean_fisher_p = (
+        fisher_exact_two_sided(clean_a_ok, clean_a_n - clean_a_ok, clean_b_ok, clean_b_n - clean_b_ok)
+        if clean_a_n > 0 and clean_b_n > 0
+        else None
+    )
+    clean_delta = round(clean_rate_b - clean_rate_a, 4) if (clean_rate_a is not None and clean_rate_b is not None) else None
+    fp_all_diffs = [a_fp - b_fp for (_, a_fp, b_fp) in case_fps.values()]
+    fp_ho_diffs = [a_fp - b_fp for (sp, a_fp, b_fp) in case_fps.values() if sp == "heldout"]
+    fp_sf_all = paired_sign_flip_p(fp_all_diffs) if fp_all_diffs else None
+    fp_sf_ho = paired_sign_flip_p(fp_ho_diffs) if fp_ho_diffs else None
+    fp_reduction_pct = round((fp_a - fp_b) / fp_a, 4) if fp_a > 0 else None
+
+    precision_stats = {
+        "arm_a_clean_rate": round(clean_rate_a, 4) if clean_rate_a is not None else None,
+        "arm_b_clean_rate": round(clean_rate_b, 4) if clean_rate_b is not None else None,
+        "arm_a_clean_wilson_95ci": list(wilson_ci(clean_a_ok, clean_a_n)) if clean_a_n > 0 else None,
+        "arm_b_clean_wilson_95ci": list(wilson_ci(clean_b_ok, clean_b_n)) if clean_b_n > 0 else None,
+        "clean_delta": clean_delta,
+        "clean_fisher_p": clean_fisher_p,
+        "fp_reduction_pct": fp_reduction_pct,
+        "fp_sign_flip_all": fp_sf_all,
+        "fp_sign_flip_heldout": fp_sf_ho,
+        "per_case_fp_diffs": [
+            {"case": cid, "split": sp, "arm_a_fp": a_fp, "arm_b_fp": b_fp, "fp_reduction": a_fp - b_fp}
+            for cid, (sp, a_fp, b_fp) in case_fps.items()
+        ],
+    }
+
     guardrail_issues = []
     if fp_rate_b > fp_rate_a + 1e-12:
         guardrail_issues.append(
@@ -889,6 +981,18 @@ def score_ab(
     heldout_delta = splits["heldout"]["delta"] if has_heldout else 0.0
     p_all = splits["all"]["pooled_fisher_p"]
 
+    clean_sig_win = (
+        clean_delta is not None
+        and clean_delta > 0
+        and clean_fisher_p is not None
+        and clean_fisher_p < 0.05
+    )
+    fp_ho_sig_win = (
+        fp_sf_ho is not None
+        and fp_sf_ho["mean_diff"] > 0
+        and fp_sf_ho["p_two_sided"] < 0.05
+    )
+
     if underpowered:
         verdict = "underpowered"
         reason = f"minimum replicates per arm ({min(min_n_a or 0, min_n_b or 0)}) is below required floor ({min_replicates})"
@@ -904,6 +1008,18 @@ def score_ab(
     elif all_delta > 0 and heldout_delta > 0 and p_all < 0.05:
         verdict = "supported"
         reason = f"statistically significant lift (all delta=+{all_delta}, heldout delta=+{heldout_delta}, Fisher p={p_all}) with clean guardrails"
+    elif all_delta >= 0 and heldout_delta >= 0 and (clean_sig_win or fp_ho_sig_win):
+        verdict = "precision_supported"
+        parts = []
+        if fp_ho_sig_win:
+            parts.append(
+                f"held-out per-case FP reduction sign-flip p={fp_sf_ho['p_two_sided']} (mean -{fp_sf_ho['mean_diff']}/case)"
+            )
+        if clean_sig_win:
+            parts.append(
+                f"clean specificity +{round(clean_delta * 100, 1)} pts ({clean_a_ok}/{clean_a_n} -> {clean_b_ok}/{clean_b_n}, Fisher p={clean_fisher_p})"
+            )
+        reason = f"statistically significant precision improvement ({'; '.join(parts)}) with non-inferior recall (all delta={all_delta}, heldout delta={heldout_delta})"
     elif all_delta > 0 and heldout_delta > 0 and splits["all"]["regressed"] == 0:
         verdict = "directional_positive"
         reason = f"consistent zero-regression lift across splits (all delta=+{all_delta}, heldout delta=+{heldout_delta}, Fisher p={p_all}); more cases or replicates needed for p < 0.05"
@@ -937,6 +1053,13 @@ def score_ab(
         presumption_warnings.append(
             f"Unequal arm agent-run totals ({agent_runs_a} vs {agent_runs_b}); false-positive and harmful-fix guardrails are compared as per-run rates."
         )
+    if has_ctx_flag:
+        unobs = sum(1 for r in per_defect if r.get("context_sufficient") is False)
+        if unobs / len(per_defect) >= 0.30:
+            presumption_warnings.append(
+                f"{unobs}/{len(per_defect)} ({round(unobs / len(per_defect) * 100, 1)}%) defects lacked sufficient context in the frozen packet "
+                f"(context_sufficient=false); raw recall mixes unobservable bugs with observable ones — inspect the Observable split too."
+            )
 
     output = {
         "schema_version": 1,
@@ -945,6 +1068,7 @@ def score_ab(
         "min_replicates_required": min_replicates,
         "observed_min_replicates": {"arm_a": min_n_a, "arm_b": min_n_b},
         "splits": splits,
+        "precision": precision_stats,
         "guardrails": {
             "arm_a_false_positives": fp_a,
             "arm_b_false_positives": fp_b,
@@ -961,6 +1085,8 @@ def score_ab(
         "presumption_warnings": presumption_warnings,
         "per_defect": per_defect,
     }
+    if by_lang:
+        output["by_lang"] = by_lang
     if ensemble_draw is not None:
         output["ensemble_draw"] = ensemble_draw
         output["ensemble_mode"] = ensemble_mode
@@ -1095,7 +1221,7 @@ def main(argv=None) -> int:
                 ensemble_draw=args.ensemble_draw,
                 ensemble_mode=args.ensemble_mode,
             )
-            code = 0 if out["verdict"] == "supported" else 1
+            code = 0 if out["verdict"] in ("supported", "precision_supported") else 1
     except (ValueError, OSError, UnicodeError, json.JSONDecodeError, subprocess.CalledProcessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

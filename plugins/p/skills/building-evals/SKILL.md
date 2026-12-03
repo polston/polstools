@@ -37,15 +37,19 @@ before its scores can justify changing a prompt, skill, or workflow:
    Prefer real historical `(intro -> later_fix)` pairs from repositories the
    operator owns, isolated at the `intro` snapshot so zero future commits leak.
    Run `<python> <skill-root>/scripts/eval_bench.py mine-history --repo <path>`
-   to extract candidate pairs and regression-test coverage, then verify each
-   selected fix was genuinely catchable on day 1 (not a later requirement change
-   or external runtime quirk).
+   read-only to extract candidate pairs and regression-test coverage. When a
+   single repository has too few pairs to cross the ICC case floor, aggregate
+   pairs across multiple local repositories into a strictly user-local suite
+   outside every Git repository (never commit harvested private data). Verify
+   each selected fix was genuinely catchable on day 1 (mark context-blocked
+   diffs with `"context_sufficient": false` so observable recall stays visible).
 2. **Paired positives + audited clean negatives + held-out split.**
    Every detection, review, or classification benchmark must include:
    - Real positive cases with explicit ground-truth oracles.
    - At least 2 explicitly audited, test-verified **clean negative** cases
      (zero defects / no trigger) to measure false-positive restraint. Never
-     assume an untouched historical commit is bug-free without auditing it.
+     assume an untouched historical commit is bug-free without auditing it —
+     empirically, a substantial share of untouched commits harbor real latent bugs.
    - Separate **dev** and **held-out** (`>= 2` cases) splits. Inspect dev
      failures during error analysis; never echo dev-case specifics into prompts
      or rules, and require gains to hold on held-out cases.
@@ -122,5 +126,5 @@ before its scores can justify changing a prompt, skill, or workflow:
   `{"cases": [{"id": "c1", "split": "dev" | "heldout", "expected_verdict": "has-issues" | "good", "oracle_defects": ["key1"]}]}`
   (`good` cases must declare `oracle_defects: []`; `has-issues` cases must declare at least one key; `heldout` must include at least one positive case).
 - `results.json` (for `score-ab` / `report`):
-  `{"defects": [{"case": "c1", "defect": "key1", "split": "dev" | "heldout", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6}], "guardrails": {"arm_a_false_positives": 0, "arm_b_false_positives": 0, "arm_a_harmful_fixes": 0, "arm_b_harmful_fixes": 0, "arm_a_clean_ok": 15, "arm_a_clean_trials": 16, "arm_b_clean_ok": 12, "arm_b_clean_trials": 12}}`
-  (each `(case, defect)` pair must be unique, and each `case` must belong to a single split).
+  `{"defects": [{"case": "c1", "defect": "key1", "split": "dev" | "heldout", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6, "lang": ".py", "context_sufficient": true, "arm_a_fp": 2, "arm_b_fp": 0}], "guardrails": {"arm_a_false_positives": 0, "arm_b_false_positives": 0, "arm_a_harmful_fixes": 0, "arm_b_harmful_fixes": 0, "arm_a_clean_ok": 15, "arm_a_clean_trials": 16, "arm_b_clean_ok": 12, "arm_b_clean_trials": 12}}`
+  (each `(case, defect)` pair must be unique, and each `case` must belong to a single split; `lang`, `category`, `context_sufficient`, and paired `arm_a_fp`/`arm_b_fp` are optional and unlock the observable split, language breakdown, per-case FP sign-flip, `precision_supported` verdict, and interactive report filters).
