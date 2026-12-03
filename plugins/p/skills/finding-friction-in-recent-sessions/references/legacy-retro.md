@@ -116,7 +116,8 @@ not observable for Codex rows; the pack marks those lines with the observable
 share, and per-session rates divide by it.
 
 Every metric's precise definition, and the measurement that settled it, lives in
-`docs/plans/2026-08-12-retro-design.md`. Read it before arguing with a number.
+`docs/adr/0005-cross-harness-measurement-invariants.md`. Read it before arguing
+with a number.
 
 ## Common mistakes
 

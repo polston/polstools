@@ -31,12 +31,25 @@ not findings. Nothing else in this section has an exception.
 `plugins/p/bin/repo-privacy-audit` catches the mechanical cases. It cannot
 recognise a project name, so that half is on the writer.
 
-## Commit messages never go through a double-quoted shell string
+## Commit messages and pull requests
 
-Backticks and `$(…)` inside `git commit -m "…"` execute and paste their output
-into repository metadata. Use `git commit -F -` fed by a single-quoted
-heredoc, or write no backticks at all. Read the message back afterwards —
-substitution is silent, and nobody re-reads metadata.
+Commit subjects and PR titles feed `CHANGELOG.md` directly (via
+`.github/scripts/release_bump.py`, which strips the Conventional Commits prefix
+and groups entries by category). Write them for a human reader, not a diff dump:
+
+- **Subject / PR title:** `type(scope): plain-English outcome`, at most 72
+  characters, single focus, consistent kebab-case scope (`adequacy-review`,
+  `building-evals`, `retro-eval`, `writing-goals`, `docs`, `ci`, etc.). Phrase
+  it so the description reads cleanly once `type(scope): ` is stripped.
+- **Body / PR description:** concise plain prose explaining **what changed**,
+  **why**, **how**, and **how it affects users, operators, or harnesses**
+  (breaking changes, behavior changes, migration steps, or "none"). Do not dump
+  raw `* sub-commit` logs or symbol-by-symbol tours of internal helpers.
+- **Shell safety:** never pass commit messages through a double-quoted shell
+  string (`git commit -m "…"`), because backticks and `$(…)` execute silently
+  and paste their output into repository metadata. Use `git commit -F -` fed by
+  a single-quoted heredoc, or write no backticks at all, and read the message
+  back afterwards.
 
 ## No behavioral merge without benchmark proof
 
@@ -116,7 +129,9 @@ The default supplies a time bound, not additional task scope or permissions.
   the policy.
 - `plugins/p/tests/` — stdlib `unittest`, no runner or dependency. Run with
   `sh plugins/p/bin/python-launcher -B -m unittest discover -s plugins/p/tests -t plugins/p/tests`.
-- `docs/plans/` — design documents, filename dated.
+- `docs/adr/` — numbered architecture decision records for enduring design
+  boundaries (see `docs/adr/README.md`). One-off task checklists belong in PR
+  descriptions or local notes, not tracked here.
 - Changes under `plugins/p` are versioned automatically on merge to `main` by
   `.github/workflows/release-bump.yml`, which reads Conventional Commits PR
   titles, updates all four version manifests in lockstep, and prepends a

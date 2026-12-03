@@ -230,10 +230,19 @@ class ReleaseBumpTests(unittest.TestCase):
             agents_before,
         )
 
-        # CHANGELOG.md prepended cleanly with trailing (p 1.2.3) stripped
+        # CHANGELOG.md prepended cleanly with date, category heading, and stripped prefix / (p 1.2.3)
         changelog = (self.repo / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertIn("## [1.2.4]\n\n- fix(tool): repair windows handling (#13)\n\n## [1.2.3]", changelog)
+        release_date = data["release_date"]
+        self.assertRegex(release_date, r"^\d{4}-\d{2}-\d{2}$")
+        self.assertIn(
+            f"## [1.2.4] ({release_date})\n\n"
+            "### Bug Fixes\n\n"
+            "- **tool**: repair windows handling (#13)\n\n"
+            "## [1.2.3]",
+            changelog,
+        )
         self.assertNotIn("(p 1.2.3)", changelog)
+        self.assertNotIn("fix(tool):", changelog)
 
         # GitHub output populated
         gh_lines = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
@@ -241,6 +250,40 @@ class ReleaseBumpTests(unittest.TestCase):
         self.assertEqual(gh_lines["current_version"], "1.2.3")
         self.assertEqual(gh_lines["new_version"], "1.2.4")
         self.assertEqual(gh_lines["bump"], "patch")
+
+    def test_apply_groups_breaking_features_fixes_docs_and_other_sections(self):
+        self.write("plugins/p/bin/tool.py", "print('a')\n")
+        self.commit("feat(updater): verify installed files by digest (#21)")
+        self.write("plugins/p/bin/tool.py", "print('b')\n")
+        self.commit("fix: stop overwriting parent session rows (#22)")
+        self.write("plugins/p/EVALUATION.md", "# eval\n")
+        self.commit("docs(eval): clarify privacy boundary (#23)")
+        self.write("plugins/p/bin/tool.py", "print('c')\n")
+        self.commit("refactor(cli)!: drop legacy flag (#24)")
+        self.write("plugins/p/bin/tool.py", "print('d')\n")
+        self.commit("chore: simplify helper layout (#25)")
+
+        proc = self.run_bump("--apply", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["new_version"], "2.0.0")
+        changelog = (self.repo / "CHANGELOG.md").read_text(encoding="utf-8")
+        release_date = data["release_date"]
+        expected = (
+            f"## [2.0.0] ({release_date})\n\n"
+            "### Breaking Changes\n\n"
+            "- **cli**: drop legacy flag (#24)\n\n"
+            "### Features\n\n"
+            "- **updater**: verify installed files by digest (#21)\n\n"
+            "### Bug Fixes\n\n"
+            "- stop overwriting parent session rows (#22)\n\n"
+            "### Documentation\n\n"
+            "- **eval**: clarify privacy boundary (#23)\n\n"
+            "### Other Changes\n\n"
+            "- simplify helper layout (#25)\n\n"
+            "## [1.2.3]"
+        )
+        self.assertIn(expected, changelog)
 
     def test_duplicate_changelog_heading_exits_2(self):
         self.write(
