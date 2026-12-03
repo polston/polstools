@@ -88,6 +88,17 @@ def _build_plain_tldr(scored: dict, sanity_gate: dict | None, weak_recall: float
             + "; ".join(odds_bits)
             + f") — well below the 1-in-20 (5%) bar — while bug recall stayed non-inferior (recall luck chance: {_odds_phrase(p_all)})."
         )
+    elif verdict == "efficiency_supported":
+        eff = scored.get("efficiency") or {}
+        cost_pct = (eff.get("cost_reduction_pct") or 0.0) * 100
+        m_pts = (eff.get("margin") or 0.0) * 100
+        luck_line = (
+            f"Non-inferiority holds within -{m_pts:.1f} pts on both All and Unseen splits "
+            f"(Newcombe one-sided lower bounds: {_signed_pct(eff.get('all_newcombe_one_sided_lower'))} / "
+            f"{_signed_pct(eff.get('heldout_newcombe_one_sided_lower'))}; "
+            f"shifted case sign-flip p = {((eff.get('all_shifted_sign_flip') or {}).get('p_positive', 1.0)):.4f}) "
+            f"while cutting {eff.get('cost_metric', 'cost')} by {cost_pct:.1f}%."
+        )
     else:
         luck_line = (
             f"If Old and New were actually identical, random luck alone would create a recall gap this big "
@@ -113,6 +124,11 @@ def _build_plain_tldr(scored: dict, sanity_gate: dict | None, weak_recall: float
         next_step = (
             "Proven precision win — safe to ship: New dramatically cut false alarms / improved clean-code accuracy "
             "below the 5% luck bar without losing bug-catching recall on unseen tests."
+        )
+    elif verdict == "efficiency_supported":
+        next_step = (
+            "Proven efficiency win — safe to ship: New stayed non-inferior within the allowed margin with clean safety guardrails "
+            "while delivering a substantial cost/token reduction."
         )
     elif verdict == "directional_positive":
         next_step = (
@@ -441,6 +457,139 @@ def _render_case_deltas_svg(scored: dict) -> str:
     return "".join(parts)
 
 
+def _render_e_process_svg(e_proc: dict | None) -> str:
+    """Plot log10 anytime-valid e-value trajectories (E+ and E-) against the safe stopping threshold."""
+    if not e_proc or not e_proc.get("trajectory"):
+        return '<p class="muted">No sequential case trajectory available.</p>'
+    traj = e_proc["trajectory"]
+    thresh = float(e_proc.get("two_sided_threshold", 40.0))
+    import math as _math
+
+    def _log10(v: float) -> float:
+        return _math.log10(max(1e-3, float(v)))
+
+    y_vals = [_log10(thresh), 0.0]
+    for pt in traj:
+        y_vals.append(_log10(pt["e_pos"]))
+        y_vals.append(_log10(pt["e_neg"]))
+    y_min = min(-0.5, min(y_vals) - 0.15)
+    y_max = max(_log10(thresh) + 0.3, max(y_vals) + 0.2)
+    span_y = max(0.5, y_max - y_min)
+
+    w, h = 640, 210
+    pad_l, pad_r, pad_t, pad_b = 54, 24, 24, 34
+    plot_w = w - pad_l - pad_r
+    plot_h = h - pad_t - pad_b
+    n = len(traj)
+
+    def _x(step: int) -> float:
+        if n <= 1:
+            return pad_l + plot_w / 2.0
+        return pad_l + ((step - 1) / (n - 1)) * plot_w
+
+    def _y(lv: float) -> float:
+        return pad_t + plot_h * (1.0 - (lv - y_min) / span_y)
+
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Anytime-valid e-value evidence trajectory">',
+    ]
+    # Baseline E=1 line
+    y_one = _y(0.0)
+    parts.append(f'<line x1="{pad_l}" y1="{y_one:.1f}" x2="{w - pad_r}" y2="{y_one:.1f}" stroke="#334155" stroke-dasharray="3 3"/>')
+    parts.append(f'<text x="{pad_l - 6}" y="{y_one + 3.5:.1f}" text-anchor="end" fill="#94a3b8" font-size="9.5">1x</text>')
+
+    # Stop threshold line
+    y_thr = _y(_log10(thresh))
+    parts.append(f'<line x1="{pad_l}" y1="{y_thr:.1f}" x2="{w - pad_r}" y2="{y_thr:.1f}" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="5 3"/>')
+    parts.append(f'<text x="{pad_l - 6}" y="{y_thr + 3.5:.1f}" text-anchor="end" fill="#f59e0b" font-size="9.5">{thresh:.0f}x</text>')
+    parts.append(f'<text x="{w - pad_r}" y="{y_thr - 4:.1f}" text-anchor="end" fill="#f59e0b" font-size="9.5">Safe early-stop bar ({thresh:.0f}x, anytime &alpha;={e_proc.get("alpha", 0.05)})</text>')
+
+    pts_pos = [f'{_x(p["step"]):.1f},{_y(_log10(p["e_pos"])):.1f}' for p in traj]
+    pts_neg = [f'{_x(p["step"]):.1f},{_y(_log10(p["e_neg"])):.1f}' for p in traj]
+    if len(traj) == 1:
+        x0 = _x(1)
+        parts.append(f'<circle cx="{x0:.1f}" cy="{_y(_log10(traj[0]["e_pos"])):.1f}" r="4" fill="#34d399"/>')
+        parts.append(f'<circle cx="{x0:.1f}" cy="{_y(_log10(traj[0]["e_neg"])):.1f}" r="4" fill="#f43f5e"/>')
+    else:
+        parts.append(f'<polyline fill="none" stroke="#34d399" stroke-width="2.2" points="{" ".join(pts_pos)}"/>')
+        parts.append(f'<polyline fill="none" stroke="#f43f5e" stroke-width="1.8" stroke-dasharray="4 3" points="{" ".join(pts_neg)}"/>')
+
+    stop_step = e_proc.get("first_stop_step")
+    if stop_step is not None and 1 <= stop_step <= n:
+        sx = _x(stop_step)
+        pt = traj[stop_step - 1]
+        is_pos = e_proc.get("stop_decision") == "stop_supported"
+        sy = _y(_log10(pt["e_pos"] if is_pos else pt["e_neg"]))
+        scol = "#34d399" if is_pos else "#f43f5e"
+        parts.append(f'<circle cx="{sx:.1f}" cy="{sy:.1f}" r="5.5" fill="{scol}" stroke="#0f172a" stroke-width="2"/>')
+        parts.append(f'<text x="{sx:.1f}" y="{max(14.0, sy - 9):.1f}" text-anchor="middle" fill="{scol}" font-size="9.5" font-weight="700">Stop @ case {stop_step}</text>')
+
+    parts.append(f'<text x="{pad_l}" y="14" fill="#34d399" font-size="10">Green: E+ (New &gt; null) = {e_proc["e_pos"]:.2f}x (max {e_proc["max_e_pos"]:.2f}x)</text>')
+    parts.append(f'<text x="{w - pad_r}" y="14" text-anchor="end" fill="#f43f5e" font-size="10">Red: E- (Harm) = {e_proc["e_neg"]:.2f}x</text>')
+    parts.append(f'<text x="{pad_l + plot_w / 2:.1f}" y="{h - 6}" text-anchor="middle" fill="#94a3b8" font-size="9.5">Streaming case order (1 to {n}) &middot; Anytime p = {e_proc["anytime_p_two_sided"]:.4f} &middot; Decision: {_esc(e_proc["stop_decision"])}</text>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _render_efficiency_svg(eff: dict, scored: dict) -> str:
+    """Plot Newcombe one-sided lower bounds vs. non-inferiority margin plus cost reduction bar."""
+    margin = float(eff["margin"])
+    all_lo = float(eff["all_newcombe_one_sided_lower"])
+    ho_lo = eff.get("heldout_newcombe_one_sided_lower")
+    all_d = float(scored["splits"]["all"]["delta"])
+    ho_d = float(scored["splits"]["heldout"]["delta"]) if scored["splits"]["heldout"].get("n_defects") else None
+
+    w, h = 640, 175
+    pad_l, pad_r, pad_t = 128, 36, 26
+    plot_w = w - pad_l - pad_r
+    lo_x, hi_x = -0.35, 0.35
+
+    def _x(v: float) -> float:
+        clamped = max(lo_x, min(hi_x, v))
+        return pad_l + ((clamped - lo_x) / (hi_x - lo_x)) * plot_w
+
+    xm = _x(-margin)
+    x0 = _x(0.0)
+    tango = eff.get("tango_paired")
+    rows = [("All Cases", all_lo, all_d, eff["non_inferior_all"])]
+    if ho_lo is not None and ho_d is not None:
+        rows.append(("Unseen / Held-out", float(ho_lo), float(ho_d), eff["non_inferior_heldout"]))
+    if tango is not None:
+        rows.append((f"Tango Paired (p={tango['p_noninferiority']:.3f})", float(tango["one_sided_lower"]), float(tango["obs_delta"]), bool(tango["non_inferior"])))
+    h = 105 + len(rows) * 34
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Non-inferiority lower bounds against margin">',
+        f'<rect x="{pad_l}" y="{pad_t}" width="{max(1.0, xm - pad_l):.1f}" height="{len(rows) * 34 + 8}" fill="#4c0519" opacity="0.45"/>',
+        f'<line x1="{xm:.1f}" y1="{pad_t}" x2="{xm:.1f}" y2="{pad_t + len(rows) * 34 + 12}" stroke="#f43f5e" stroke-width="1.8" stroke-dasharray="4 3"/>',
+        f'<line x1="{x0:.1f}" y1="{pad_t}" x2="{x0:.1f}" y2="{pad_t + len(rows) * 34 + 12}" stroke="#475569" stroke-dasharray="3 3"/>',
+        f'<text x="{xm:.1f}" y="17" text-anchor="middle" fill="#fda4af" font-size="9.5">Non-inferiority cutoff (-{margin * 100:.1f} pts)</text>',
+        f'<text x="{x0:.1f}" y="17" text-anchor="middle" fill="#94a3b8" font-size="9.5">0 pts (parity)</text>',
+    ]
+    for i, (lbl, bound, pt, ok) in enumerate(rows):
+        y = pad_t + 20 + i * 34
+        col = "#34d399" if ok else "#f43f5e"
+        parts.append(f'<text x="{pad_l - 8}" y="{y + 4}" text-anchor="end" fill="#e2e8f0" font-size="10.5">{_esc(lbl)}</text>')
+        parts.append(f'<line x1="{_x(bound):.1f}" y1="{y}" x2="{_x(pt):.1f}" y2="{y}" stroke="{col}" stroke-width="3"/>')
+        parts.append(f'<circle cx="{_x(bound):.1f}" cy="{y}" r="4" fill="{col}"/>')
+        parts.append(f'<circle cx="{_x(pt):.1f}" cy="{y}" r="5.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"/>')
+        parts.append(f'<text x="{_x(pt) + 8:.1f}" y="{y + 4}" fill="{col}" font-size="10">lower {_signed_pct(bound)} (delta {_signed_pct(pt)})</text>')
+
+    ca, cb, cr = eff.get("arm_a_cost"), eff.get("arm_b_cost"), eff.get("cost_reduction_pct")
+    if ca is not None and cb is not None and cr is not None:
+        unit = f" {eff['cost_unit']}" if eff.get("cost_unit") else ""
+        pct_fill = "#34d399" if eff["cost_reduction_met"] else "#f59e0b"
+        parts.append(
+            f'<text x="{pad_l}" y="{h - 14}" fill="#cbd5e1" font-size="11">'
+            f'Cost ({_esc(eff.get("cost_metric", "cost"))}): '
+            f'<tspan font-weight="700" fill="#e2e8f0">{ca:g}{_esc(unit)}</tspan> &rarr; '
+            f'<tspan font-weight="700" fill="#34d399">{cb:g}{_esc(unit)}</tspan> '
+            f'(<tspan font-weight="700" fill="{pct_fill}">{-cr * 100:+.1f}%</tspan>; '
+            f'target &le; -{eff["min_cost_reduction"] * 100:.0f}%)</text>'
+        )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
 def render_html_report(
     scored: dict,
     *,
@@ -454,6 +603,7 @@ def render_html_report(
     verdict_labels = {
         "supported": ("Proven Win", "badge-good"),
         "precision_supported": ("Proven Precision Win", "badge-good"),
+        "efficiency_supported": ("Proven Efficiency Win", "badge-good"),
         "directional_positive": ("Promising — Needs More Data", "badge-warn"),
         "inconclusive": ("Inconclusive / Noise", "badge-muted"),
         "underpowered": ("Too Few Runs", "badge-bad"),
@@ -587,6 +737,33 @@ def render_html_report(
         "icc": 0.30,
     }
     raw_payload = {"scored": scored, "sanity_gate": sanity_gate, "fisher_dist": fisher_dist}
+
+    e_proc_all = (
+        (scored.get("efficiency") or {}).get("e_process_noninferiority")
+        or all_s.get("e_process")
+    )
+    eff_block = scored.get("efficiency")
+    seq_eff_cards = [
+        '<div class="card" style="margin-bottom:0;">'
+        '<h2>4c. Anytime-Valid Sequential Evidence (Safe Early Stopping)</h2>'
+        '<div class="howto"><strong>How to read this:</strong> Unlike regular p-values, you can check this curve after every single case without p-hacking (Ville\'s inequality). '
+        'If <strong>green</strong> crosses the dashed gold stop bar, you can stop early and declare a win; if <strong>red</strong> crosses, abort a regression early.</div>'
+        f'{_render_e_process_svg(e_proc_all)}'
+        '</div>'
+    ]
+    if eff_block is not None:
+        seq_eff_cards.append(
+            '<div class="card" style="margin-bottom:0;">'
+            '<h2>4d. Non-Inferiority &amp; Cost Efficiency (Newcombe / Tango)</h2>'
+            '<div class="howto"><strong>How to read this:</strong> Proves a cheaper/simpler Arm B stays safely to the right of the red cutoff line (no meaningful recall loss) while cutting cost.</div>'
+            f'{_render_efficiency_svg(eff_block, scored)}'
+            '</div>'
+        )
+    seq_eff_html = (
+        f'<div class="grid2" style="margin-top:16px;">{"".join(seq_eff_cards)}</div>'
+        if len(seq_eff_cards) == 2
+        else f'<div style="margin-top:16px;">{seq_eff_cards[0]}</div>'
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -732,6 +909,8 @@ def render_html_report(
       {_render_case_deltas_svg(scored)}
     </div>
   </div>
+
+  {seq_eff_html}
 
   <div class="card" style="margin-top:16px;">
     <h2>5. Interactive Power &amp; Intra-Case Correlation (ICC) Simulator &mdash; Try It Yourself</h2>

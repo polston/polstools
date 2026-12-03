@@ -664,6 +664,242 @@ class BuildingEvalsTests(unittest.TestCase):
             self.assertNotIn("http://", html_out)
             self.assertNotIn("https://", html_out)
 
+    def test_newcombe_tango_noninferiority_and_efficiency_supported(self):
+        # 1. Newcombe-Wilson score CI: exact symmetry & boundary behavior
+        nc_eq = self.bench.newcombe_score_ci(40, 50, 40, 50, alpha=0.05)
+        self.assertEqual(0.0, nc_eq["delta"])
+        self.assertLess(nc_eq["ci_lower"], 0.0)
+        self.assertGreater(nc_eq["ci_upper"], 0.0)
+        self.assertAlmostEqual(-nc_eq["ci_lower"], nc_eq["ci_upper"], places=4)
+        self.assertGreater(nc_eq["one_sided_lower"], nc_eq["ci_lower"])
+
+        # 2. Tango (1998) exact paired score test:
+        # Zero discordant pairs on N=60 with margin=0.05 -> Z = sqrt(60*0.05/0.95) = 1.7770, p < 0.05
+        t60 = self.bench.tango_paired_noninferiority(40, 0, 0, 20, margin=0.05, alpha=0.05)
+        self.assertTrue(t60["non_inferior"])
+        self.assertAlmostEqual(1.7770, t60["z_stat"], places=3)
+        self.assertGreater(t60["one_sided_lower"], -0.05)
+        # Same zero discordant pairs on N=20 -> underpowered for 5% margin (p > 0.05)
+        t20 = self.bench.tango_paired_noninferiority(14, 0, 0, 6, margin=0.05, alpha=0.05)
+        self.assertFalse(t20["non_inferior"])
+        self.assertLess(t20["one_sided_lower"], -0.05)
+        # Clear regression (n10=12, n01=1) must fail non-inferiority
+        t_bad = self.bench.tango_paired_noninferiority(20, 12, 1, 7, margin=0.05, alpha=0.05)
+        self.assertFalse(t_bad["non_inferior"])
+        self.assertGreater(t_bad["p_noninferiority"], 0.5)
+
+        # 3. efficiency_supported verdict on parity at -40% cost with sufficient cases
+        defects = []
+        for i in range(1, 13):
+            sp = "dev" if i <= 6 else "heldout"
+            defects.append({
+                "case": f"c{i}", "defect": "o", "split": sp,
+                "arm_a_hits": 18, "arm_a_trials": 20,
+                "arm_b_hits": 18, "arm_b_trials": 20,
+            })
+        eff_data = {
+            "defects": defects,
+            "guardrails": {
+                "arm_a_false_positives": 0, "arm_b_false_positives": 0,
+                "arm_a_clean_ok": 12, "arm_a_clean_trials": 12,
+                "arm_b_clean_ok": 12, "arm_b_clean_trials": 12,
+            },
+            "cost": {"arm_a_cost": 5.0, "arm_b_cost": 3.0, "metric": "agents", "unit": "agents/case"},
+            "paired_counts": {"n11": 50, "n10": 1, "n01": 1, "n00": 8},
+        }
+        # Without non-inferiority margin -> inconclusive (backward-compatible)
+        sc_plain = self.bench.score_ab(eff_data, min_replicates=6)
+        self.assertEqual("inconclusive", sc_plain["verdict"])
+        # With non-inferiority margin 0.10 + 40% cost reduction -> efficiency_supported!
+        sc_eff = self.bench.score_ab(eff_data, min_replicates=6, non_inferiority_margin=0.10)
+        self.assertEqual("efficiency_supported", sc_eff["verdict"])
+        self.assertAlmostEqual(0.4, sc_eff["efficiency"]["cost_reduction_pct"], places=4)
+        self.assertTrue(sc_eff["efficiency"]["tango_paired"]["non_inferior"])
+
+        # Guardrail FP increase MUST still trigger regression even with huge cost reduction!
+        eff_bad_fp = json.loads(json.dumps(eff_data))
+        eff_bad_fp["guardrails"]["arm_b_false_positives"] = 3
+        self.assertEqual("regression", self.bench.score_ab(eff_bad_fp, min_replicates=6, non_inferiority_margin=0.10)["verdict"])
+
+        # Small cost reduction (< 15% default) must NOT pass efficiency_supported
+        eff_low_save = json.loads(json.dumps(eff_data))
+        eff_low_save["cost"]["arm_b_cost"] = 4.6  # only 8% savings
+        self.assertEqual("inconclusive", self.bench.score_ab(eff_low_save, min_replicates=6, non_inferiority_margin=0.10)["verdict"])
+
+        # Validation rejects bool / out-of-range margin or negative cost
+        with self.assertRaises(ValueError):
+            self.bench.score_ab(eff_data, non_inferiority_margin=True)
+        with self.assertRaises(ValueError):
+            self.bench.score_ab(eff_data, non_inferiority_margin=0.0)
+        with self.assertRaises(ValueError):
+            self.bench.score_ab(eff_data, non_inferiority_margin=0.8)
+
+        # CLI score-ab exit 0 and HTML report renders Section 4c & 4d with zero external URLs
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            res_p = tdir / "eff.json"
+            out_p = tdir / "eff_report.html"
+            res_p.write_text(json.dumps(eff_data), encoding="utf-8")
+            r_sc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "score-ab", "--results", str(res_p), "--non-inferiority-margin", "0.10"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_sc.returncode, r_sc.stderr)
+            self.assertEqual("efficiency_supported", json.loads(r_sc.stdout)["verdict"])
+            r_rep = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "report", "--results", str(res_p), "--non-inferiority-margin", "0.10", "--out", str(out_p)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_rep.returncode, r_rep.stderr)
+            html_out = out_p.read_text(encoding="utf-8")
+            self.assertIn("Proven Efficiency Win", html_out)
+            self.assertIn("Anytime-Valid Sequential Evidence", html_out)
+            self.assertIn("Non-Inferiority &amp; Cost Efficiency", html_out)
+            self.assertNotIn("http://", html_out)
+            self.assertNotIn("https://", html_out)
+
+    def test_anytime_e_process_calibration_invariance_and_sequential_cli(self):
+        # 1. Strong positive stream triggers stop_supported early
+        pos_diffs = [0.5] * 25
+        ep_pos = self.bench.anytime_e_process(pos_diffs, null_mean=0.0, alpha=0.05)
+        self.assertEqual("stop_supported", ep_pos["stop_decision"])
+        self.assertIsNotNone(ep_pos["first_stop_step"])
+        self.assertLess(ep_pos["first_stop_step"], 25)
+        self.assertLess(ep_pos["anytime_p_two_sided"], 0.05)
+
+        # 2. Final e_pos is permutation-invariant (cannot p-hack final e-value by reordering rows)
+        mixed = [0.4, -0.1, 0.3, 0.0, 0.5, -0.2, 0.2, 0.6, 0.1, -0.05]
+        ep1 = self.bench.anytime_e_process(mixed, null_mean=0.0, alpha=0.05)
+        ep2 = self.bench.anytime_e_process(list(reversed(mixed)), null_mean=0.0, alpha=0.05)
+        self.assertAlmostEqual(ep1["e_pos"], ep2["e_pos"], places=4)
+        self.assertAlmostEqual(ep1["e_neg"], ep2["e_neg"], places=4)
+
+        # 3. Strong negative stream triggers stop_regression early
+        neg_diffs = [-0.5] * 25
+        ep_neg = self.bench.anytime_e_process(neg_diffs, null_mean=0.0, alpha=0.05)
+        self.assertEqual("stop_regression", ep_neg["stop_decision"])
+        self.assertIsNotNone(ep_neg["first_stop_step"])
+
+        # 4. Ville's inequality empirical Type I calibration under continuous peeking (400 null streams of 40 cases)
+        import random as _rnd
+        rng = _rnd.Random(42)
+        false_stops = 0
+        trials = 400
+        for _ in range(trials):
+            stream = [1.0 if rng.getrandbits(1) else -1.0 for _ in range(40)]
+            res = self.bench.anytime_e_process(stream, null_mean=0.0, alpha=0.05)
+            if res["stop_decision"] != "continue":
+                false_stops += 1
+        # Must stay well below 0.05 (at alpha=0.05 two-sided, Ville guarantees <= 5%; allow tiny MC slack <= 7.5%)
+        self.assertLessEqual(false_stops / trials, 0.075)
+
+        # 5. CLI sequential-check subcommand (exit 0 on stop_supported, exit 1 on continue)
+        with tempfile.TemporaryDirectory() as tmp:
+            res_p = Path(tmp) / "seq.json"
+            res_p.write_text(
+                json.dumps({
+                    "defects": [
+                        {"case": f"s{i}", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 4, "arm_b_hits": 3, "arm_b_trials": 4}
+                        for i in range(25)
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            r_seq = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "sequential-check", "--results", str(res_p), "--split", "heldout"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_seq.returncode, r_seq.stderr)
+            seq_out = json.loads(r_seq.stdout)
+            self.assertIn("stop_supported", seq_out["recommended_action"])
+            self.assertIsNotNone(seq_out["e_process"]["first_stop_step"])
+
+    def test_step1_adequacy_review_regressions(self):
+        # 1. Failing tango_paired blocks efficiency_supported even when pooled Newcombe passes
+        defects = [
+            {"case": f"d{i}", "defect": "o", "split": "dev", "arm_a_hits": 10, "arm_a_trials": 20, "arm_b_hits": 10, "arm_b_trials": 20}
+            for i in range(4)
+        ] + [
+            {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 10, "arm_a_trials": 20, "arm_b_hits": 10, "arm_b_trials": 20}
+            for i in range(8)
+        ]
+        discordant_data = {
+            "defects": defects,
+            "cost": {"arm_a_cost": 5.0, "arm_b_cost": 3.0, "metric": "agents", "unit": "agents/case"},
+            "paired_counts": {"n11": 10, "n10": 110, "n01": 110, "n00": 10},
+        }
+        sc_tango = self.bench.score_ab(discordant_data, min_replicates=6, non_inferiority_margin=0.095)
+        self.assertFalse(sc_tango["efficiency"]["tango_paired"]["non_inferior"])
+        self.assertFalse(sc_tango["efficiency"]["non_inferior_all"])
+        self.assertNotEqual("efficiency_supported", sc_tango["verdict"])
+
+        # 2. SVG contains <tspan> (never HTML <strong> inside <svg>) and renders Tango row
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            res_p = tdir / "disc.json"
+            out_p = tdir / "disc.html"
+            res_p.write_text(json.dumps(discordant_data), encoding="utf-8")
+            r_rep = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "report", "--results", str(res_p), "--non-inferiority-margin", "0.095", "--out", str(out_p)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_rep.returncode, r_rep.stderr)
+            html_out = out_p.read_text(encoding="utf-8")
+            self.assertIn("Tango Paired (p=", html_out)
+            self.assertIn("<tspan font-weight=\"700\"", html_out)
+            # Ensure no <strong> appears inside any <svg>...</svg> block
+            import re as _re
+            for svg_block in _re.findall(r"<svg\b.*?</svg>", html_out, flags=_re.S):
+                self.assertNotIn("<strong", svg_block)
+
+        # 3. sequential_check refuses stop_supported when guardrails regress (returns stop_regression, exit 1)
+        bad_guard = {
+            "defects": [
+                {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 4, "arm_b_hits": 3, "arm_b_trials": 4}
+                for i in range(25)
+            ],
+            "guardrails": {"arm_a_false_positives": 0, "arm_b_false_positives": 20},
+        }
+        seq_gr = self.bench.sequential_check(bad_guard, split="heldout")
+        self.assertEqual("stop_regression", seq_gr["recommended_action"])
+        self.assertTrue(seq_gr["guardrail_issues"])
+
+        # 4. sequential_check does NOT latch stop_supported when early dev cases reverse on heldout
+        reversed_batch = {
+            "defects": [
+                {"case": f"d{i}", "defect": "o", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6}
+                for i in range(9)
+            ] + [
+                {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 6, "arm_a_trials": 6, "arm_b_hits": 0, "arm_b_trials": 6}
+                for i in range(9)
+            ]
+        }
+        seq_rev = self.bench.sequential_check(reversed_batch, split="all")
+        self.assertNotEqual("stop_supported", seq_rev["recommended_action"])
+        self.assertEqual("continue", seq_rev["e_process"]["stop_decision"])
+
+        # 5. Single-case presumption warning honors custom alpha (both alpha=0.01 and alpha=0.10)
+        custom_alpha_data = {
+            "defects": [
+                {"case": "d1", "defect": "a", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
+                {"case": "h1", "defect": "b", "split": "heldout", "arm_a_hits": 5, "arm_a_trials": 10, "arm_b_hits": 6, "arm_b_trials": 10},
+            ]
+        }
+        sc_a01 = self.bench.score_ab(custom_alpha_data, min_replicates=6, alpha=0.01)
+        self.assertLess(sc_a01["splits"]["all"]["pooled_fisher_p"], 0.01)
+        self.assertTrue(any("Pooled Fisher" in w for w in sc_a01["presumption_warnings"]))
+        # At alpha=0.10 with p_all in (0.05, 0.10), warning must also fire
+        alpha10_data = {
+            "defects": [
+                {"case": "d1", "defect": "a", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 7, "arm_b_trials": 10},
+                {"case": "h1", "defect": "b", "split": "heldout", "arm_a_hits": 5, "arm_a_trials": 10, "arm_b_hits": 6, "arm_b_trials": 10},
+            ]
+        }
+        sc_a10 = self.bench.score_ab(alpha10_data, min_replicates=6, alpha=0.10)
+        self.assertGreater(sc_a10["splits"]["all"]["pooled_fisher_p"], 0.05)
+        self.assertLess(sc_a10["splits"]["all"]["pooled_fisher_p"], 0.10)
+        self.assertTrue(any("Pooled Fisher" in w for w in sc_a10["presumption_warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()
