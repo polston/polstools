@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.34.0]
+
+- feat(adequacy-review): add operational lens, strict blocking bar, and Stage-2 adversarial verification (#59)
+
 ## [1.33.0]
 
 - feat(building-evals): add interactive HTML report, case-level sign-flip, and ICC power (#58)
