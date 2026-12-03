@@ -172,6 +172,15 @@
         "core"
       ]
     },
+    "tuning-global-guidance": {
+      "source": "skill",
+      "requires": [
+        "core"
+      ],
+      "conditional_capabilities": [
+        "local-session-history"
+      ]
+    },
     "update": {
       "source": "skill",
       "requires": [

@@ -85,6 +85,7 @@ class ActivationPolicyTests(unittest.TestCase):
                 "investigating-and-improving",
                 "reviewing-improvement-effects",
                 "scouting-tools-for-open-frictions",
+                "tuning-global-guidance",
             },
         )
 
