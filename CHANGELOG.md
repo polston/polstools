@@ -4,6 +4,10 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.35.0]
+
+- feat(building-evals): add precision-win scoring, observable split, language/FP charts, and table filters (#60)
+
 ## [1.34.0]
 
 - feat(adequacy-review): add operational lens, strict blocking bar, and Stage-2 adversarial verification (#59)
