@@ -30,8 +30,14 @@ class TuningGlobalGuidanceSkillTests(unittest.TestCase):
     def test_skill_frontmatter_and_activation_check(self):
         self.assertTrue(self.text.startswith("---\nname: tuning-global-guidance\n"))
         self.assertIn("skill-profile-ctl check tuning-global-guidance", self.text)
+        self.assertIn(
+            "skill-profile-ctl check-capability local-session-history --component tuning-global-guidance",
+            self.text,
+        )
         self.assertIn("<plugin-root>/skills/tuning-global-guidance", self.text)
-        self.assertIn("<plugin-root>/skills/building-evals/scripts/eval_bench.py", self.text)
+        self.assertIn("<plugin-root>/skills/building-evals/scripts/eval_bench.py sanity-gate --suite", self.text)
+        self.assertIn("<plugin-root>/skills/building-evals/scripts/eval_bench.py score-ab --results", self.text)
+        self.assertIn("--min-replicates", self.text)
         self.assertIn("<plugin-root>/bin/retro.py", self.text)
 
     def test_activation_profile_enabled_at_home_and_limited_at_work(self):
@@ -81,7 +87,10 @@ class TuningGlobalGuidanceSkillTests(unittest.TestCase):
 
     def test_skill_contains_no_personal_home_paths(self):
         self.assertIsNone(
-            re.search(r"[A-Za-z]:[\\/](?:Users|home)[\\/][A-Za-z0-9_.-]+", self.text)
+            re.search(
+                r"(?:[A-Za-z]:[\\/](?:Users|home)[\\/]|(?<![A-Za-z0-9_.-])/(?:Users|home)/)[A-Za-z0-9_.-]+",
+                self.text,
+            )
         )
 
 

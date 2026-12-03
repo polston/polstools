@@ -17,9 +17,11 @@ check exits 2 because session variables of two harnesses are set, rerun it once
 with `P_SKILL_HARNESS` set to this session's harness (`claude`, `codex`, or
 `antigravity`).
 
-If the check reports `limited` (for example under the `work` profile where local
-session history is disabled), skip local transcript extraction and build cases
-strictly from operator-supplied examples instead.
+Before running `retro.py` or inspecting local session transcripts, run
+`<python> <plugin-root>/bin/skill-profile-ctl check-capability local-session-history --component tuning-global-guidance`.
+If it exits 1 or 2 (for example under the `work` profile where local session
+history is disabled), skip local transcript extraction and build cases strictly
+from operator-supplied examples instead.
 
 ## When NOT to use this skill
 
@@ -63,15 +65,18 @@ strictly from operator-supplied examples instead.
 ### 1. Audit the full injected stack (not just one file)
 
 Measure everything injected into each harness on every session or turn:
-- Global instruction files (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`,
-  Antigravity global rules if present).
+- Global instruction files (`~/.claude/CLAUDE.md` or `$CLAUDE_CONFIG_DIR/CLAUDE.md`,
+  `~/.codex/AGENTS.md` or `$CODEX_HOME/AGENTS.md`, Antigravity global rules if
+  present).
 - Side-channel injectors: always-on style plugins, flag files, `SessionStart`
   and `UserPromptSubmit` hooks, dead unreferenced instruction files, and shared
   files coupled across harnesses.
-- When `local-session-history` is enabled, run
-  `<python> <plugin-root>/bin/retro.py extract` (with an external `RETRO_HOME`)
-  or inspect recent session transcripts to classify clauses as load-bearing,
-  stale, contradictory, or better moved to an on-demand skill or repo rule.
+- Only when `skill-profile-ctl check-capability local-session-history --component tuning-global-guidance`
+  exits 0, run `<python> <plugin-root>/bin/retro.py extract` (with an external
+  `RETRO_HOME`) or inspect recent session transcripts to classify clauses as
+  load-bearing, stale, contradictory, or better moved to an on-demand skill or
+  repo rule. If that check exits 1 or 2, skip local transcripts and work
+  strictly from operator-supplied examples.
 
 Write a concrete side-channel reconciliation plan listing each live surface,
 what collides with the operator's goals, the proposed change, and exact
@@ -85,11 +90,12 @@ abstract adjectives. Build an external benchmark following `building-evals`
 discipline:
 
 - **Distinct-session corpus:** Separate `dev` and `heldout` splits (`>= 2`
-  cases each) from distinct sessions, plus audited **clean negative** cases
-  (turns where the operator wants the opposite pole or full balance — for
-  example, thorough depth when the operator generally wants brevity, or quick
-  direct answers when the operator generally wants detailed rationale — so
-  over-correction is caught as a regression).
+  cases each, with `>= 1` positive case in `heldout`) from distinct sessions,
+  plus `>= 2` audited **clean negative** cases (turns where the operator wants
+  the opposite pole or full balance — for example, thorough depth when the
+  operator generally wants brevity, or quick direct answers when the operator
+  generally wants detailed rationale — so over-correction is caught as a
+  regression). These minimums match `eval_bench.py sanity-gate`.
 - **Clean transcript parsing:** Strip meta/skill injections (`isMeta`,
   system/tool wrappers, machine XML tags) so hidden skill bodies do not leak
   into candidate prompts. Keep candidate-visible `environment_context` strictly
@@ -131,8 +137,10 @@ writing assembled outputs atomically:
 
 ### 4. Run isolated multi-replicate A/B replay and score fail-closed
 
-Compare `current` vs `0 B` vs `candidate` per harness across at least 2
-replicates per case:
+Compare `current` vs `0 B` vs `candidate` per harness across `>= 6` replicates
+per case per arm for final sign-off (matching `building-evals` and
+`eval_bench.py`'s default `--min-replicates 6`), or `>= 2` replicates per case
+for a bounded pilot when passing `--min-replicates <N>` explicitly:
 - **Strict CLI isolation + live canaries:** Disable tools, MCP, user config,
   and session persistence on every harness (Claude: `--setting-sources ""`,
   `--strict-mcp-config`, `--tools ""`, `--no-session-persistence`; Codex:
@@ -149,11 +157,15 @@ replicates per case:
   errors, stale hashes, or judge errors — never coerce judge exceptions into
   ties or overwrite valid reports on partial failure.
 - **Honest statistics:** Score Layer A with
-  `<python> <plugin-root>/skills/building-evals/scripts/eval_bench.py score-ab`
-  (reading `splits["all"]` and `splits["heldout"]` plus clean-specificity
-  guardrails). For Layer B, require unanimous 2-judge agreement for full wins,
-  report split votes and position flips explicitly, and use case-level paired
-  sign-flip p-values rather than pooling correlated replicates.
+  `<python> <plugin-root>/skills/building-evals/scripts/eval_bench.py score-ab --results <results.json>`
+  (adding `--min-replicates <N>` whenever running a `< 6` replicate pilot so
+  `score-ab` evaluates regressions instead of short-circuiting as
+  `underpowered`). Treat exit `2` as a runner/input failure and exit `1` as a
+  non-passing verdict (`underpowered`, `inconclusive`, or `regression`); always
+  inspect `splits["all"]`, `splits["heldout"]`, and `guardrails.issues`. For
+  Layer B, require unanimous 2-judge agreement for full wins, report split votes
+  and position flips explicitly, and use case-level paired sign-flip p-values
+  rather than pooling correlated replicates.
 - Run `adequacy-review` on the benchmark and staged cutover package before
   trusting the numbers or cutting over.
 
@@ -164,8 +176,10 @@ replicates per case:
    the operator can judge real behavior directly.
 2. **Timestamped backup + rollback script:** Only after explicit approval, copy
    every live file being modified or removed into a timestamped backup folder
-   with a SHA-256 manifest and a one-command `restore.py` script that verifies
-   restored hashes.
+   with a SHA-256 manifest, and record any pre-cutover absent target paths (such
+   as a newly created global instruction file or decoupled hook file) so the
+   one-command `restore.py` script both restores backed-up hashes and unlinks
+   newly created files on rollback.
 3. **Atomic cutover:** Apply the verified assembled files, reconcile approved
    side-channel hooks/plugins values-blind (decoupling shared hook files before
    removing them), and confirm untouched surfaces (such as memory directories
