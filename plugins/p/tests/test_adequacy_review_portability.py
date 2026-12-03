@@ -671,13 +671,14 @@ class AdequacyReviewParityTests(unittest.TestCase):
         prompts_4 = [req["prompt"] for req in packet_4["canonical"]["review_requests"]]
         self.assertIn("Two non-negotiable steps:", prompts_4[0])
         self.assertIn("Two non-negotiable steps:", prompts_4[1])
-        self.assertIn("Assumptions & Failure-Modes lens", prompts_4[2])
-        self.assertIn("Assumptions & Failure-Modes lens", prompts_4[3])
-        self.assertIn("read both sides", prompts_4[2])
+        self.assertIn("Operational, State-Transition & Fail-Open lens", prompts_4[2])
+        self.assertIn("Operational, State-Transition & Fail-Open lens", prompts_4[3])
+        self.assertIn("1-hop caller, callee", prompts_4[2])
+        self.assertIn("SEVERITY CALIBRATION", prompts_4[0])
 
         packet_2 = self.helper.build_packet("antigravity", "main...HEAD", reviewers=2)
         for req in packet_2["canonical"]["review_requests"]:
-            self.assertNotIn("Assumptions & Failure-Modes lens", req["prompt"])
+            self.assertNotIn("Operational, State-Transition & Fail-Open lens", req["prompt"])
 
         reviews = [
             {
@@ -723,6 +724,145 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertIn("- Suggested fixes (reviewers diverged):", text)
         self.assertIn("Option 1: Bump adapter_version to 6.", text)
         self.assertIn("Option 2: Keep raw prompt evidence in the adapter and unwrap inside packs.py instead.", text)
+
+    def test_stage2_adversarial_verification_promotes_confirmed_and_filters_false_alarms(self):
+        packet = self.helper.build_packet(
+            "antigravity",
+            "main...HEAD",
+            spec="docs/plans/example.md",
+            repo=".",
+            exclusions=["docs/plans/progress.md"],
+            reviewers=4,
+        )
+        reviews = [
+            {
+                "verdict": "has-issues",
+                "unchecked": [],
+                "findings": [
+                    {
+                        "title": "Internal flag allows glob path",
+                        "issue": "Internal build script does not guard -File with -LiteralPath.",
+                        "severity": "important",
+                        "where": "scripts/build.ps1:14",
+                        "concrete_trigger": "Pass '[bad]' as -File.",
+                    },
+                    {
+                        "title": "Phantom null dereference",
+                        "issue": "Helper dereferences cfg without null check.",
+                        "severity": "important",
+                        "where": "src/app.py:42",
+                        "concrete_trigger": "Call run(None).",
+                    },
+                ],
+            },
+            {
+                "verdict": "has-issues",
+                "unchecked": [],
+                "findings": [
+                    {
+                        "title": "Internal flag lacks LiteralPath",
+                        "issue": "Build script uses Test-Path without -LiteralPath.",
+                        "severity": "important",
+                        "where": "scripts/build.ps1:14",
+                    },
+                    {
+                        "title": "Unchecked None cfg",
+                        "issue": "cfg may be None in run().",
+                        "severity": "important",
+                        "where": "src/app.py:42",
+                    },
+                ],
+            },
+            {
+                "verdict": "has-issues",
+                "unchecked": [],
+                "findings": [
+                    {
+                        "title": "Silent exit 0 when ref missing",
+                        "issue": "CLI exits 0 when --ref is omitted even when input contains items.",
+                        "severity": "important",
+                        "where": "tools/check.py:88",
+                        "concrete_trigger": "Run check.py --items a.json without --ref.",
+                    }
+                ],
+            },
+            {
+                "verdict": "good",
+                "unchecked": [],
+                "findings": [],
+            },
+        ]
+        reviews = self._bound_reviews(reviews, packet)
+        distiller_req = self.helper.build_distiller_request(reviews, packet)
+        # Distiller prompt receives target, repo, spec, and exclusions so it can verify safely
+        self.assertIn("TARGET: main...HEAD", distiller_req["prompt"])
+        self.assertIn("SEALED SPEC: docs/plans/example.md", distiller_req["prompt"])
+        self.assertIn("docs/plans/progress.md", distiller_req["prompt"])
+
+        clusters = self._bound_clusters(
+            {
+                "clusters": [
+                    {
+                        "finding_refs": [{"review": 1, "finding": 1}, {"review": 2, "finding": 1}],
+                        "verification": "downgrade_to_suggestion",
+                        "verification_reason": "Contrived caller misuse on internal build script.",
+                    },
+                    {
+                        "finding_refs": [{"review": 1, "finding": 2}, {"review": 2, "finding": 2}],
+                        "verification": "refuted",
+                        "verification_reason": "Line 38 already raises ValueError when cfg is None.",
+                    },
+                    {
+                        "finding_refs": [{"review": 3, "finding": 1}],
+                        "verification": "confirmed",
+                        "verification_reason": "Line 88 returns 0 before reading --items.",
+                    },
+                ]
+            },
+            distiller_req,
+        )
+        result = self.helper.distill_reviews(reviews, clusters, packet=packet)
+        # Single-reviewer orthogonal catch promoted to Fix first
+        self.assertEqual(1, len(result["stable"]))
+        self.assertEqual("1/4, verified", result["stable"][0]["agreement"])
+        self.assertEqual("Run check.py --items a.json without --ref.", result["stable"][0]["concrete_trigger"])
+        # Downgraded 2/4 nitpick moved to contested as suggestion; refuted 2/4 removed completely
+        self.assertEqual(1, len(result["contested"]))
+        self.assertEqual("suggestion", result["contested"][0]["severity"])
+        self.assertEqual(2, len(result["filtered"]))
+        text = result["distilled"]
+        self.assertNotIn("Clean:", text)
+        self.assertIn("1. [IMPORTANT] Silent exit 0 when ref missing (1/4, verified)", text)
+        self.assertIn("- Trigger: Run check.py --items a.json without --ref.", text)
+        self.assertIn("## Filtered / downgraded by verification", text)
+        self.assertIn("[refuted] Phantom null dereference (2/4) - Line 38 already raises ValueError when cfg is None.", text)
+
+        # When ALL blocking clusters are refuted/downgraded, report renders Clean
+        clusters_clean = self._bound_clusters(
+            {
+                "clusters": [
+                    {
+                        "finding_refs": [{"review": 1, "finding": 1}, {"review": 2, "finding": 1}],
+                        "verification": "downgrade_to_suggestion",
+                        "verification_reason": "Defensive hardening only.",
+                    },
+                    {
+                        "finding_refs": [{"review": 1, "finding": 2}, {"review": 2, "finding": 2}],
+                        "verification": "refuted",
+                        "verification_reason": "Guarded at line 38.",
+                    },
+                    {
+                        "finding_refs": [{"review": 3, "finding": 1}],
+                        "verification": "refuted",
+                        "verification_reason": "Guarded at line 85.",
+                    },
+                ]
+            },
+            distiller_req,
+        )
+        clean_res = self.helper.distill_reviews(reviews, clusters_clean, packet=packet)
+        self.assertEqual([], clean_res["stable"])
+        self.assertIn("Clean: no important or critical finding reached ensemble agreement.", clean_res["distilled"])
 
 
 class AdequacyReviewInstalledCopyTests(unittest.TestCase):
