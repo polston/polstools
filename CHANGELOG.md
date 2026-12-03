@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.36.1] (2026-12-03)
+
+### Documentation
+
+- replace docs/plans with ADRs and upgrade changelog/PR format (#65)
+
 ## [1.36.0]
 
 - feat(building-evals): add Newcombe/Tango non-inferiority, efficiency_supported verdict, and anytime e-values (#67)
