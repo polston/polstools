@@ -56,6 +56,7 @@ class TuningGlobalGuidanceSkillTests(unittest.TestCase):
         for obligation in (
             "outside every git",
             "zero live mutations before approval",
+            "adapt strictly to the operator's stated preferences",
             "side-channel",
             "clean negative",
             "position flips",
@@ -71,6 +72,12 @@ class TuningGlobalGuidanceSkillTests(unittest.TestCase):
         ):
             with self.subTest(obligation=obligation):
                 self.assertIn(obligation, low)
+
+    def test_skill_does_not_hardcode_single_operator_style_rules(self):
+        low = self.text.lower()
+        for hardcoded in ("yes/no question", "passive stall", "robotic headers"):
+            with self.subTest(hardcoded=hardcoded):
+                self.assertNotIn(hardcoded, low)
 
     def test_skill_contains_no_personal_home_paths(self):
         self.assertIsNone(
