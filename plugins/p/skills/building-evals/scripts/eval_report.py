@@ -33,6 +33,20 @@ def _signed_pct(val: float | None) -> str:
     return f"{sign}{val * 100:.1f} pts"
 
 
+def _fmt_cost(val: float | None, unit: str = "") -> str:
+    if val is None:
+        return "n/a"
+    if val == 0.0:
+        num = "0"
+    elif abs(val) < 0.01:
+        num = f"{val:.4g}"
+    elif abs(val - round(val)) < 1e-6:
+        num = f"{int(round(val)):,}"
+    else:
+        num = f"{val:,.2f}"
+    return f"{num} {unit}".strip() if unit else num
+
+
 def _odds_phrase(p: float) -> str:
     if p <= 0.001:
         return "less than 1 in 1,000"
@@ -590,6 +604,51 @@ def _render_efficiency_svg(eff: dict, scored: dict) -> str:
     return "".join(parts)
 
 
+def _render_per_case_cost_svg(pcc: dict) -> str:
+    """Plot paired per-case cost savings (green = saved, red = higher cost)."""
+    items = sorted(
+        pcc.get("per_case") or [],
+        key=lambda x: (0 if x["split"] == "heldout" else 1, -(x["reduction"] or 0.0), x["case"]),
+    )
+    if not items:
+        return '<p class="muted">No per-case cost data.</p>'
+    max_abs = max(abs(x["reduction"]) for x in items) or 1.0
+    unit = pcc.get("unit", "")
+    w = 780
+    label_col = 165
+    gutter_l, gutter_r, pad_t = 140, 140, 24
+    plot_l = label_col + gutter_l
+    plot_r = w - gutter_r
+    row_h = 24
+    h = pad_t + len(items) * row_h + 18
+    plot_w = plot_r - plot_l
+    mid_x = plot_l + plot_w / 2
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Per-case paired cost reduction">',
+        f'<line x1="{mid_x:.1f}" y1="{pad_t - 4}" x2="{mid_x:.1f}" y2="{h - 14}" stroke="#475569" stroke-dasharray="3 3"/>',
+        f'<text x="{plot_l}" y="15" fill="#f43f5e" font-size="10">&larr; Higher cost</text>',
+        f'<text x="{plot_r}" y="15" text-anchor="end" fill="#34d399" font-size="10">Cost saved &rarr;</text>',
+    ]
+    for idx, item in enumerate(items):
+        y = pad_t + idx * row_h + 3
+        red = item["reduction"]
+        bw = (abs(red) / max_abs) * (plot_w / 2)
+        bx = mid_x if red >= 0 else mid_x - bw
+        fill = "#34d399" if red > 0 else ("#f43f5e" if red < 0 else "#64748b")
+        tag = "[H] " if item["split"] == "heldout" else "[D] "
+        raw_lbl = tag + item["case"]
+        lbl = raw_lbl if len(raw_lbl) <= 28 else raw_lbl[:26] + "..."
+        pct_s = f" ({-item['reduction_pct'] * 100:+.0f}%)" if item.get("reduction_pct") is not None else ""
+        val_s = f"{'-' if red > 0 else ('+' if red < 0 else '')}{_fmt_cost(abs(red), unit)}{pct_s}"
+        parts.append(f'<text x="{label_col - 6}" y="{y + 12}" text-anchor="end" fill="#cbd5e1" font-size="10">{_esc(lbl)}</text>')
+        parts.append(f'<rect x="{bx:.1f}" y="{y + 2}" width="{max(2.0, bw):.1f}" height="14" rx="3" fill="{fill}"/>')
+        tx = (bx + bw + 4) if red >= 0 else (bx - 4)
+        anchor = "start" if red >= 0 else "end"
+        parts.append(f'<text x="{tx:.1f}" y="{y + 12}" text-anchor="{anchor}" fill="{fill}" font-size="10">{_esc(val_s)}</text>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
 def render_html_report(
     scored: dict,
     *,
@@ -648,6 +707,10 @@ def render_html_report(
     has_lang = any("lang" in r for r in scored["per_defect"])
     has_ctx = any("context_sufficient" in r for r in scored["per_defect"])
     has_row_fp = any("arm_a_fp" in r for r in scored["per_defect"])
+    pcc = scored.get("per_case_cost")
+    has_row_cost = any("arm_a_cost" in r for r in scored["per_defect"])
+    pcc_unit = (pcc or {}).get("unit", "")
+    pcc_metric = (pcc or {}).get("metric", "cost")
 
     defect_rows = []
     for row in scored["per_defect"]:
@@ -656,6 +719,11 @@ def render_html_report(
         lang_val = row.get("lang", "")
         ctx_val = row.get("context_sufficient")
         fp_fixed = (row.get("arm_a_fp", 0) > row.get("arm_b_fp", 0)) if has_row_fp else False
+        cost_saved = (
+            row.get("arm_a_cost") is not None
+            and row.get("arm_b_cost") is not None
+            and row["arm_b_cost"] < row["arm_a_cost"]
+        ) if has_row_cost else False
         lang_cell = f'<td><span class="pill pill-lang">{_esc(lang_val or "-")}</span></td>' if has_lang else ""
         ctx_cell = ""
         if has_ctx:
@@ -670,13 +738,22 @@ def render_html_report(
                 fp_cell = f'<td class="{fcls}">{fa} &rarr; {fb}</td>'
             else:
                 fp_cell = '<td class="muted">-</td>'
+        cost_cell = ""
+        if has_row_cost:
+            ca, cb = row.get("arm_a_cost"), row.get("arm_b_cost")
+            if ca is not None and cb is not None:
+                ccls = "dir-up" if cb < ca else ("dir-down" if cb > ca else "muted")
+                cost_cell = f'<td class="{ccls}">{_esc(_fmt_cost(ca, pcc_unit))} &rarr; {_esc(_fmt_cost(cb, pcc_unit))}</td>'
+            else:
+                cost_cell = '<td class="muted">-</td>'
         ens_cell = ""
         if has_ens:
             ens_cell = f'<td>{_pct(row.get("arm_a_p_2plus"))} &rarr; <strong>{_pct(row.get(ens_b_key))}</strong></td>'
         defect_rows.append(
             f'<tr data-split="{_esc(row["split"])}" data-dir="{_esc(row["direction"])}" '
             f'data-lang="{_esc(lang_val)}" data-obs="{"1" if ctx_val is True else "0"}" '
-            f'data-fpfixed="{"1" if fp_fixed else "0"}" data-search="{_esc((row["case"] + " " + row["defect"] + " " + lang_val).lower())}">'
+            f'data-fpfixed="{"1" if fp_fixed else "0"}" data-costsaved="{"1" if cost_saved else "0"}" '
+            f'data-search="{_esc((row["case"] + " " + row["defect"] + " " + lang_val).lower())}">'
             f'<td><code>{_esc(row["case"])}</code></td>'
             f'<td>{_esc(row["defect"])}</td>'
             f'{lang_cell}'
@@ -686,6 +763,7 @@ def render_html_report(
             f'<td>{_esc(row["arm_b"])} ({_pct(row["arm_b_rate"])})</td>'
             f'<td class="{dir_cls}">{_signed_pct(row["delta"])}</td>'
             f'{fp_cell}'
+            f'{cost_cell}'
             f'<td>{row["fisher_p"] * 100:.1f}% <span class="muted">(p={row["fisher_p"]:.3f})</span></td>'
             f'{ens_cell}'
             f'</tr>'
@@ -703,6 +781,37 @@ def render_html_report(
             f'<div class="v">{_pct(obs_s["arm_a_rate"])} &rarr; {_pct(obs_s["arm_b_rate"])}</div>'
             f'<div class="s">{_signed_pct(obs_s["delta"])} across {obs_s["n_defects"]} context-sufficient bugs</div>'
             f'</div>'
+        )
+    pcc_kpi_html = ""
+    pcc_section_html = ""
+    if pcc and pcc.get("all", {}).get("n_cases", 0) > 0:
+        pa = pcc["all"]
+        pho = pcc.get("heldout") or {}
+        red_pct_s = f"{-pa['mean_reduction_pct'] * 100:+.1f}%" if pa.get("mean_reduction_pct") is not None else "n/a"
+        sf_s = f"sign-flip p={pa['sign_flip']['p_two_sided']:.4f} (1-sided {pa['sign_flip']['p_positive']:.4f})"
+        pcc_kpi_html = (
+            f'<div class="kpi">'
+            f'<div class="k">Per-Case {_esc(pcc_metric)} (Mean)</div>'
+            f'<div class="v">{_esc(_fmt_cost(pa["arm_a_mean"], pcc_unit))} &rarr; {_esc(_fmt_cost(pa["arm_b_mean"], pcc_unit))}</div>'
+            f'<div class="s">{_esc(red_pct_s)} | {_esc(sf_s)}</div>'
+            f'</div>'
+        )
+        pcc_section_html = (
+            '<div class="card" style="margin-top:16px;">'
+            f'<h2>4e. Did {_esc(pcc_metric)} Drop Across Cases, or Just One Outlier?</h2>'
+            '<div class="howto"><strong>How to read this:</strong> Every distinct case gets an equal scale-invariant vote on cost so high-baseline outliers cannot fake an average cost drop. '
+            'Green bars pointing right mean New used less cost; red bars pointing left mean New cost more. '
+            f'Mean: <strong>{_esc(_fmt_cost(pa["arm_a_mean"], pcc_unit))} &rarr; {_esc(_fmt_cost(pa["arm_b_mean"], pcc_unit))}</strong> '
+            f'(median: {_esc(_fmt_cost(pa["arm_a_median"], pcc_unit))} &rarr; {_esc(_fmt_cost(pa["arm_b_median"], pcc_unit))}; '
+            f'all two-sided p={pa["sign_flip"]["p_two_sided"]:.4f}, one-sided p={pa["sign_flip"]["p_positive"]:.4f}'
+            + (
+                f'; held-out two-sided p={pho["sign_flip"]["p_two_sided"]:.4f}, one-sided p={pho["sign_flip"]["p_positive"]:.4f}'
+                if pho.get("n_cases", 0) > 0
+                else ""
+            )
+            + ').</div>'
+            f'{_render_per_case_cost_svg(pcc)}'
+            '</div>'
         )
     precision_section_html = (
         '<div class="grid2" style="margin-top:16px;">'
@@ -873,6 +982,7 @@ def render_html_report(
         <div class="v">{_esc(gr["arm_a_clean_specificity"])} &rarr; {_esc(gr["arm_b_clean_specificity"])}</div>
         <div class="s">{fp_kpi_sub}</div>
       </div>
+      {pcc_kpi_html}
     </div>
   </div>
 
@@ -911,6 +1021,7 @@ def render_html_report(
   </div>
 
   {seq_eff_html}
+  {pcc_section_html}
 
   <div class="card" style="margin-top:16px;">
     <h2>5. Interactive Power &amp; Intra-Case Correlation (ICC) Simulator &mdash; Try It Yourself</h2>
@@ -970,6 +1081,7 @@ def render_html_report(
         <option value="tied">Recall Tied</option>
         <option value="regressed">Recall Regressed</option>
         {'<option value="fpfixed">False Alarms Reduced</option>' if has_row_fp else ''}
+        {'<option value="costsaved">Cost Reduced</option>' if has_row_cost else ''}
       </select>
       {f'<select id="flt-lang" class="ctrl" onchange="applyTableFilters()"><option value="all">Language: All</option>{lang_options}</select>' if has_lang else ''}
       {'<label class="chk"><input id="flt-obs" type="checkbox" onchange="applyTableFilters()"> Observable only</label>' if has_ctx else ''}
@@ -985,6 +1097,7 @@ def render_html_report(
             {'<th>Observable</th>' if has_ctx else ''}
             <th>Old Caught</th><th>New Caught</th><th>Change</th>
             {'<th>False Alarms</th>' if has_row_fp else ''}
+            {f'<th>{_esc(pcc_metric)}</th>' if has_row_cost else ''}
             <th>Luck Chance</th>
             {f"<th>{_esc(ens_label)}</th>" if has_ens else ""}
           </tr>
@@ -1032,6 +1145,8 @@ function applyTableFilters() {{
     if (ACTIVE_SPLIT !== 'all' && tr.dataset.split !== ACTIVE_SPLIT) ok = false;
     if (outcome === 'fpfixed') {{
       if (tr.dataset.fpfixed !== '1') ok = false;
+    }} else if (outcome === 'costsaved') {{
+      if (tr.dataset.costsaved !== '1') ok = false;
     }} else if (outcome !== 'all' && tr.dataset.dir !== outcome) {{
       ok = false;
     }}
