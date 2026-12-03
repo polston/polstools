@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.38.0] (2026-12-03)
+
+### Features
+
+- **tuning-global-guidance**: add calibrated global guidance redesign skill (#69)
+
 ## [1.37.0] (2026-12-03)
 
 ### Features
