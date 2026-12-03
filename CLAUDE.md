@@ -38,6 +38,27 @@ into repository metadata. Use `git commit -F -` fed by a single-quoted
 heredoc, or write no backticks at all. Read the message back afterwards —
 substitution is silent, and nobody re-reads metadata.
 
+## No behavioral merge without benchmark proof
+
+Passing unit tests, CI, `p-validate`, or a single-task (`n = 1`) sparring round
+is necessary but **never sufficient** to merge a new skill or a behavioral
+change to an existing skill, prompt, lens, or review/planning/goal workflow.
+
+Before opening or merging a PR that changes agent behavior:
+
+- Prove the change on a blinded, leak-free multi-case benchmark (real historical
+  failure pairs + audited clean negatives + a sealed, untouched `heldout` split)
+  with adequate replicates and statistical scoring (`building-evals`).
+- Require a passing held-out verdict (`supported` or `precision_supported`)
+  showing measurable lift or false-positive reduction without regressing
+  guardrails (`false_positives`, `clean_specificity`, `harmful_fixes`).
+- Purely deterministic plumbing, packaging, bug fixes in scripts, or
+  documentation edits still require unit tests and `p-validate`, and do not
+  need an LLM A/B benchmark unless they alter skill prompts or judgment policy.
+- After merging a `polstools` PR that changes `plugins/p`, automatically run
+  `p-update` once `.github/workflows/release-bump.yml` finishes so all installed
+  harnesses pick up the new version without asking.
+
 ## Framework investigation time bound
 
 For future investigations of this framework, use six hours as the default maximum
