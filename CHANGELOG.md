@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.39.0] (2026-12-03)
+
+### Features
+
+- **skill-activation**: enable local-session-history in work profile (#70)
+
 ## [1.38.0] (2026-12-03)
 
 ### Features
