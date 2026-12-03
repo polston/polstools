@@ -271,6 +271,7 @@ def load_contract(path=CONTRACT_PATH):
         "issue",
         "severity",
         "where",
+        "concrete_trigger",
         "suggested_fix",
         "agreement_key",
     }:
@@ -284,7 +285,7 @@ def load_contract(path=CONTRACT_PATH):
         or not severity_schema["enum"]
     ):
         raise ContractError("reviewer severity schema is invalid")
-    for field in ("title", "where", "suggested_fix", "agreement_key"):
+    for field in ("title", "where", "concrete_trigger", "suggested_fix", "agreement_key"):
         if finding_properties.get(field, {}).get("type") != "string":
             raise ContractError("reviewer optional field schema is invalid")
     if unchecked_schema.get("type") != "array" or unchecked_schema.get("items", {}).get(
@@ -305,10 +306,20 @@ def load_contract(path=CONTRACT_PATH):
         cluster_schema.get("type") != "object"
         or cluster_schema.get("additionalProperties") is not False
         or cluster_schema.get("required") != ["finding_refs"]
-        or set(cluster_properties) != {"finding_refs"}
+        or set(cluster_properties)
+        != {"finding_refs", "verification", "verification_reason"}
         or finding_refs_schema.get("type") != "array"
     ):
         raise ContractError("distiller cluster schema is invalid")
+    verification_schema = cluster_properties.get("verification", {})
+    if (
+        verification_schema.get("type") != "string"
+        or not isinstance(verification_schema.get("enum"), list)
+        or not verification_schema["enum"]
+    ):
+        raise ContractError("distiller verification schema is invalid")
+    if cluster_properties.get("verification_reason", {}).get("type") != "string":
+        raise ContractError("distiller verification_reason schema is invalid")
     if (
         reference_schema.get("type") != "object"
         or reference_schema.get("additionalProperties") is not False
@@ -398,17 +409,22 @@ def load_contract(path=CONTRACT_PATH):
         "summary_none_label",
         "stable_heading",
         "contested_heading",
+        "filtered_heading",
         "unchecked_heading",
         "stable_omitted_line",
         "contested_omitted_line",
         "unchecked_omitted_line",
         "heading_template",
         "finding_line_template",
+        "verified_agreement_template",
         "where_line_template",
         "why_line_template",
+        "trigger_line_template",
         "fix_line_template",
         "fix_diverged_heading",
         "fix_diverged_item_template",
+        "filtered_item_template",
+        "filtered_default_reason",
         "finding_separator",
         "unchecked_item_template",
         "empty_findings_line",
@@ -421,6 +437,10 @@ def load_contract(path=CONTRACT_PATH):
         "verdict_line_template",
         "verdict_separator",
         "clean_blocking_severities",
+        "downgraded_severity",
+        "verification_confirmed_label",
+        "verification_downgrade_label",
+        "verification_refuted_label",
         "section_order",
         "ranking_tiebreakers",
     }
@@ -527,6 +547,14 @@ def load_contract(path=CONTRACT_PATH):
     )
     _validate_template(distillation["where_line_template"], {"where"}, "where_line")
     _validate_template(distillation["why_line_template"], {"issue"}, "why_line")
+    _validate_template(
+        distillation["trigger_line_template"], {"trigger"}, "trigger_line"
+    )
+    _validate_template(
+        distillation["verified_agreement_template"],
+        {"agreement"},
+        "verified_agreement",
+    )
     _validate_template(distillation["fix_line_template"], {"fix"}, "fix_line")
     _validate_template(
         distillation["fix_diverged_item_template"],
@@ -534,11 +562,26 @@ def load_contract(path=CONTRACT_PATH):
         "fix_diverged_item",
     )
     _validate_template(
+        distillation["filtered_item_template"],
+        {"index", "disposition", "title", "agreement", "reason"},
+        "filtered_item",
+    )
+    _validate_template(
         distillation["unchecked_item_template"], {"item"}, "unchecked_item"
     )
     _validate_template(
         distillation["verdict_line_template"], {"index", "verdict"}, "verdict_line"
     )
+    if distillation["downgraded_severity"] not in severity_order:
+        raise ContractError("downgraded severity is invalid")
+    verification_enum = set(verification_schema["enum"])
+    for key in (
+        "verification_confirmed_label",
+        "verification_downgrade_label",
+        "verification_refuted_label",
+    ):
+        if distillation[key] not in verification_enum:
+            raise ContractError("verification label is outside schema enum")
     return contract
 
 
@@ -717,6 +760,9 @@ def _validate_review(review, index, contract, request_id):
         issue = _required_text(finding.get("issue"), "finding issue")
         severity = finding.get("severity")
         where = _optional_text(finding.get("where", ""), "finding where")
+        concrete_trigger = _optional_text(
+            finding.get("concrete_trigger", ""), "finding concrete_trigger"
+        )
         suggested_fix = _optional_text(
             finding.get("suggested_fix", ""), "finding suggested_fix"
         )
@@ -729,6 +775,7 @@ def _validate_review(review, index, contract, request_id):
                 "issue": issue,
                 "severity": severity,
                 "where": where,
+                "concrete_trigger": concrete_trigger,
                 "suggested_fix": suggested_fix,
                 "agreement_key": agreement_key,
                 "reviewer": index,
@@ -807,6 +854,7 @@ def _public_reviews(checked):
                         "issue",
                         "severity",
                         "where",
+                        "concrete_trigger",
                         "suggested_fix",
                         "agreement_key",
                     )
@@ -828,9 +876,27 @@ def build_distiller_request(reviews, packet):
     reviews_sha256 = _json_sha256(public_reviews)
     schema = copy.deepcopy(contract["distiller_schema"])
     schema["properties"]["reviews_sha256"]["const"] = reviews_sha256
+    review_cfg = contract["review"]
+    invocation = packet["canonical"]["input"]
+    context_lines = [
+        review_cfg["target_line"].format(target=invocation["target"]),
+        review_cfg["spec_present"].format(spec=invocation["spec"])
+        if invocation["spec"]
+        else review_cfg["spec_absent"],
+        review_cfg["repo_present"].format(repo=invocation["repo"])
+        if invocation["repo"]
+        else review_cfg["repo_absent"],
+        review_cfg["exclusions_present"].format(
+            exclusions=json.dumps(invocation["exclusions"], ensure_ascii=False)
+        )
+        if invocation["exclusions"]
+        else review_cfg["exclusions_absent"],
+    ]
     prompt = "\n".join(
         [
             contract["distillation"]["semantic_instruction"],
+            "",
+            *context_lines,
             "",
             contract["distillation"]["reviews_heading"],
             json.dumps(public_reviews, ensure_ascii=False, sort_keys=True),
@@ -871,7 +937,17 @@ def _cluster_groups(checked, cluster_result, reviews_sha256, contract):
                 raise ContractError("distiller finding reference is duplicated")
             used.add(identity)
             group.append(checked[review_number - 1]["findings"][finding_number - 1])
-        groups.append(group)
+        verification = cluster.get("verification")
+        verification_reason = _optional_text(
+            cluster.get("verification_reason", ""), "cluster verification_reason"
+        )
+        groups.append(
+            {
+                "findings": group,
+                "verification": verification,
+                "verification_reason": verification_reason,
+            }
+        )
     if used != expected:
         raise ContractError("distiller must assign every finding exactly once")
     return groups
@@ -915,7 +991,15 @@ def _dedupe_phrases(items, *, min_tokens=3, min_overlap=3, jaccard_min=0.35, con
     return [cluster["rep"] for cluster in clusters]
 
 
-def _display_finding(group, total, severity_rank, title_max_chars):
+def _display_finding(
+    group,
+    total,
+    severity_rank,
+    title_max_chars,
+    *,
+    severity_override=None,
+    verified_agreement_template=None,
+):
     representative = min(
         group,
         key=lambda item: (severity_rank[item["severity"]], item["reviewer"], item["order"]),
@@ -927,19 +1011,27 @@ def _display_finding(group, total, severity_rank, title_max_chars):
         first_sentence = re.split(r"(?<=[.!?])\s+", representative["issue"], maxsplit=1)[0]
         raw_title = first_sentence.rstrip(".")
     title = _clip_headline(raw_title, title_max_chars)
+    trigger = representative.get("concrete_trigger") or next(
+        (item["concrete_trigger"] for item in group if item.get("concrete_trigger")), ""
+    )
     raw_fixes = [
         item["suggested_fix"]
         for item in sorted(group, key=lambda it: (it["reviewer"], it["order"]))
         if item.get("suggested_fix")
     ]
     fixes = _dedupe_phrases(raw_fixes, min_tokens=3, min_overlap=3, jaccard_min=0.35, containment_min=0.60)
+    agreement = "%d/%d" % (len({item["reviewer"] for item in group}), total)
+    if verified_agreement_template:
+        agreement = verified_agreement_template.format(agreement=agreement)
     result = {
         "title": title,
         "issue": representative["issue"],
-        "severity": representative["severity"],
+        "severity": severity_override or representative["severity"],
         "where": representative["where"],
-        "agreement": "%d/%d" % (len({item["reviewer"] for item in group}), total),
+        "agreement": agreement,
     }
+    if trigger:
+        result["concrete_trigger"] = trigger
     if fixes:
         result["suggested_fixes"] = fixes
     return result
@@ -1027,6 +1119,12 @@ def _render_findings(distillation, title, findings, omitted_line=None):
                 distillation["where_line_template"].format(where=finding["where"])
             )
         card.append(distillation["why_line_template"].format(issue=finding["issue"]))
+        if finding.get("concrete_trigger"):
+            card.append(
+                distillation["trigger_line_template"].format(
+                    trigger=finding["concrete_trigger"]
+                )
+            )
         fixes = finding.get("suggested_fixes") or []
         if len(fixes) == 1:
             card.append(distillation["fix_line_template"].format(fix=fixes[0]))
@@ -1091,18 +1189,69 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
     reviews_sha256 = _json_sha256(_public_reviews(checked))
     groups = _cluster_groups(checked, clusters, reviews_sha256, contract)
     distillation = contract["distillation"]
+    severity_order = distillation["severity_order"]
     severity_rank = {
-        severity: index for index, severity in enumerate(distillation["severity_order"])
+        severity: index for index, severity in enumerate(severity_order)
     }
+    blocking_sevs = set(distillation["clean_blocking_severities"])
+    confirmed_label = distillation["verification_confirmed_label"]
+    downgrade_label = distillation["verification_downgrade_label"]
+    refuted_label = distillation["verification_refuted_label"]
+    downgraded_sev = distillation["downgraded_severity"]
+    downgraded_rank = severity_rank[downgraded_sev]
+    threshold = distillation["agreement_threshold"]
+    title_max_chars = distillation["title_max_chars"]
+
     ranked = []
-    for group in groups:
+    filtered = []
+    for cluster in groups:
+        group = cluster["findings"]
+        verification = cluster["verification"]
+        verification_reason = cluster["verification_reason"]
         reviewers = len({item["reviewer"] for item in group})
         severity = min(severity_rank[item["severity"]] for item in group)
         first_seen = min((item["reviewer"], item["order"]) for item in group)
+        is_blocking = severity_order[severity] in blocking_sevs
+        if verification == refuted_label:
+            disp = _display_finding(group, len(checked), severity_rank, title_max_chars)
+            filtered.append(
+                {
+                    "title": disp["title"],
+                    "disposition": refuted_label,
+                    "agreement": disp["agreement"],
+                    "reason": verification_reason or distillation["filtered_default_reason"],
+                }
+            )
+            continue
+        severity_override = None
+        verified_promoted = False
+        if verification == downgrade_label:
+            disp = _display_finding(group, len(checked), severity_rank, title_max_chars)
+            filtered.append(
+                {
+                    "title": disp["title"],
+                    "disposition": downgrade_label,
+                    "agreement": disp["agreement"],
+                    "reason": verification_reason or distillation["filtered_default_reason"],
+                }
+            )
+            severity = downgraded_rank
+            severity_override = downgraded_sev
+            bucket = "contested"
+        elif verification == confirmed_label and is_blocking:
+            bucket = "stable"
+            verified_promoted = reviewers < threshold
+        elif reviewers >= threshold:
+            bucket = "stable"
+        else:
+            bucket = "contested"
         ranked.append(
             {
                 "agreement": reviewers,
                 "group": group,
+                "bucket": bucket,
+                "severity_override": severity_override,
+                "verified_promoted": verified_promoted,
                 "ranking": {
                     "severity": severity,
                     "agreement_desc": -reviewers,
@@ -1116,14 +1265,11 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
             for name in distillation["ranking_tiebreakers"]
         )
     )
-    threshold = distillation["agreement_threshold"]
-    stable_groups = [item for item in ranked if item["agreement"] >= threshold]
-    contested_groups = [item for item in ranked if item["agreement"] < threshold]
+    stable_groups = [item for item in ranked if item["bucket"] == "stable"]
+    contested_groups = [item for item in ranked if item["bucket"] == "contested"]
     stable_cap = distillation["stable_cap"]
     contested_cap = distillation["contested_cap"]
     unchecked_cap = distillation["unchecked_cap"]
-    title_max_chars = distillation["title_max_chars"]
-    severity_order = distillation["severity_order"]
     uncapped = set(distillation["stable_uncapped_severities"])
     stable_selected = [
         item
@@ -1131,11 +1277,28 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
         if severity_order[item["ranking"]["severity"]] in uncapped or idx < stable_cap
     ]
     stable = [
-        _display_finding(item["group"], len(checked), severity_rank, title_max_chars)
+        _display_finding(
+            item["group"],
+            len(checked),
+            severity_rank,
+            title_max_chars,
+            severity_override=item["severity_override"],
+            verified_agreement_template=(
+                distillation["verified_agreement_template"]
+                if item["verified_promoted"]
+                else None
+            ),
+        )
         for item in stable_selected
     ]
     contested = [
-        _display_finding(item["group"], len(checked), severity_rank, title_max_chars)
+        _display_finding(
+            item["group"],
+            len(checked),
+            severity_rank,
+            title_max_chars,
+            severity_override=item["severity_override"],
+        )
         for item in contested_groups[:contested_cap]
     ]
     if unchecked is None:
@@ -1222,11 +1385,33 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
             distillation["verdict_separator"].join(verdict_items),
         ],
     }
+    filtered_lines = (
+        [
+            distillation["heading_template"].format(
+                heading=distillation["filtered_heading"]
+            ),
+            *[
+                distillation["filtered_item_template"].format(
+                    index=idx,
+                    disposition=item["disposition"],
+                    title=item["title"],
+                    agreement=item["agreement"],
+                    reason=item["reason"],
+                )
+                for idx, item in enumerate(filtered, start=1)
+            ],
+        ]
+        if filtered
+        else []
+    )
     for index, section in enumerate(distillation["section_order"]):
         if index or sections:
             sections.append("")
         sections.extend(section_lines[section])
-    return {
+        if section == "contested" and filtered_lines:
+            sections.append("")
+            sections.extend(filtered_lines)
+    result = {
         "stable": stable,
         "stable_omitted": stable_omitted,
         "contested": contested,
@@ -1236,6 +1421,9 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
         "raw_finding_counts": [len(review["findings"]) for review in checked],
         "distilled": "\n".join(sections),
     }
+    if filtered:
+        result["filtered"] = filtered
+    return result
 
 
 def run_fixture(harness, invocation, reviews, clusters, unchecked):
