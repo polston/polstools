@@ -55,6 +55,11 @@ Before opening or merging a PR that changes agent behavior:
 - Purely deterministic plumbing, packaging, bug fixes in scripts, or
   documentation edits still require unit tests and `p-validate`, and do not
   need an LLM A/B benchmark unless they alter skill prompts or judgment policy.
+- Document experiment findings on the tracking issue or PR — including negative,
+  inconclusive, or blocked runs — covering concrete findings, reproduction
+  steps, confidence level, suggested next action, and invariants verified or
+  worth falsifying. Keep all private data and external project details strictly
+  out of issues, PRs, and git.
 - After merging a `polstools` PR that changes `plugins/p`, automatically run
   `p-update` once `.github/workflows/release-bump.yml` finishes so all installed
   harnesses pick up the new version without asking.
