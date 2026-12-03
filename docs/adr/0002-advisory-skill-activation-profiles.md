@@ -5,7 +5,7 @@
 
 ## Context
 
-Operators want to keep personal/home workflows (repository-publication audits and local session-history analysis) out of ordinary work sessions without forking the plugin, editing installed cache files, or relying on models to remember prose exceptions.
+Operators want to keep personal repository-publication audits out of ordinary work sessions without forking the plugin, editing installed cache files, or relying on models to remember prose exceptions, while keeping per-capability and per-component controls available for local session-history workflows.
 
 Native harness capabilities differ sharply:
 
@@ -17,7 +17,7 @@ Native harness capabilities differ sharply:
 
 Keep one `p` plugin with a versioned activation manifest (`plugins/p/profiles/skill-activation-v1.json`) and a stdlib controller (`plugins/p/bin/skill-profile-ctl`):
 
-1. **Two built-in profiles.** `home` (the compatibility default; every skill enabled) and `work` (ordinary development skills enabled; repository-publication audits and local session-history analysis disabled).
+1. **Two built-in profiles.** `home` (the compatibility default; every skill enabled) and `work` (ordinary development and local session-history skills enabled; repository-publication audits disabled). Operators who also want to disable individual local session-history skills can still do so with per-component overrides.
 2. **Advisory per-skill gate as the canonical seam.** Every governed skill runs `skill-profile-ctl check <skill>` before acting and stops immediately if disabled. State is scoped per session when a harness session ID is exposed, or globally via `skill-profile-ctl use <profile> --global`.
 3. **Opt-in Codex visibility adapter.** `skill-profile-ctl sync-native` manages a dedicated region of Codex's config to hide disabled skills from fresh catalogs. It is strictly opt-in: `p-update` refreshes it only if a `p`-owned region already exists, and it never replaces the runtime gate.
 4. **No session or prompt hooks.** A controller error may only stop a governed skill, never break prompt submission or session startup.

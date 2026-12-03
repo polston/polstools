@@ -40,7 +40,7 @@ class TuningGlobalGuidanceSkillTests(unittest.TestCase):
         self.assertIn("--min-replicates", self.text)
         self.assertIn("<plugin-root>/bin/retro.py", self.text)
 
-    def test_activation_profile_enabled_at_home_and_limited_at_work(self):
+    def test_activation_profile_enabled_at_home_and_work_and_honors_restrictions(self):
         activation = _load_activation()
         manifest = activation.load_manifest(MANIFEST_PATH)
         with tempfile.TemporaryDirectory() as tmp:
@@ -55,7 +55,22 @@ class TuningGlobalGuidanceSkillTests(unittest.TestCase):
             self.assertEqual(activation.component_state(home, "tuning-global-guidance"), "enabled")
             env["P_SKILL_PROFILE"] = "work"
             work = activation.resolve(manifest, env=env)
-            self.assertEqual(activation.component_state(work, "tuning-global-guidance"), "limited")
+            self.assertEqual(activation.component_state(work, "tuning-global-guidance"), "enabled")
+            self.assertTrue(
+                activation.capability_enabled(work, "local-session-history", "tuning-global-guidance")
+            )
+            restricted = {
+                **manifest,
+                "profiles": {
+                    **manifest["profiles"],
+                    "work": {"capabilities": ["control-plane", "core"]},
+                },
+            }
+            work_restricted = activation.resolve(restricted, env=env)
+            self.assertEqual(
+                activation.component_state(work_restricted, "tuning-global-guidance"),
+                "limited",
+            )
 
     def test_core_obligations_are_present(self):
         low = re.sub(r"\s+", " ", self.text.lower())

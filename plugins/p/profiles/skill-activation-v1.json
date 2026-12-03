@@ -14,7 +14,8 @@
     "work": {
       "capabilities": [
         "control-plane",
-        "core"
+        "core",
+        "local-session-history"
       ]
     }
   },

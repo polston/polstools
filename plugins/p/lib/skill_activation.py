@@ -497,7 +497,7 @@ def _parse_iso_utc(value):
 
 
 def retro_nudge_badge(resolution, *, env=None, now=None):
-    """Fail-soft badge from the private local nudge cache, suppressed in work mode."""
+    """Fail-soft badge from the private local nudge cache, suppressed when friction review is disabled."""
     env = os.environ if env is None else env
     if env.get("P_STATUSLINE_NUDGE") == "0":
         return ""

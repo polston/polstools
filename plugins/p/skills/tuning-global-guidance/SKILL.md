@@ -19,9 +19,9 @@ with `P_SKILL_HARNESS` set to this session's harness (`claude`, `codex`, or
 
 Before running `retro.py` or inspecting local session transcripts, run
 `<python> <plugin-root>/bin/skill-profile-ctl check-capability local-session-history --component tuning-global-guidance`.
-If it exits 1 or 2 (for example under the `work` profile where local session
-history is disabled), skip local transcript extraction and build cases strictly
-from operator-supplied examples instead.
+If it exits 1 or 2 (for example when local session history is disabled by
+profile policy or an override), skip local transcript extraction and build cases
+strictly from operator-supplied examples instead.
 
 ## When NOT to use this skill
 

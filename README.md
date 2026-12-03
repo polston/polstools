@@ -73,7 +73,7 @@ sh plugins/p/bin/python-launcher plugins/p/bin/p-update --dry-run
 
 ### Home / work profiles
 
-- `/p:work` (Claude Code, Antigravity) or `$p:work` (Codex): keeps repository-publication audits and local session-history workflows out of the current session.
+- `/p:work` (Claude Code, Antigravity) or `$p:work` (Codex): keeps repository-publication audits out of the current session while allowing local session-history workflows.
 - `/p:home` or `$p:home`: restores the default profile where every skill is enabled.
 - `managing-skill-activation`: inspects effective policy, sets global defaults, and manages overrides.
 - Per-session switches require the harness session ID in the environment (`ANTIGRAVITY_CONVERSATION_ID` on Antigravity). Without one, `skill-profile-ctl work` exits `2` (`no supported harness session id is set`); use `skill-profile-ctl use work --global` for a global default.
