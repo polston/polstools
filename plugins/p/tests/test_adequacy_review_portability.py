@@ -864,6 +864,382 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertEqual([], clean_res["stable"])
         self.assertIn("Clean: no important or critical finding reached ensemble agreement.", clean_res["distilled"])
 
+    def test_option_injection_rejected_on_target_and_exclusions_but_allowed_in_review_text(self):
+        for bad_target in ("--output=foo", " -n"):
+            with self.subTest(bad_target=bad_target):
+                with self.assertRaisesRegex(self.helper.ContractError, "target must not start with '-'"):
+                    self.helper.build_packet("codex", bad_target, reviewers=1)
+
+        for bad_exclusion in ("--exec=bad", " -rf"):
+            with self.subTest(bad_exclusion=bad_exclusion):
+                with self.assertRaisesRegex(self.helper.ContractError, "exclusion must not start with '-'"):
+                    self.helper.build_packet("codex", "main...HEAD", exclusions=[bad_exclusion], reviewers=1)
+
+        packet = self.helper.build_packet("codex", "example.py", reviewers=1)
+        reviews = self._bound_reviews(
+            [
+                {
+                    "verdict": "has-issues",
+                    "unchecked": ["- Live SQLite tests were not executed."],
+                    "findings": [
+                        {
+                            "issue": "--verify-test-cmd rejects leading dashes in user arguments.",
+                            "severity": "important",
+                        }
+                    ],
+                }
+            ],
+            packet,
+        )
+        req = self.helper.build_distiller_request(reviews, packet)
+        clusters = self._bound_clusters({"clusters": [{"finding_refs": [{"review": 1, "finding": 1}]}]}, req)
+        res = self.helper.distill_reviews(reviews, clusters, packet=packet)
+        self.assertEqual("- Live SQLite tests were not executed.", res["unchecked"][0])
+        self.assertEqual("--verify-test-cmd rejects leading dashes in user arguments.", res["contested"][0]["issue"])
+
+    def test_git_range_prompt_rendering_is_syntactic_idempotent_and_preserves_canonical_input(self):
+        packet = self.helper.build_packet(
+            "codex",
+            "main...HEAD",
+            repo=".",
+            exclusions=["docs/plans/progress.md"],
+            reviewers=2,
+        )
+        self.assertEqual("main...HEAD", packet["canonical"]["input"]["target"])
+        expected_target = 'TARGET: main...HEAD -- ":(exclude)docs/plans/progress.md"'
+        for req in packet["canonical"]["review_requests"]:
+            self.assertIn(expected_target, req["prompt"])
+        reviews = self._bound_reviews(
+            [
+                {"verdict": "good", "findings": [], "unchecked": []},
+                {"verdict": "good", "findings": [], "unchecked": []},
+            ],
+            packet,
+        )
+        distiller_req = self.helper.build_distiller_request(reviews, packet)
+        self.assertIn(expected_target, distiller_req["prompt"])
+        clusters = self._bound_clusters({"clusters": []}, distiller_req)
+        self.assertEqual(["good", "good"], self.helper.distill_reviews(reviews, clusters, packet=packet)["reviewer_verdicts"])
+
+        # Explicit `--` separator (including trailing space stripped by _required_text) forces Git-range handling
+        forced = self.helper.build_packet(
+            "codex",
+            "main..fix.py -- ",
+            exclusions=["docs/plans/progress.md"],
+            reviewers=1,
+        )
+        self.assertEqual("main..fix.py --", forced["canonical"]["input"]["target"])
+        self.assertIn(
+            'TARGET: main..fix.py -- ":(exclude)docs/plans/progress.md"\n',
+            forced["canonical"]["review_requests"][0]["prompt"],
+        )
+
+        # Dotted version/rc refs are still treated as Git ranges
+        for git_range in ("main..v1.0.rc1", "v1.0..v1.0.post1", "v1.0.0..v1.1.0", "HEAD~3..HEAD"):
+            with self.subTest(git_range=git_range):
+                pkt = self.helper.build_packet("codex", git_range, exclusions=["docs/a.md"], reviewers=1)
+                self.assertIn(
+                    f'TARGET: {git_range} -- ":(exclude)docs/a.md"\n',
+                    pkt["canonical"]["review_requests"][0]["prompt"],
+                )
+
+        # Already-present exclusions (various pathspec syntaxes) are not duplicated
+        idempotent_target = (
+            'main...HEAD -- src/ :(exclude)docs/a.md \':(exclude)docs/b.md\' '
+            '":(exclude)docs/c.md" :!docs/d.md :(exclude,top)docs/e.md'
+        )
+        pkt_idem = self.helper.build_packet(
+            "codex",
+            idempotent_target,
+            exclusions=["docs/a.md", "docs/b.md", "docs/c.md", "docs/d.md", "docs/e.md", "docs/f.md"],
+            reviewers=1,
+        )
+        self.assertIn(
+            f'TARGET: {idempotent_target} ":(exclude)docs/f.md"\n',
+            pkt_idem["canonical"]["review_requests"][0]["prompt"],
+        )
+
+        # Non-ranges (file paths with extensions, relative/parent segments, prose, 4-dot ellipsis) stay untouched
+        for non_range in (
+            "main..fix.py",
+            "v1..v2.md",
+            "docs/v1..v2.md",
+            "./main..v2",
+            "plugins/p/../README.md",
+            "notes -- draft.md",
+            "a....b",
+        ):
+            with self.subTest(non_range=non_range):
+                pkt = self.helper.build_packet("codex", non_range, exclusions=["docs/a.md"], reviewers=1)
+                self.assertIn(
+                    f"TARGET: {non_range}\n",
+                    pkt["canonical"]["review_requests"][0]["prompt"],
+                )
+
+        # Cross-shell quoting: apostrophes, spaces, Windows backslashes
+        pkt_quote = self.helper.build_packet(
+            "codex",
+            "main...HEAD",
+            exclusions=["notes/don't read.md", r"docs\plans\progress.md"],
+            reviewers=1,
+        )
+        prompt_quote = pkt_quote["canonical"]["review_requests"][0]["prompt"]
+        self.assertIn(
+            'TARGET: main...HEAD -- ":(exclude)notes/don\'t read.md" ":(exclude)docs/plans/progress.md"\n',
+            prompt_quote,
+        )
+        self.assertNotIn("'\\''", prompt_quote)
+
+    def test_severity_aggregation_prevents_lone_blocking_vote_escalation_and_aligns_representative(self):
+        # [critical, suggestion, suggestion] without confirmation -> suggestion, R2 representative, Clean report
+        packet_3 = self.helper.build_packet("codex", "example.py", reviewers=3)
+        reviews_3 = self._bound_reviews(
+            [
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [
+                        {
+                            "title": "Alarmist critical title",
+                            "issue": "R1 critical claim.",
+                            "severity": "critical",
+                            "where": "a.py:1",
+                            "concrete_trigger": "R1 trigger",
+                        }
+                    ],
+                },
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [
+                        {
+                            "title": "Calibrated suggestion title",
+                            "issue": "R2 suggestion issue.",
+                            "severity": "suggestion",
+                            "where": "a.py:2",
+                        }
+                    ],
+                },
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [
+                        {
+                            "title": "Third reviewer suggestion",
+                            "issue": "R3 suggestion issue.",
+                            "severity": "suggestion",
+                            "where": "a.py:3",
+                        }
+                    ],
+                },
+            ],
+            packet_3,
+        )
+        req_3 = self.helper.build_distiller_request(reviews_3, packet_3)
+        clusters_3 = self._bound_clusters(
+            {"clusters": [{"finding_refs": [{"review": 1, "finding": 1}, {"review": 2, "finding": 1}, {"review": 3, "finding": 1}]}]},
+            req_3,
+        )
+        res_3 = self.helper.distill_reviews(reviews_3, clusters_3, packet=packet_3)
+        self.assertEqual("suggestion", res_3["stable"][0]["severity"])
+        self.assertEqual("Calibrated suggestion title", res_3["stable"][0]["title"])
+        self.assertEqual("R2 suggestion issue.", res_3["stable"][0]["issue"])
+        self.assertEqual("a.py:2", res_3["stable"][0]["where"])
+        self.assertIn("Clean: no important or critical finding reached ensemble agreement.", res_3["distilled"])
+
+        # [critical, important] -> important (2nd-worst rank), R2 representative, still blocks Clean
+        packet_2 = self.helper.build_packet("codex", "example.py", reviewers=2)
+        reviews_ci = self._bound_reviews(
+            [
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [{"title": "Critical title", "issue": "R1 critical.", "severity": "critical", "where": "a.py:1"}],
+                },
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [{"title": "Important title", "issue": "R2 important.", "severity": "important", "where": "a.py:2"}],
+                },
+            ],
+            packet_2,
+        )
+        req_ci = self.helper.build_distiller_request(reviews_ci, packet_2)
+        clusters_ci = self._bound_clusters(
+            {"clusters": [{"finding_refs": [{"review": 1, "finding": 1}, {"review": 2, "finding": 1}]}]},
+            req_ci,
+        )
+        res_ci = self.helper.distill_reviews(reviews_ci, clusters_ci, packet=packet_2)
+        self.assertEqual("important", res_ci["stable"][0]["severity"])
+        self.assertEqual("Important title", res_ci["stable"][0]["title"])
+        self.assertNotIn("Clean:", res_ci["distilled"])
+
+        # [important, suggestion] WITH adversarial confirmation -> keeps important + "(2/2, verified)", R1 representative
+        reviews_is = self._bound_reviews(
+            [
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [{"title": "Confirmed blocking bug", "issue": "R1 important.", "severity": "important", "where": "a.py:10"}],
+                },
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [{"title": "Downgraded view", "issue": "R2 suggestion.", "severity": "suggestion", "where": "a.py:11"}],
+                },
+            ],
+            packet_2,
+        )
+        req_is = self.helper.build_distiller_request(reviews_is, packet_2)
+        clusters_is = self._bound_clusters(
+            {
+                "clusters": [
+                    {
+                        "finding_refs": [{"review": 1, "finding": 1}, {"review": 2, "finding": 1}],
+                        "verification": "confirmed",
+                        "verification_reason": "Verified concrete failure at line 10.",
+                    }
+                ]
+            },
+            req_is,
+        )
+        res_is = self.helper.distill_reviews(reviews_is, clusters_is, packet=packet_2)
+        self.assertEqual("important", res_is["stable"][0]["severity"])
+        self.assertEqual("2/2, verified", res_is["stable"][0]["agreement"])
+        self.assertEqual("Confirmed blocking bug", res_is["stable"][0]["title"])
+
+        # One reviewer emitting 2 findings in the same cluster counts as 1/2 (contested, not stable)
+        reviews_same = self._bound_reviews(
+            [
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [
+                        {"issue": "First phrasing", "severity": "important"},
+                        {"issue": "Second phrasing", "severity": "important"},
+                    ],
+                },
+                {"verdict": "good", "unchecked": [], "findings": []},
+            ],
+            packet_2,
+        )
+        req_same = self.helper.build_distiller_request(reviews_same, packet_2)
+        clusters_same = self._bound_clusters(
+            {"clusters": [{"finding_refs": [{"review": 1, "finding": 1}, {"review": 1, "finding": 2}]}]},
+            req_same,
+        )
+        res_same = self.helper.distill_reviews(reviews_same, clusters_same, packet=packet_2)
+        self.assertEqual([], res_same["stable"])
+        self.assertEqual("1/2", res_same["contested"][0]["agreement"])
+
+    def test_fix_deduplication_prefers_longer_specific_fix_while_unchecked_stays_concise(self):
+        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        specific_fix = "Update both plugins/p/skills/auditing-agent-contracts/SKILL.md and tests/fixtures/adequacy-review-v1.json."
+        reviews = self._bound_reviews(
+            [
+                {
+                    "verdict": "has-issues",
+                    "unchecked": ["Windows runtime tests were not executed."],
+                    "findings": [
+                        {
+                            "issue": "Fix lacks file targets",
+                            "severity": "important",
+                            "suggested_fix": "Update both plugin skills and fixtures.",
+                        }
+                    ],
+                },
+                {
+                    "verdict": "has-issues",
+                    "unchecked": ["SQLite integration tests were not executed."],
+                    "findings": [
+                        {
+                            "issue": "Fix omits explicit file paths",
+                            "severity": "important",
+                            "suggested_fix": specific_fix,
+                        }
+                    ],
+                },
+            ],
+            packet,
+        )
+        req = self.helper.build_distiller_request(reviews, packet)
+        clusters = self._bound_clusters(
+            {"clusters": [{"finding_refs": [{"review": 1, "finding": 1}, {"review": 2, "finding": 1}]}]},
+            req,
+        )
+        res = self.helper.distill_reviews(reviews, clusters, packet=packet)
+        self.assertEqual([specific_fix], res["stable"][0]["suggested_fixes"])
+        self.assertEqual(
+            [
+                "Windows runtime tests were not executed.",
+                "SQLite integration tests were not executed.",
+            ],
+            res["unchecked"],
+        )
+
+    def test_where_locator_normalization_strips_backticks_backslashes_and_leading_dot_slash(self):
+        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        reviews = self._bound_reviews(
+            [
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [
+                        {"issue": "Windows backtick locator", "severity": "important", "where": r"`plugins\p\foo.py:12`"},
+                        {"issue": "Comma list dot-slash", "severity": "suggestion", "where": "./a.py:1, ./b.py:2"},
+                        {"issue": "Parent traversal", "severity": "suggestion", "where": "../parent.py:3"},
+                    ],
+                },
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [
+                        {"issue": "Windows backtick locator", "severity": "important", "where": r"./plugins\p\foo.py:12"},
+                    ],
+                },
+            ],
+            packet,
+        )
+        req = self.helper.build_distiller_request(reviews, packet)
+        clusters = self._bound_clusters(
+            {
+                "clusters": [
+                    {"finding_refs": [{"review": 1, "finding": 1}, {"review": 2, "finding": 1}]},
+                    {"finding_refs": [{"review": 1, "finding": 2}]},
+                    {"finding_refs": [{"review": 1, "finding": 3}]},
+                ]
+            },
+            req,
+        )
+        res = self.helper.distill_reviews(reviews, clusters, packet=packet)
+        self.assertEqual("plugins/p/foo.py:12", res["stable"][0]["where"])
+        self.assertEqual("a.py:1, b.py:2", res["contested"][0]["where"])
+        self.assertEqual("../parent.py:3", res["contested"][1]["where"])
+
+        bad_multiline = self._bound_reviews(
+            [{"verdict": "has-issues", "unchecked": [], "findings": [{"issue": "Multiline", "severity": "important", "where": "a.py:1\nb.py:2"}]}],
+            self.helper.build_packet("codex", "example.py", reviewers=1),
+        )
+        with self.assertRaisesRegex(self.helper.ContractError, "single line"):
+            self.helper.build_distiller_request(bad_multiline, self.helper.build_packet("codex", "example.py", reviewers=1))
+
+    def test_odd_reviewer_count_gives_primary_lens_the_extra_seat(self):
+        marker = "Operational, State-Transition & Fail-Open lens"
+        packet_5 = self.helper.build_packet("codex", "main...HEAD", reviewers=5)
+        secondary_5 = [marker in req["prompt"] for req in packet_5["canonical"]["review_requests"]]
+        self.assertEqual([False, False, False, True, True], secondary_5)
+
+        packet_6 = self.helper.build_packet("codex", "main...HEAD", reviewers=6)
+        secondary_6 = [marker in req["prompt"] for req in packet_6["canonical"]["review_requests"]]
+        self.assertEqual([False, False, False, True, True, True], secondary_6)
+
+        contract = copy.deepcopy(self.helper.load_contract())
+        contract["review"]["secondary_lens_min_reviewers"] = 3
+        with mock.patch.object(self.helper, "load_contract", return_value=contract):
+            packet_3 = self.helper.build_packet("codex", "main...HEAD", reviewers=3)
+        secondary_3 = [marker in req["prompt"] for req in packet_3["canonical"]["review_requests"]]
+        self.assertEqual([False, False, True], secondary_3)
+
 
 class AdequacyReviewInstalledCopyTests(unittest.TestCase):
     @classmethod
