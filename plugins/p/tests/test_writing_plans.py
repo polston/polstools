@@ -88,5 +88,19 @@ class WritingPlansGuidanceTests(unittest.TestCase):
                 self.assertNotIn(forbidden, text)
 
 
+class WritingPlansSparringFindingsTests(unittest.TestCase):
+    def test_dependencies_come_from_inputs_and_protections_span_the_whole_step(self):
+        text = " ".join(SKILL.read_text(encoding="utf-8").lower().split())
+
+        for required in (
+            "derive each task's dependencies from everything it consumes",
+            "including probe findings",
+            "including background or concurrent ones",
+            "for its whole duration, not only at its start",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, text)
+
+
 if __name__ == "__main__":
     unittest.main()

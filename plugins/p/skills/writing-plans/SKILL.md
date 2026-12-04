@@ -33,16 +33,18 @@ for intent or authority evidence cannot settle—never empirical probes—contin
 independent work.
 
 Work backward from acceptance to outputs, then forward from current state for
-feasibility. Name each dependency's consumed condition or artifact. Task order
-alone does not guarantee prerequisites hold—audit intervening writes against
-read-only boundaries, shared state, schema changes, and retained/frozen inputs
-(producer edits do not alter already-serialized continuation inputs).
+feasibility. Derive each task's dependencies from everything it consumes,
+including probe findings, and name each consumed condition or artifact. Task
+order alone does not guarantee prerequisites hold—audit intervening writes,
+including background or concurrent ones, against read-only boundaries, shared
+state, schema changes, and retained/frozen inputs (producer edits do not alter
+already-serialized continuation inputs); hold a condition a long step needs
+for its whole duration, not only at its start.
 
 ## Make the next work executable
 
 Use the project's plan location and convention when a durable plan helps. Pick
-a compact layout—state each fact, file list, or invariant once rather than
-repeating it across summary, flow, and task sections:
+a compact layout—state each fact, file list, or invariant once:
 
 - Outcome, protected requirements, and authoritative inputs.
 - Tasks with deliverables, dependencies, files/interfaces, and checks
