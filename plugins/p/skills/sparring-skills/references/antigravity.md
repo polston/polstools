@@ -10,7 +10,9 @@ exclusively from `../contract-v1.json` through `../scripts/skill_spar.py`.
 2. In parallel using fresh isolated `invoke_subagent` calls (inheriting the
    parent model), pass `control_prompt` and `treatment_prompt` unchanged. Wait
    for both outputs and retire both workers immediately after completion.
-3. Run `anonymize` and `judge-packet` on the round directory.
+3. Run `anonymize`, then `judge-packet` without `--inline`. Judges read
+   file-backed blinded paths, keeping prompts well under the `invoke_subagent`
+   message size limit.
 4. Spawn one fresh cold `invoke_subagent` call per request in
    `judge-packets.json`, passing each prompt unchanged, then retire the judges.
 5. Save the returned JSON objects in canonical request order, run

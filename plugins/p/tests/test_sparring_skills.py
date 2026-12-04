@@ -558,8 +558,8 @@ class SparringSkillsTests(unittest.TestCase):
             round_dir = work / "skill-r1"
             ctrl = round_dir / "control.md"
             treat = round_dir / "treatment.md"
-            ctrl.write_text("# Control\n" + ("word " * 4000) + "\n", encoding="utf-8")
-            treat.write_text("# Treatment\n" + ("word " * 4000) + "\n", encoding="utf-8")
+            ctrl.write_text("# Control\n" + ("word " * 10000) + "\n", encoding="utf-8")
+            treat.write_text("# Treatment\n" + ("word " * 10000) + "\n", encoding="utf-8")
 
             r_anon = _run_helper(
                 "anonymize",
@@ -576,9 +576,61 @@ class SparringSkillsTests(unittest.TestCase):
             r_jp = _run_helper("judge-packet", "--round-dir", str(round_dir))
             self.assertEqual(0, r_jp.returncode, r_jp.stderr)
             jp_text = (round_dir / "judge-packets.json").read_text(encoding="utf-8")
-            # Compact path-referenced packets stay small even for 20 KB+ candidate artifacts
             self.assertLess(len(jp_text), 12000)
-            self.assertIn("blinded", jp_text)
+            for req in json.loads(jp_text)["requests"]:
+                self.assertIn(str(round_dir / "blinded" / "candidate-X.md"), req["prompt"])
+            self.assertLess(json.loads(r_jp.stdout)["max_prompt_bytes"], 12000)
+
+    def test_inline_judge_transport_size_and_harness_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            round_dir = Path(tmp)
+            blinded = round_dir / "blinded"
+            blinded.mkdir()
+            for name in ("brief.md", "candidate-X.md", "candidate-Y.md"):
+                (blinded / name).write_text("sample", encoding="utf-8")
+            (round_dir / "sealed-key.json").write_text(json.dumps({"artifacts_sha256": "a" * 64}), encoding="utf-8")
+            metadata = round_dir / "round.json"
+            metadata.write_text(json.dumps({"harness": "Antigravity"}), encoding="utf-8")
+            packet = round_dir / "judge-packets.json"
+            command = ("judge-packet", "--round-dir", str(round_dir), "--inline")
+
+            def check_success(*options):
+                run = _run_helper(*command, *options)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                data = json.loads(run.stdout)
+                prompts = json.loads(packet.read_text(encoding="utf-8"))["requests"]
+                self.assertEqual(data["max_prompt_bytes"], max(len(r["prompt"].encode("utf-8")) for r in prompts))
+                warning, = data["warnings"]
+                self.assertIn(warning, run.stderr)
+                self.assertIn("omit --inline", warning.lower())
+                self.assertIn("Antigravity", warning)
+                return data["max_prompt_bytes"], warning
+
+            base_size, _ = check_success()
+            limit = 40960
+            padding = limit - base_size
+            candidate = blinded / "candidate-X.md"
+            # Multibyte padding distinguishes UTF-8 bytes from character count.
+            exact = "sample" + "é" * (padding // 2) + "x" * (padding % 2)
+            candidate.write_text(exact, encoding="utf-8")
+            self.assertEqual(check_success()[0], limit)
+            previous = packet.read_bytes()
+            candidate.write_text(exact + "x", encoding="utf-8")
+
+            def check_refusal(*options):
+                run = _run_helper(*command, *options)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                for detail in (str(limit + 1), str(limit), "without --inline", "invoke_subagent", "truncates"):
+                    self.assertIn(detail, run.stderr)
+
+            check_refusal()
+            self.assertEqual(packet.read_bytes(), previous)
+            size, warning = check_success("--harness", "codex")
+            self.assertIn(str(size), warning)
+            metadata.unlink()
+            packet.unlink()
+            check_refusal("--harness", "ANTIGRAVITY")
+            self.assertFalse(packet.exists())
 
     def test_context_files_chaining_isolation_dedup_security_and_inline(self):
         with tempfile.TemporaryDirectory() as tmp:
