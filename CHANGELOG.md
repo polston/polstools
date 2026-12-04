@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.39.1] (2026-12-04)
+
+### Bug Fixes
+
+- **sparring-skills**: guard inline judge packet size on Antigravity (#73)
+
 ## [1.39.0] (2026-12-03)
 
 ### Features
