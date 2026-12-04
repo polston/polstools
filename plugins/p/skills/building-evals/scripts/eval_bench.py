@@ -373,6 +373,352 @@ def run_sanity_gate(
     }
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Evaluate continued fraction for incomplete beta via modified Lentz's method."""
+    max_iter = 200
+    eps = 3e-15
+    fpmin = 1e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) <= eps:
+            break
+    return h
+
+
+def _betainc_pair(a: float, b: float, x: float, one_minus_x: float) -> float:
+    """Regularized incomplete beta I_x(a, b) with explicit (1 - x) to avoid cancellation."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0 or one_minus_x <= 0.0:
+        return 1.0
+    if x > (a + 1.0) / (a + b + 2.0):
+        return 1.0 - _betainc_pair(b, a, one_minus_x, x)
+    log_bt = (
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(one_minus_x)
+    )
+    bt = 0.0 if log_bt < -745.0 else math.exp(log_bt)
+    return min(1.0, max(0.0, bt * _betacf(a, b, x) / a))
+
+
+def _student_t_two_sided_p(t_stat: float, df: int) -> float:
+    """Exact two-sided Student-t p-value for statistic t_stat and degrees of freedom df >= 1."""
+    if type(df) is not int or df < 1:
+        raise ValueError("df must be a positive integer")
+    if isinstance(t_stat, bool) or not isinstance(t_stat, (int, float)) or math.isnan(t_stat):
+        raise ValueError("t_stat must be a non-NaN number")
+    t_abs = abs(float(t_stat))
+    if t_abs == 0.0:
+        return 1.0
+    if math.isinf(t_abs):
+        return 0.0
+    if t_abs > 1e150:
+        ratio = math.sqrt(df) / t_abs
+        r2 = ratio * ratio
+        x = r2 / (1.0 + r2)
+        y = 1.0 / (1.0 + r2)
+    else:
+        t2 = t_abs * t_abs
+        denom = df + t2
+        x = df / denom
+        y = t2 / denom
+    return min(1.0, max(0.0, _betainc_pair(0.5 * df, 0.5, x, y)))
+
+
+def _student_t_quantile(q: float, df: int) -> float:
+    """Upper or lower Student-t quantile at probability q in (0, 1) with df >= 1."""
+    q = _require_open_unit_float(q, "q")
+    if type(df) is not int or df < 1:
+        raise ValueError("df must be a positive integer")
+    if q == 0.5:
+        return 0.0
+    if q < 0.5:
+        return -_student_t_quantile(1.0 - q, df)
+    if df == 1:
+        return math.tan(math.pi * (q - 0.5))
+    if df == 2:
+        return (2.0 * q - 1.0) / math.sqrt(2.0 * q * (1.0 - q))
+    target_p = 2.0 * (1.0 - q)
+    lo = 0.0
+    hi = max(1.0, NormalDist().inv_cdf(q))
+    while _student_t_two_sided_p(hi, df) > target_p:
+        lo = hi
+        hi *= 2.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if _student_t_two_sided_p(mid, df) > target_p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _compute_paired_delta_icc_rows(rows: list[dict]) -> dict:
+    """Compute Bessel-unbiased ANOVA random-effects ICC of per-case paired A/B deltas."""
+    if not rows:
+        return {
+            "status": "abstained",
+            "icc": None,
+            "between_case_var": None,
+            "within_case_replicate_var": None,
+            "mean_sampling_var": None,
+            "observed_case_delta_var": None,
+            "n_cases": 0,
+            "min_trials": 0,
+            "reason": "no defect rows available",
+        }
+    by_case: dict[str, list[dict]] = {}
+    min_trials: int | None = None
+    for r in rows:
+        cid = r["case"]
+        n_a = r["arm_a_trials"]
+        n_b = r["arm_b_trials"]
+        row_min = min(n_a, n_b)
+        min_trials = row_min if min_trials is None else min(min_trials, row_min)
+        by_case.setdefault(cid, []).append(r)
+
+    n_cases = len(by_case)
+    if n_cases < 2:
+        return {
+            "status": "abstained",
+            "icc": None,
+            "between_case_var": None,
+            "within_case_replicate_var": None,
+            "mean_sampling_var": None,
+            "observed_case_delta_var": None,
+            "n_cases": n_cases,
+            "min_trials": min_trials,
+            "reason": "requires at least 2 cases to estimate between-case variance",
+        }
+    if (min_trials or 0) < 2:
+        return {
+            "status": "abstained",
+            "icc": None,
+            "between_case_var": None,
+            "within_case_replicate_var": None,
+            "mean_sampling_var": None,
+            "observed_case_delta_var": None,
+            "n_cases": n_cases,
+            "min_trials": min_trials,
+            "reason": "requires at least 2 trials per arm on every defect row for unbiased within-case variance",
+        }
+
+    case_deltas: list[float] = []
+    case_v_w: list[float] = []
+    case_sig_w: list[float] = []
+    for c_rows in by_case.values():
+        d_c = len(c_rows)
+        sum_d = 0.0
+        sum_v = 0.0
+        sum_sig = 0.0
+        for r in c_rows:
+            n_a = r["arm_a_trials"]
+            n_b = r["arm_b_trials"]
+            pa = r["arm_a_hits"] / n_a
+            pb = r["arm_b_hits"] / n_b
+            sum_d += pb - pa
+            va_sq = pa * (1.0 - pa)
+            vb_sq = pb * (1.0 - pb)
+            sum_v += va_sq / (n_a - 1) + vb_sq / (n_b - 1)
+            sum_sig += (n_a / (n_a - 1)) * va_sq + (n_b / (n_b - 1)) * vb_sq
+        case_deltas.append(sum_d / d_c)
+        case_v_w.append(sum_v / d_c)
+        case_sig_w.append(sum_sig / d_c)
+
+    mean_d = sum(case_deltas) / n_cases
+    s_between_sq = sum((d - mean_d) ** 2 for d in case_deltas) / (n_cases - 1)
+    v_w_bar = sum(case_v_w) / n_cases
+    sigma_w_sq = sum(case_sig_w) / n_cases
+    tau_sq = max(0.0, s_between_sq - v_w_bar)
+    denom = tau_sq + sigma_w_sq
+    icc = 0.0 if denom <= 0.0 else min(1.0, max(0.0, tau_sq / denom))
+    return {
+        "status": "ok",
+        "icc": round(icc, 4),
+        "between_case_var": round(tau_sq, 6),
+        "within_case_replicate_var": round(sigma_w_sq, 6),
+        "mean_sampling_var": round(v_w_bar, 6),
+        "observed_case_delta_var": round(s_between_sq, 6),
+        "n_cases": n_cases,
+        "min_trials": min_trials,
+        "reason": None,
+    }
+
+
+def compute_paired_delta_icc(results: dict) -> dict:
+    """Validate a results object and compute Bessel-unbiased paired-delta ICC across cases."""
+    if not isinstance(results, dict):
+        raise ValueError("results must be a JSON object")
+    defects = results.get("defects")
+    if not isinstance(defects, list) or not defects:
+        raise ValueError("results.defects must be a non-empty list")
+    raw_rows: list[dict] = []
+    for idx, row in enumerate(defects):
+        if not isinstance(row, dict):
+            raise ValueError(f"defect row {idx} must be an object")
+        cid = row.get("case")
+        if not isinstance(cid, str) or not cid.strip():
+            raise ValueError(f"defect row {idx} must provide a non-empty string 'case'")
+        h_a, n_a = row.get("arm_a_hits"), row.get("arm_a_trials")
+        h_b, n_b = row.get("arm_b_hits"), row.get("arm_b_trials")
+        for label, val in (("arm_a_hits", h_a), ("arm_a_trials", n_a), ("arm_b_hits", h_b), ("arm_b_trials", n_b)):
+            _require_nonneg_int(val, f"defect {cid} {label}")
+        if n_a == 0 or n_b == 0 or h_a > n_a or h_b > n_b:
+            raise ValueError(f"defect {cid} has invalid hits/trials counts")
+        raw_rows.append({
+            "case": cid.strip(),
+            "arm_a_hits": h_a,
+            "arm_a_trials": n_a,
+            "arm_b_hits": h_b,
+            "arm_b_trials": n_b,
+        })
+    return _compute_paired_delta_icc_rows(raw_rows)
+
+
+def _quantile_linear(sorted_vals: list[float], prob: float) -> float:
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = prob * (len(sorted_vals) - 1)
+    lo = math.floor(pos)
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def cluster_robust_paired_inference(
+    case_deltas: list[float],
+    *,
+    pooled_hits_a: int,
+    pooled_trials_a: int,
+    pooled_hits_b: int,
+    pooled_trials_b: int,
+    alpha: float = 0.05,
+    n_bootstrap: int = 2000,
+    seed: int = 0,
+) -> dict:
+    """Cluster-robust case-level Student-t inference floored with pooled Jeffreys SE + seeded cluster bootstrap CI."""
+    if not isinstance(case_deltas, list):
+        raise ValueError("case_deltas must be a list of numbers")
+    cleaned: list[float] = []
+    for val in case_deltas:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ValueError("case_deltas entries must be finite numbers")
+        cleaned.append(float(val))
+    for label, val in (
+        ("pooled_hits_a", pooled_hits_a),
+        ("pooled_trials_a", pooled_trials_a),
+        ("pooled_hits_b", pooled_hits_b),
+        ("pooled_trials_b", pooled_trials_b),
+    ):
+        _require_nonneg_int(val, label)
+    if pooled_trials_a == 0 or pooled_trials_b == 0 or pooled_hits_a > pooled_trials_a or pooled_hits_b > pooled_trials_b:
+        raise ValueError("invalid pooled hits/trials counts for cluster_robust_paired_inference")
+    alpha = _require_open_unit_float(alpha, "alpha")
+    if type(n_bootstrap) is not int or n_bootstrap < 100:
+        raise ValueError("n_bootstrap must be an int >= 100")
+    if type(seed) is not int:
+        raise ValueError("seed must be an int")
+
+    n_cases = len(cleaned)
+    if n_cases < 2:
+        return {
+            "status": "abstained",
+            "reason": "requires at least 2 independent cases (df = C - 1 >= 1)",
+            "n_cases": n_cases,
+            "df": 0,
+            "mean_delta": round(cleaned[0], 4) if n_cases == 1 else None,
+            "se_cluster": None,
+            "se_jeffreys_floor": None,
+            "se_used": None,
+            "t_stat": None,
+            "p_two_sided": None,
+            "p_positive": None,
+            "t_ci_lower": None,
+            "t_ci_upper": None,
+            "bootstrap_ci_lower": None,
+            "bootstrap_ci_upper": None,
+            "alpha": alpha,
+            "method": "cluster_robust_t_jeffreys_floor",
+        }
+
+    df = n_cases - 1
+    mean_d = sum(cleaned) / n_cases
+    var_d = sum((d - mean_d) ** 2 for d in cleaned) / df
+    se_cluster = math.sqrt(var_d / n_cases)
+    pa_j = (pooled_hits_a + 0.5) / (pooled_trials_a + 1.0)
+    pb_j = (pooled_hits_b + 0.5) / (pooled_trials_b + 1.0)
+    se_jeffreys = math.sqrt(
+        (pa_j * (1.0 - pa_j)) / (pooled_trials_a + 1.0)
+        + (pb_j * (1.0 - pb_j)) / (pooled_trials_b + 1.0)
+    )
+    se_used = max(se_cluster, se_jeffreys)
+    t_stat = mean_d / se_used
+    p_two = _student_t_two_sided_p(t_stat, df)
+    p_pos = (0.5 * p_two) if t_stat >= 0.0 else (1.0 - 0.5 * p_two)
+    t_crit = _student_t_quantile(1.0 - alpha / 2.0, df)
+    t_lo = max(-1.0, mean_d - t_crit * se_used)
+    t_hi = min(1.0, mean_d + t_crit * se_used)
+
+    rng = random.Random(seed)
+    boots = sorted(
+        sum(rng.choices(cleaned, k=n_cases)) / n_cases
+        for _ in range(n_bootstrap)
+    )
+    boot_lo = max(-1.0, min(1.0, _quantile_linear(boots, alpha / 2.0)))
+    boot_hi = max(-1.0, min(1.0, _quantile_linear(boots, 1.0 - alpha / 2.0)))
+
+    return {
+        "status": "ok",
+        "reason": None,
+        "n_cases": n_cases,
+        "df": df,
+        "mean_delta": round(mean_d, 4),
+        "se_cluster": round(se_cluster, 6),
+        "se_jeffreys_floor": round(se_jeffreys, 6),
+        "se_used": round(se_used, 6),
+        "t_stat": round(t_stat, 4),
+        "p_two_sided": round(min(1.0, max(0.0, p_two)), 6),
+        "p_positive": round(min(1.0, max(0.0, p_pos)), 6),
+        "t_ci_lower": round(t_lo, 4),
+        "t_ci_upper": round(t_hi, 4),
+        "bootstrap_ci_lower": round(boot_lo, 4),
+        "bootstrap_ci_upper": round(boot_hi, 4),
+        "alpha": alpha,
+        "method": "cluster_robust_t_jeffreys_floor",
+    }
+
+
 def _require_open_unit_float(value: object, label: str) -> float:
     if (
         isinstance(value, bool)
@@ -410,8 +756,9 @@ def plan_replicates(
     alpha: float = 0.05,
     power: float = 0.80,
     icc: float = 0.0,
+    paired_corr: float = 0.0,
 ) -> dict:
-    """Estimate independent agent replicates per arm per case, accounting for optional intra-case correlation (ICC)."""
+    """Estimate independent agent replicates per arm per case, accounting for ICC and optional pairing."""
     if type(cases) is not int or cases < 1:
         raise ValueError("cases must be a positive integer")
     baseline_rate = _require_open_unit_float(baseline_rate, "baseline_rate")
@@ -430,15 +777,24 @@ def plan_replicates(
     if isinstance(icc, bool) or not isinstance(icc, (int, float)) or not math.isfinite(icc) or not (0.0 <= icc < 1.0):
         raise ValueError("icc must be in [0.0, 1.0)")
     icc = float(icc)
+    if (
+        isinstance(paired_corr, bool)
+        or not isinstance(paired_corr, (int, float))
+        or not math.isfinite(paired_corr)
+        or not (0.0 <= paired_corr < 1.0)
+    ):
+        raise ValueError("paired_corr must be in [0.0, 1.0)")
+    paired_corr = float(paired_corr)
 
     nd = NormalDist()
     z_alpha = nd.inv_cdf(1.0 - alpha / 2.0)
     z_beta = nd.inv_cdf(power)
     p_bar = (baseline_rate + p2) / 2.0
-    z_sum = (
-        z_alpha * math.sqrt(2.0 * p_bar * (1.0 - p_bar))
-        + z_beta * math.sqrt(baseline_rate * (1.0 - baseline_rate) + p2 * (1.0 - p2))
-    )
+    var_a = baseline_rate * (1.0 - baseline_rate)
+    var_b = p2 * (1.0 - p2)
+    v0 = 2.0 * p_bar * (1.0 - p_bar) * (1.0 - paired_corr)
+    v1 = max(1e-15, var_a + var_b - 2.0 * paired_corr * math.sqrt(var_a * var_b))
+    z_sum = z_alpha * math.sqrt(v0) + z_beta * math.sqrt(v1)
     if z_sum <= 0.0:
         raise ValueError("power is too low relative to alpha for a two-sided power calculation")
     num = z_sum ** 2
@@ -478,6 +834,7 @@ def plan_replicates(
         "alpha": alpha,
         "power": power,
         "icc": icc,
+        "paired_corr": paired_corr,
         "min_replicates_floor": min_replicates,
         "total_observations_per_arm_for_power": total_obs_per_arm,
         "min_cases_required_at_icc": min_cases_at_icc,
@@ -491,6 +848,93 @@ def plan_replicates(
     if icc_warning:
         out["icc_warning"] = icc_warning
     return out
+
+
+def plan_replicates_from_pilot(
+    pilot_results: dict,
+    *,
+    target_lift: float,
+    cases: int | None = None,
+    baseline_rate: float | None = None,
+    min_replicates: int = DEFAULT_MIN_REPLICATES,
+    alpha: float = 0.05,
+    power: float = 0.80,
+    icc: float | None = None,
+    paired_corr: float | None = None,
+) -> dict:
+    """Plan replicates directly from a raw pilot results.json using Bessel paired-delta ICC."""
+    alpha_val = _require_open_unit_float(alpha, "alpha")
+    if paired_corr is not None and (
+        isinstance(paired_corr, bool)
+        or not isinstance(paired_corr, (int, float))
+        or not math.isfinite(paired_corr)
+        or not (0.0 <= paired_corr < 1.0)
+    ):
+        raise ValueError("paired_corr must be in [0.0, 1.0)")
+    scored = score_ab(pilot_results, min_replicates=1, alpha=alpha_val)
+    all_split = scored["splits"]["all"]
+    tot_ha, tot_na = (int(part) for part in all_split["arm_a_pooled"].split("/"))
+    cases_used = all_split["n_cases"] if cases is None else cases
+
+    if baseline_rate is not None:
+        baseline_used = baseline_rate
+        baseline_source = "explicit_override"
+        baseline_smoothed = False
+    else:
+        baseline_source = "pilot_arm_a"
+        if 0 < tot_ha < tot_na:
+            baseline_used = tot_ha / tot_na
+            baseline_smoothed = False
+        else:
+            baseline_used = (tot_ha + 0.5) / (tot_na + 1.0)
+            baseline_smoothed = True
+
+    icc_info = all_split["paired_delta_icc"]
+    if icc is not None:
+        icc_used = icc
+        icc_source = "explicit_override"
+        icc_clamped = False
+        paired_corr_used = 0.0 if paired_corr is None else paired_corr
+    else:
+        if icc_info["icc"] is None:
+            raise ValueError(
+                f"cannot infer ICC from pilot ({icc_info['reason']}); pass --icc explicitly to override"
+            )
+        if paired_corr is not None and paired_corr > 0.0:
+            raise ValueError(
+                "cannot combine pilot paired-delta ICC with non-zero paired_corr "
+                "(would double-count cross-arm pairing); pass --icc explicitly for a marginal arm ICC or omit --paired-corr"
+            )
+        raw_icc = float(icc_info["icc"])
+        if raw_icc >= 1.0:
+            icc_used = 0.9999
+            icc_clamped = True
+        else:
+            icc_used = raw_icc
+            icc_clamped = False
+        icc_source = "pilot_paired_delta_icc"
+        paired_corr_used = 0.0
+
+    plan = plan_replicates(
+        cases=cases_used,
+        baseline_rate=baseline_used,
+        target_lift=target_lift,
+        min_replicates=min_replicates,
+        alpha=alpha_val,
+        power=power,
+        icc=icc_used,
+        paired_corr=paired_corr_used,
+    )
+    plan["pilot"] = {
+        "n_cases": all_split["n_cases"],
+        "arm_a_pooled": all_split["arm_a_pooled"],
+        "paired_delta_icc": icc_info,
+        "icc_source": icc_source,
+        "baseline_rate_source": baseline_source,
+        "baseline_rate_jeffreys_smoothed": baseline_smoothed,
+        "pilot_icc_clamped": icc_clamped,
+    }
+    return plan
 
 
 def _wilson_bounds(hits: int, total: int, z: float) -> tuple[float, float]:
@@ -697,6 +1141,7 @@ def anytime_e_process(
             "anytime_p_two_sided": 1.0,
             "stop_decision": "continue",
             "first_stop_step": None,
+            "first_stop_decision": None,
             "trajectory": [],
             "method": "mixture_betting_e_process",
         }
@@ -1051,6 +1496,7 @@ def score_ab(
     non_inferiority_margin: float | None = None,
     min_cost_reduction: float = DEFAULT_MIN_COST_REDUCTION,
     alpha: float = 0.05,
+    suite_role: str | None = None,
 ) -> dict:
     """Score multi-replicate A vs. B results with exact statistics, power, non-inferiority, and e-values."""
     if not isinstance(results, dict):
@@ -1058,6 +1504,12 @@ def score_ab(
     if type(min_replicates) is not int or min_replicates < 1:
         raise ValueError("min_replicates must be >= 1")
     alpha = _require_open_unit_float(alpha, "alpha")
+    raw_suite_role = results.get("suite_role")
+    if raw_suite_role is not None and raw_suite_role not in ("dev_diagnostic", "release_gate"):
+        raise ValueError("results.suite_role must be 'dev_diagnostic' or 'release_gate'")
+    if suite_role is not None and suite_role not in ("dev_diagnostic", "release_gate"):
+        raise ValueError("suite_role must be 'dev_diagnostic' or 'release_gate'")
+    resolved_suite_role = suite_role if suite_role is not None else (raw_suite_role or "dev_diagnostic")
     if non_inferiority_margin is not None:
         if (
             isinstance(non_inferiority_margin, bool)
@@ -1109,6 +1561,7 @@ def score_ab(
             cost_unit = cost_raw["unit"].strip()
 
     per_defect = []
+    raw_defect_rows = []
     min_n_a = min_n_b = None
     seen_case_splits: dict[str, str] = {}
     seen_pairs: set[tuple[str, str]] = set()
@@ -1221,33 +1674,127 @@ def score_ab(
                 exact_ensemble_probs(h_a, n_a, h_b, n_b, draw=ensemble_draw, mode=ensemble_mode)
             )
         per_defect.append(entry)
+        raw_defect_rows.append({
+            "case": cid,
+            "defect": dk,
+            "split": split,
+            "arm_a_hits": h_a,
+            "arm_a_trials": n_a,
+            "arm_b_hits": h_b,
+            "arm_b_trials": n_b,
+            "direction": direction,
+            "context_sufficient": ctx_ok,
+            "lang": lang,
+            "ensemble": (
+                {k: entry[k] for k in ("arm_a_p_any", "arm_a_p_2plus", "hybrid_ab_p_any", "hybrid_ab_p_2plus", "arm_b_p_any", "arm_b_p_2plus") if k in entry}
+                if ensemble_draw is not None
+                else None
+            ),
+        })
+
+    clean_cases_raw = results.get("clean_cases")
+    parsed_clean_cases: list[dict] = []
+    if clean_cases_raw is not None:
+        if not isinstance(clean_cases_raw, list):
+            raise ValueError("results.clean_cases must be a list")
+        seen_clean_ids: set[str] = set()
+        for idx, crow in enumerate(clean_cases_raw):
+            if not isinstance(crow, dict):
+                raise ValueError(f"clean case row {idx} must be an object")
+            cid = crow.get("case")
+            if not isinstance(cid, str) or not cid.strip():
+                raise ValueError(f"clean case row {idx} must provide a non-empty string 'case'")
+            cid = cid.strip()
+            if cid in seen_clean_ids:
+                raise ValueError(f"duplicate clean_cases case id: {cid!r}")
+            if cid in seen_case_splits:
+                raise ValueError(f"clean case {cid!r} overlaps with a case in results.defects")
+            seen_clean_ids.add(cid)
+            split = crow.get("split")
+            if split not in ("dev", "heldout"):
+                raise ValueError(f"clean case {cid} split must be 'dev' or 'heldout'")
+            c_ok_a, c_n_a = crow.get("arm_a_ok"), crow.get("arm_a_trials")
+            c_ok_b, c_n_b = crow.get("arm_b_ok"), crow.get("arm_b_trials")
+            for label, val in (("arm_a_ok", c_ok_a), ("arm_a_trials", c_n_a), ("arm_b_ok", c_ok_b), ("arm_b_trials", c_n_b)):
+                _require_nonneg_int(val, f"clean case {cid} {label}")
+            if c_n_a == 0 or c_n_b == 0 or c_ok_a > c_n_a or c_ok_b > c_n_b:
+                raise ValueError(f"clean case {cid} has invalid ok/trials counts")
+            min_n_a = c_n_a if min_n_a is None else min(min_n_a, c_n_a)
+            min_n_b = c_n_b if min_n_b is None else min(min_n_b, c_n_b)
+            c_fp_a = crow.get("arm_a_fp")
+            c_fp_b = crow.get("arm_b_fp")
+            if (c_fp_a is None) != (c_fp_b is None):
+                raise ValueError(f"clean case {cid} must provide both arm_a_fp and arm_b_fp together")
+            has_c_fp = c_fp_a is not None
+            if has_c_fp:
+                _require_nonneg_int(c_fp_a, f"clean case {cid} arm_a_fp")
+                _require_nonneg_int(c_fp_b, f"clean case {cid} arm_b_fp")
+                if c_fp_a < c_n_a - c_ok_a or c_fp_b < c_n_b - c_ok_b:
+                    raise ValueError(f"clean case {cid} false-positive count cannot be less than failed clean trials")
+            parsed_clean_cases.append({
+                "case": cid,
+                "split": split,
+                "arm_a_ok": c_ok_a,
+                "arm_a_trials": c_n_a,
+                "arm_b_ok": c_ok_b,
+                "arm_b_trials": c_n_b,
+                "arm_a_fp": c_fp_a if has_c_fp else 0,
+                "arm_b_fp": c_fp_b if has_c_fp else 0,
+                "has_explicit_fp": has_c_fp,
+            })
 
     def summarize(rows: list[dict]) -> dict:
         if not rows:
             return {"n_defects": 0, "n_cases": 0}
-        tot_ha = sum(int(r["arm_a"].split("/")[0]) for r in rows)
-        tot_na = sum(int(r["arm_a"].split("/")[1]) for r in rows)
-        tot_hb = sum(int(r["arm_b"].split("/")[0]) for r in rows)
-        tot_nb = sum(int(r["arm_b"].split("/")[1]) for r in rows)
+        tot_ha = sum(r["arm_a_hits"] for r in rows)
+        tot_na = sum(r["arm_a_trials"] for r in rows)
+        tot_hb = sum(r["arm_b_hits"] for r in rows)
+        tot_nb = sum(r["arm_b_trials"] for r in rows)
         rate_a = tot_ha / tot_na
         rate_b = tot_hb / tot_nb
 
         # Case-level paired aggregation (independent sampling unit = case, immune to replicate ICC)
-        by_case: dict[str, list[float]] = {}
+        by_case_rows: dict[str, list[dict]] = {}
         for r in rows:
-            by_case.setdefault(r["case"], []).append(r["arm_b_rate"] - r["arm_a_rate"])
-        per_case_deltas = [
-            {"case": cid, "mean_delta": round(sum(ds) / len(ds), 4)}
-            for cid, ds in by_case.items()
+            by_case_rows.setdefault(r["case"], []).append(r)
+        raw_case_deltas = [
+            sum((r["arm_b_hits"] / r["arm_b_trials"]) - (r["arm_a_hits"] / r["arm_a_trials"]) for r in c_rows) / len(c_rows)
+            for c_rows in by_case_rows.values()
         ]
-        raw_case_deltas = [sum(ds) / len(ds) for ds in by_case.values()]
+        # Collapse multi-defect rows to distinct per-case trial counts so shared-run Jeffreys floor SE is invariant to defect splitting
+        eff_na = 0
+        eff_ha = 0
+        eff_nb = 0
+        eff_hb = 0
+        for c_rows in by_case_rows.values():
+            c_na = max(r["arm_a_trials"] for r in c_rows)
+            c_nb = max(r["arm_b_trials"] for r in c_rows)
+            c_rate_a = sum(r["arm_a_hits"] / r["arm_a_trials"] for r in c_rows) / len(c_rows)
+            c_rate_b = sum(r["arm_b_hits"] / r["arm_b_trials"] for r in c_rows) / len(c_rows)
+            eff_na += c_na
+            eff_nb += c_nb
+            eff_ha += round(c_rate_a * c_na)
+            eff_hb += round(c_rate_b * c_nb)
+        per_case_deltas = [
+            {"case": cid, "mean_delta": round(md, 4)}
+            for cid, md in zip(by_case_rows, raw_case_deltas)
+        ]
         case_sign_flip = paired_sign_flip_p(raw_case_deltas)
         e_proc = anytime_e_process(raw_case_deltas, null_mean=0.0, alpha=alpha)
         nc_ci = newcombe_score_ci(tot_ha, tot_na, tot_hb, tot_nb, alpha=alpha)
+        icc_summary = _compute_paired_delta_icc_rows(rows)
+        cluster_inf = cluster_robust_paired_inference(
+            raw_case_deltas,
+            pooled_hits_a=eff_ha,
+            pooled_trials_a=eff_na,
+            pooled_hits_b=eff_hb,
+            pooled_trials_b=eff_nb,
+            alpha=alpha,
+        )
 
         out = {
             "n_defects": len(rows),
-            "n_cases": len(by_case),
+            "n_cases": len(by_case_rows),
             "arm_a_pooled": f"{tot_ha}/{tot_na}",
             "arm_b_pooled": f"{tot_hb}/{tot_nb}",
             "arm_a_rate": round(rate_a, 4),
@@ -1259,36 +1806,41 @@ def score_ab(
             "pooled_fisher_p": fisher_exact_two_sided(tot_ha, tot_na - tot_ha, tot_hb, tot_nb - tot_hb),
             "case_level_sign_flip": case_sign_flip,
             "e_process": e_proc,
+            "paired_delta_icc": icc_summary,
+            "cluster_robust_paired_inference": cluster_inf,
             "per_case_deltas": per_case_deltas,
             "improved": sum(1 for r in rows if r["direction"] == "improved"),
             "regressed": sum(1 for r in rows if r["direction"] == "regressed"),
             "tied": sum(1 for r in rows if r["direction"] == "tied"),
+            "improved_cases": sum(1 for d in raw_case_deltas if d > 1e-12),
+            "regressed_cases": sum(1 for d in raw_case_deltas if d < -1e-12),
+            "tied_cases": sum(1 for d in raw_case_deltas if abs(d) <= 1e-12),
         }
         if ensemble_draw is not None:
-            out["expected_ensemble_a_any"] = round(sum(r["arm_a_p_any"] for r in rows) / len(rows), 4)
-            out["expected_ensemble_a_2plus"] = round(sum(r["arm_a_p_2plus"] for r in rows) / len(rows), 4)
+            out["expected_ensemble_a_any"] = round(sum(r["ensemble"]["arm_a_p_any"] for r in rows) / len(rows), 4)
+            out["expected_ensemble_a_2plus"] = round(sum(r["ensemble"]["arm_a_p_2plus"] for r in rows) / len(rows), 4)
             if ensemble_mode == "hybrid":
-                out["expected_ensemble_hybrid_ab_any"] = round(sum(r["hybrid_ab_p_any"] for r in rows) / len(rows), 4)
-                out["expected_ensemble_hybrid_ab_2plus"] = round(sum(r["hybrid_ab_p_2plus"] for r in rows) / len(rows), 4)
+                out["expected_ensemble_hybrid_ab_any"] = round(sum(r["ensemble"]["hybrid_ab_p_any"] for r in rows) / len(rows), 4)
+                out["expected_ensemble_hybrid_ab_2plus"] = round(sum(r["ensemble"]["hybrid_ab_p_2plus"] for r in rows) / len(rows), 4)
             else:
-                out["expected_ensemble_b_any"] = round(sum(r["arm_b_p_any"] for r in rows) / len(rows), 4)
-                out["expected_ensemble_b_2plus"] = round(sum(r["arm_b_p_2plus"] for r in rows) / len(rows), 4)
+                out["expected_ensemble_b_any"] = round(sum(r["ensemble"]["arm_b_p_any"] for r in rows) / len(rows), 4)
+                out["expected_ensemble_b_2plus"] = round(sum(r["ensemble"]["arm_b_p_2plus"] for r in rows) / len(rows), 4)
         return out
 
     splits = {
-        "all": summarize(per_defect),
-        "dev": summarize([r for r in per_defect if r["split"] == "dev"]),
-        "heldout": summarize([r for r in per_defect if r["split"] == "heldout"]),
+        "all": summarize(raw_defect_rows),
+        "dev": summarize([r for r in raw_defect_rows if r["split"] == "dev"]),
+        "heldout": summarize([r for r in raw_defect_rows if r["split"] == "heldout"]),
     }
     if has_ctx_flag:
-        obs_rows = [r for r in per_defect if r.get("context_sufficient") is True]
+        obs_rows = [r for r in raw_defect_rows if r.get("context_sufficient") is True]
         splits["observable"] = summarize(obs_rows)
         splits["observable_heldout"] = summarize([r for r in obs_rows if r["split"] == "heldout"])
 
     by_lang: dict[str, dict] = {}
     lang_rows_map: dict[str, list[dict]] = {}
-    for r in per_defect:
-        if "lang" in r:
+    for r in raw_defect_rows:
+        if r.get("lang") is not None:
             lang_rows_map.setdefault(r["lang"], []).append(r)
     for lang_key in sorted(lang_rows_map):
         lrows = lang_rows_map[lang_key]
@@ -1308,6 +1860,14 @@ def score_ab(
             "arm_b_fp": l_fp_b if any(c in case_fps for c in l_cases) else None,
         }
 
+    has_fp_a = "arm_a_false_positives" in guardrails
+    has_fp_b = "arm_b_false_positives" in guardrails
+    if has_fp_a != has_fp_b:
+        raise ValueError("results.guardrails must provide both arm_a_false_positives and arm_b_false_positives together")
+    has_explicit_fp_guardrails = has_fp_a and has_fp_b
+    has_explicit_clean_guardrails = any(
+        k in guardrails for k in ("arm_a_clean_ok", "arm_a_clean_trials", "arm_b_clean_ok", "arm_b_clean_trials")
+    )
     fp_a = _require_nonneg_int(guardrails.get("arm_a_false_positives", 0), "guardrails.arm_a_false_positives")
     fp_b = _require_nonneg_int(guardrails.get("arm_b_false_positives", 0), "guardrails.arm_b_false_positives")
     harm_a = _require_nonneg_int(guardrails.get("arm_a_harmful_fixes", 0), "guardrails.arm_a_harmful_fixes")
@@ -1320,6 +1880,61 @@ def score_ab(
         raise ValueError("guardrails.arm_a_clean_ok cannot exceed arm_a_clean_trials")
     if clean_b_ok > clean_b_n:
         raise ValueError("guardrails.arm_b_clean_ok cannot exceed arm_b_clean_trials")
+
+    if parsed_clean_cases:
+        cc_a_ok = sum(c["arm_a_ok"] for c in parsed_clean_cases)
+        cc_a_n = sum(c["arm_a_trials"] for c in parsed_clean_cases)
+        cc_b_ok = sum(c["arm_b_ok"] for c in parsed_clean_cases)
+        cc_b_n = sum(c["arm_b_trials"] for c in parsed_clean_cases)
+        if has_explicit_clean_guardrails and (clean_a_ok, clean_a_n, clean_b_ok, clean_b_n) != (cc_a_ok, cc_a_n, cc_b_ok, cc_b_n):
+            raise ValueError("results.guardrails clean counts conflict with results.clean_cases")
+        clean_a_ok, clean_a_n, clean_b_ok, clean_b_n = cc_a_ok, cc_a_n, cc_b_ok, cc_b_n
+
+    defect_fp_a = sum(a_fp for (_, a_fp, _) in case_fps.values())
+    defect_fp_b = sum(b_fp for (_, _, b_fp) in case_fps.values())
+    all_defect_cases_have_fp = bool(case_fps) and (len(case_fps) == len(seen_case_splits))
+    if parsed_clean_cases:
+        clean_fp_complete = all(
+            c["has_explicit_fp"] or (c["arm_a_ok"] == c["arm_a_trials"] and c["arm_b_ok"] == c["arm_b_trials"])
+            for c in parsed_clean_cases
+        )
+        clean_fp_a = sum(c["arm_a_fp"] for c in parsed_clean_cases)
+        clean_fp_b = sum(c["arm_b_fp"] for c in parsed_clean_cases)
+        min_clean_fp_a = sum(
+            c["arm_a_fp"] if c["has_explicit_fp"] else (c["arm_a_trials"] - c["arm_a_ok"])
+            for c in parsed_clean_cases
+        )
+        min_clean_fp_b = sum(
+            c["arm_b_fp"] if c["has_explicit_fp"] else (c["arm_b_trials"] - c["arm_b_ok"])
+            for c in parsed_clean_cases
+        )
+    else:
+        clean_fp_complete = not (clean_a_ok < clean_a_n or clean_b_ok < clean_b_n)
+        clean_fp_a = 0
+        clean_fp_b = 0
+        min_clean_fp_a = 0
+        min_clean_fp_b = 0
+
+    if has_explicit_fp_guardrails:
+        if fp_a < defect_fp_a + min_clean_fp_a or fp_b < defect_fp_b + min_clean_fp_b:
+            raise ValueError(
+                f"results.guardrails false positives ({fp_a}, {fp_b}) are below annotated per-case totals "
+                f"({defect_fp_a + min_clean_fp_a}, {defect_fp_b + min_clean_fp_b})"
+            )
+        if all_defect_cases_have_fp and clean_fp_complete and (fp_a != defect_fp_a + clean_fp_a or fp_b != defect_fp_b + clean_fp_b):
+            raise ValueError(
+                f"results.guardrails false positives ({fp_a}, {fp_b}) conflict with complete per-case totals "
+                f"({defect_fp_a + clean_fp_a}, {defect_fp_b + clean_fp_b})"
+            )
+        fp_totals_known = True
+    elif case_fps and all_defect_cases_have_fp and clean_fp_complete:
+        fp_a = defect_fp_a + clean_fp_a
+        fp_b = defect_fp_b + clean_fp_b
+        fp_totals_known = True
+    else:
+        fp_a = 0
+        fp_b = 0
+        fp_totals_known = False
 
     agent_runs_a = sum(case_runs_a.values()) + clean_a_n
     agent_runs_b = sum(case_runs_b.values()) + clean_b_n
@@ -1336,33 +1951,132 @@ def score_ab(
         else None
     )
     clean_delta = round(clean_rate_b - clean_rate_a, 4) if (clean_rate_a is not None and clean_rate_b is not None) else None
-    fp_all_diffs = [a_fp - b_fp for (_, a_fp, b_fp) in case_fps.values()]
-    fp_ho_diffs = [a_fp - b_fp for (sp, a_fp, b_fp) in case_fps.values() if sp == "heldout"]
+
+    ho_clean_cases = [c for c in parsed_clean_cases if c["split"] == "heldout"]
+    ho_clean_a_ok = sum(c["arm_a_ok"] for c in ho_clean_cases)
+    ho_clean_a_n = sum(c["arm_a_trials"] for c in ho_clean_cases)
+    ho_clean_b_ok = sum(c["arm_b_ok"] for c in ho_clean_cases)
+    ho_clean_b_n = sum(c["arm_b_trials"] for c in ho_clean_cases)
+    ho_clean_rate_a = (ho_clean_a_ok / ho_clean_a_n) if ho_clean_a_n > 0 else None
+    ho_clean_rate_b = (ho_clean_b_ok / ho_clean_b_n) if ho_clean_b_n > 0 else None
+    ho_clean_delta = (
+        round(ho_clean_rate_b - ho_clean_rate_a, 4)
+        if (ho_clean_rate_a is not None and ho_clean_rate_b is not None)
+        else None
+    )
+    ho_clean_fisher_p = (
+        fisher_exact_two_sided(ho_clean_a_ok, ho_clean_a_n - ho_clean_a_ok, ho_clean_b_ok, ho_clean_b_n - ho_clean_b_ok)
+        if ho_clean_a_n > 0 and ho_clean_b_n > 0
+        else None
+    )
+    clean_case_rate_diffs = [
+        (c["arm_b_ok"] / c["arm_b_trials"]) - (c["arm_a_ok"] / c["arm_a_trials"])
+        for c in parsed_clean_cases
+    ]
+    improved_clean_cases = sum(1 for d in clean_case_rate_diffs if d > 1e-12)
+    ho_improved_clean_cases = sum(
+        1
+        for c in ho_clean_cases
+        if ((c["arm_b_ok"] / c["arm_b_trials"]) - (c["arm_a_ok"] / c["arm_a_trials"])) > 1e-12
+    )
+    clean_case_sign_flip = paired_sign_flip_p(clean_case_rate_diffs) if parsed_clean_cases else None
+    clean_cluster_inf = (
+        cluster_robust_paired_inference(
+            clean_case_rate_diffs,
+            pooled_hits_a=clean_a_ok,
+            pooled_trials_a=clean_a_n,
+            pooled_hits_b=clean_b_ok,
+            pooled_trials_b=clean_b_n,
+            alpha=alpha,
+        )
+        if parsed_clean_cases
+        else None
+    )
+    ho_defect_cases = {cid for cid, sp in seen_case_splits.items() if sp == "heldout"}
+    ho_defect_fp_complete = bool(ho_defect_cases) and all(cid in case_fps for cid in ho_defect_cases)
+    ho_clean_fp_complete = all(
+        c["has_explicit_fp"] or (c["arm_a_ok"] == c["arm_a_trials"] and c["arm_b_ok"] == c["arm_b_trials"])
+        for c in ho_clean_cases
+    )
+    fp_ho_complete = fp_totals_known and ho_defect_fp_complete and ho_clean_fp_complete
+
+    all_fp_cases: list[tuple[str, str, int, int, int, int]] = [
+        (cid, sp, a_fp, case_runs_a[cid], b_fp, case_runs_b[cid])
+        for cid, (sp, a_fp, b_fp) in case_fps.items()
+    ]
+    for c in parsed_clean_cases:
+        if c["has_explicit_fp"]:
+            all_fp_cases.append(
+                (c["case"], c["split"], c["arm_a_fp"], c["arm_a_trials"], c["arm_b_fp"], c["arm_b_trials"])
+            )
+
+    fp_all_diffs = [(a_fp / n_a) - (b_fp / n_b) for (_, _, a_fp, n_a, b_fp, n_b) in all_fp_cases]
+    fp_ho_diffs = [(a_fp / n_a) - (b_fp / n_b) for (_, sp, a_fp, n_a, b_fp, n_b) in all_fp_cases if sp == "heldout"]
     fp_sf_all = paired_sign_flip_p(fp_all_diffs) if fp_all_diffs else None
     fp_sf_ho = paired_sign_flip_p(fp_ho_diffs) if fp_ho_diffs else None
-    fp_reduction_pct = round((fp_a - fp_b) / fp_a, 4) if fp_a > 0 else None
+    fp_reduction_pct = round((fp_a - fp_b) / fp_a, 4) if (fp_totals_known and fp_a > 0) else None
 
     precision_stats = {
+        "fp_totals_known": fp_totals_known,
+        "clean_cases": len(parsed_clean_cases),
+        "heldout_clean_n_cases": len(ho_clean_cases),
         "arm_a_clean_rate": round(clean_rate_a, 4) if clean_rate_a is not None else None,
         "arm_b_clean_rate": round(clean_rate_b, 4) if clean_rate_b is not None else None,
         "arm_a_clean_wilson_95ci": list(wilson_ci(clean_a_ok, clean_a_n)) if clean_a_n > 0 else None,
         "arm_b_clean_wilson_95ci": list(wilson_ci(clean_b_ok, clean_b_n)) if clean_b_n > 0 else None,
         "clean_delta": clean_delta,
         "clean_fisher_p": clean_fisher_p,
+        "heldout_clean_rate_a": round(ho_clean_rate_a, 4) if ho_clean_rate_a is not None else None,
+        "heldout_clean_rate_b": round(ho_clean_rate_b, 4) if ho_clean_rate_b is not None else None,
+        "heldout_clean_delta": ho_clean_delta,
+        "heldout_clean_fisher_p": ho_clean_fisher_p,
+        "improved_clean_cases": improved_clean_cases,
+        "heldout_improved_clean_cases": ho_improved_clean_cases,
+        "clean_cluster_robust": clean_cluster_inf,
+        "clean_case_sign_flip": clean_case_sign_flip,
+        "fp_heldout_complete": fp_ho_complete,
         "fp_reduction_pct": fp_reduction_pct,
         "fp_sign_flip_all": fp_sf_all,
         "fp_sign_flip_heldout": fp_sf_ho,
         "per_case_fp_diffs": [
-            {"case": cid, "split": sp, "arm_a_fp": a_fp, "arm_b_fp": b_fp, "fp_reduction": a_fp - b_fp}
-            for cid, (sp, a_fp, b_fp) in case_fps.items()
+            {
+                "case": cid,
+                "split": sp,
+                "arm_a_fp": a_fp,
+                "arm_b_fp": b_fp,
+                "fp_reduction": a_fp - b_fp,
+                "arm_a_fp_per_trial": round(a_fp / n_a, 4),
+                "arm_b_fp_per_trial": round(b_fp / n_b, 4),
+                "fp_rate_reduction": round((a_fp / n_a) - (b_fp / n_b), 4),
+            }
+            for cid, sp, a_fp, n_a, b_fp, n_b in all_fp_cases
         ],
     }
 
     guardrail_issues = []
-    if fp_rate_b > fp_rate_a + 1e-12:
+    if fp_totals_known and fp_rate_b > fp_rate_a + 1e-12:
         guardrail_issues.append(
             f"false-positive rate increased ({fp_a}/{agent_runs_a}={round(fp_rate_a, 4)} -> {fp_b}/{agent_runs_b}={round(fp_rate_b, 4)})"
         )
+    if case_fps:
+        def_fp_a = sum(a_fp for (_, a_fp, _) in case_fps.values())
+        def_fp_b = sum(b_fp for (_, _, b_fp) in case_fps.values())
+        def_n_a = sum(case_runs_a[cid] for cid in case_fps)
+        def_n_b = sum(case_runs_b[cid] for cid in case_fps)
+        if def_fp_b / def_n_b > def_fp_a / def_n_a + 1e-12:
+            guardrail_issues.append(
+                f"defect-case false-positive rate increased ({def_fp_a}/{def_n_a}={round(def_fp_a / def_n_a, 4)} -> {def_fp_b}/{def_n_b}={round(def_fp_b / def_n_b, 4)})"
+            )
+    cc_explicit_fp = [c for c in parsed_clean_cases if c["has_explicit_fp"]]
+    if cc_explicit_fp:
+        cc_fp_a = sum(c["arm_a_fp"] for c in cc_explicit_fp)
+        cc_fp_b = sum(c["arm_b_fp"] for c in cc_explicit_fp)
+        cc_n_a = sum(c["arm_a_trials"] for c in cc_explicit_fp)
+        cc_n_b = sum(c["arm_b_trials"] for c in cc_explicit_fp)
+        if cc_fp_b / cc_n_b > cc_fp_a / cc_n_a + 1e-12:
+            guardrail_issues.append(
+                f"clean-case false-positive rate increased ({cc_fp_a}/{cc_n_a}={round(cc_fp_a / cc_n_a, 4)} -> {cc_fp_b}/{cc_n_b}={round(cc_fp_b / cc_n_b, 4)})"
+            )
     if harm_rate_b > harm_rate_a + 1e-12:
         guardrail_issues.append(
             f"harmful-fix rate increased ({harm_a}/{agent_runs_a}={round(harm_rate_a, 4)} -> {harm_b}/{agent_runs_b}={round(harm_rate_b, 4)})"
@@ -1373,6 +2087,8 @@ def score_ab(
         )
     elif clean_rate_a is not None and clean_rate_b is not None and clean_rate_b + 1e-9 < clean_rate_a:
         guardrail_issues.append(f"clean specificity regressed ({round(clean_rate_a, 4)} -> {round(clean_rate_b, 4)})")
+    if ho_clean_rate_a is not None and ho_clean_rate_b is not None and ho_clean_rate_b + 1e-9 < ho_clean_rate_a:
+        guardrail_issues.append(f"held-out clean specificity regressed ({round(ho_clean_rate_a, 4)} -> {round(ho_clean_rate_b, 4)})")
 
     underpowered = (min_n_a or 0) < min_replicates or (min_n_b or 0) < min_replicates
     has_heldout = splits["heldout"]["n_defects"] > 0
@@ -1380,16 +2096,42 @@ def score_ab(
     heldout_delta = splits["heldout"]["delta"] if has_heldout else 0.0
     p_all = splits["all"]["pooled_fisher_p"]
 
-    clean_sig_win = (
-        clean_delta is not None
-        and clean_delta > 0
-        and clean_fisher_p is not None
-        and clean_fisher_p < alpha
-    )
+    if parsed_clean_cases:
+        min_ho_clean = 2 if resolved_suite_role == "release_gate" else 1
+        clean_sig_win = (
+            clean_delta is not None
+            and clean_delta > 0
+            and clean_fisher_p is not None
+            and clean_fisher_p < alpha
+            and improved_clean_cases >= 2
+            and len(ho_clean_cases) >= min_ho_clean
+            and ho_clean_delta is not None
+            and ho_clean_delta > 0
+            and (
+                resolved_suite_role != "release_gate"
+                or (
+                    ho_improved_clean_cases >= 2
+                    and clean_cluster_inf is not None
+                    and clean_cluster_inf["status"] == "ok"
+                    and clean_cluster_inf["t_stat"] > 0.0
+                    and clean_cluster_inf["p_two_sided"] < alpha
+                )
+            )
+        )
+    else:
+        clean_sig_win = (
+            resolved_suite_role != "release_gate"
+            and clean_delta is not None
+            and clean_delta > 0
+            and clean_fisher_p is not None
+            and clean_fisher_p < alpha
+        )
     fp_ho_sig_win = (
-        fp_sf_ho is not None
+        fp_ho_complete
+        and fp_sf_ho is not None
         and fp_sf_ho["mean_diff"] > 0
         and fp_sf_ho["p_two_sided"] < alpha
+        and (resolved_suite_role != "release_gate" or fp_sf_ho["n_units"] >= 2)
     )
 
     per_case_cost_stats: dict | None = None
@@ -1529,6 +2271,100 @@ def score_ab(
         if tango_res is not None:
             efficiency_stats["tango_paired"] = tango_res
 
+    release_gate_failures: list[str] = []
+    raw_supported = (
+        all_delta > 0
+        and heldout_delta > 0
+        and p_all < alpha
+        and splits["all"]["n_cases"] >= 2
+        and splits["all"]["improved_cases"] >= 2
+    )
+    cr_all = splits["all"].get("cluster_robust_paired_inference") or {}
+    single_case_blocked = (
+        all_delta > 0
+        and heldout_delta > 0
+        and p_all < alpha
+        and not raw_supported
+    )
+
+    if resolved_suite_role == "release_gate":
+        common_gate_issues: list[str] = []
+        if splits["heldout"]["n_cases"] < 2:
+            common_gate_issues.append(
+                f"release_gate requires >= 2 held-out independent cases (observed {splits['heldout']['n_cases']})"
+            )
+        if clean_a_n == 0 or clean_b_n == 0:
+            common_gate_issues.append(
+                "release_gate requires clean-negative trials in both arms"
+            )
+        supported_gate_issues = list(common_gate_issues)
+        if raw_supported:
+            if cr_all.get("status") != "ok" or cr_all.get("t_stat") is None or cr_all.get("p_two_sided") is None:
+                supported_gate_issues.append(
+                    f"cluster-robust paired Student-t unavailable (status={cr_all.get('status')}, df={cr_all.get('df')})"
+                )
+            elif cr_all["t_stat"] <= 0.0:
+                supported_gate_issues.append(
+                    f"cluster-robust paired Student-t is non-positive (mean_delta={cr_all.get('mean_delta')}, t={cr_all.get('t_stat')}, df={cr_all.get('df')})"
+                )
+            elif cr_all["p_two_sided"] >= alpha:
+                supported_gate_issues.append(
+                    f"cluster-robust paired Student-t p={cr_all.get('p_two_sided')} (df={cr_all.get('df')}) >= {alpha}"
+                )
+        supported_ready = raw_supported and not supported_gate_issues
+        precision_candidate = all_delta >= 0 and heldout_delta >= 0 and (
+            clean_sig_win
+            or fp_ho_sig_win
+            or (
+                clean_delta is not None
+                and clean_delta > 0
+                and clean_fisher_p is not None
+                and clean_fisher_p < alpha
+            )
+            or (
+                fp_sf_ho is not None
+                and fp_sf_ho["mean_diff"] > 0
+                and fp_sf_ho["p_two_sided"] < alpha
+            )
+        )
+        precision_gate_issues = list(common_gate_issues)
+        if precision_candidate and not (clean_sig_win or fp_ho_sig_win):
+            if not parsed_clean_cases and clean_delta is not None and clean_delta > 0 and clean_fisher_p is not None and clean_fisher_p < alpha:
+                precision_gate_issues.append(
+                    "release_gate forbids unsplit clean guardrails for precision_supported; provide split-tagged clean_cases with >= 2 held-out clean cases"
+                )
+            elif parsed_clean_cases and clean_delta is not None and clean_delta > 0 and clean_fisher_p is not None and clean_fisher_p < alpha:
+                if improved_clean_cases < 2 or ho_improved_clean_cases < 2 or len(ho_clean_cases) < 2 or ho_clean_delta is None or ho_clean_delta <= 0:
+                    precision_gate_issues.append(
+                        f"release_gate requires >= 2 improved held-out clean_cases with positive delta "
+                        f"(improved={improved_clean_cases}, heldout_improved={ho_improved_clean_cases}, heldout clean cases={len(ho_clean_cases)}, delta={ho_clean_delta})"
+                    )
+                if clean_cluster_inf is None or clean_cluster_inf["status"] != "ok" or clean_cluster_inf["t_stat"] <= 0.0 or clean_cluster_inf["p_two_sided"] >= alpha:
+                    p_txt = clean_cluster_inf.get("p_two_sided") if clean_cluster_inf else None
+                    t_txt = clean_cluster_inf.get("t_stat") if clean_cluster_inf else None
+                    st_txt = clean_cluster_inf.get("status") if clean_cluster_inf else "none"
+                    precision_gate_issues.append(
+                        f"release_gate requires clean_cases case-cluster t-test t>0 & p<{alpha} "
+                        f"(status={st_txt}, t={t_txt}, p={p_txt})"
+                    )
+            if fp_sf_ho is not None and fp_sf_ho["mean_diff"] > 0 and fp_sf_ho["p_two_sided"] < alpha:
+                if not fp_ho_complete:
+                    precision_gate_issues.append(
+                        "release_gate requires complete false-positive annotations across all held-out cases and guardrails totals"
+                    )
+                if fp_sf_ho["n_units"] < 2:
+                    precision_gate_issues.append(
+                        f"release_gate requires >= 2 held-out cases for FP sign-flip (observed {fp_sf_ho['n_units']})"
+                    )
+        precision_ready = all_delta >= 0 and heldout_delta >= 0 and (clean_sig_win or fp_ho_sig_win) and not common_gate_issues
+        efficiency_ready = efficiency_win and efficiency_stats is not None and not common_gate_issues
+    else:
+        supported_gate_issues = []
+        precision_gate_issues = []
+        supported_ready = raw_supported
+        precision_ready = all_delta >= 0 and heldout_delta >= 0 and (clean_sig_win or fp_ho_sig_win)
+        efficiency_ready = efficiency_win and efficiency_stats is not None
+
     if underpowered:
         verdict = "underpowered"
         reason = f"minimum replicates per arm ({min(min_n_a or 0, min_n_b or 0)}) is below required floor ({min_replicates})"
@@ -1551,22 +2387,22 @@ def score_ab(
     elif not has_heldout:
         verdict = "inconclusive"
         reason = "no heldout split present; cannot rule out dev overfitting"
-    elif all_delta > 0 and heldout_delta > 0 and p_all < alpha:
+    elif supported_ready:
         verdict = "supported"
         reason = f"statistically significant lift (all delta=+{all_delta}, heldout delta=+{heldout_delta}, Fisher p={p_all}) with clean guardrails"
-    elif all_delta >= 0 and heldout_delta >= 0 and (clean_sig_win or fp_ho_sig_win):
+    elif precision_ready:
         verdict = "precision_supported"
         parts = []
         if fp_ho_sig_win:
             parts.append(
-                f"held-out per-case FP reduction sign-flip p={fp_sf_ho['p_two_sided']} (mean -{fp_sf_ho['mean_diff']}/case)"
+                f"held-out per-case FP rate reduction sign-flip p={fp_sf_ho['p_two_sided']} (mean -{fp_sf_ho['mean_diff']}/trial)"
             )
         if clean_sig_win:
             parts.append(
                 f"clean specificity +{round(clean_delta * 100, 1)} pts ({clean_a_ok}/{clean_a_n} -> {clean_b_ok}/{clean_b_n}, Fisher p={clean_fisher_p})"
             )
         reason = f"statistically significant precision improvement ({'; '.join(parts)}) with non-inferior recall (all delta={all_delta}, heldout delta={heldout_delta})"
-    elif efficiency_win and efficiency_stats is not None:
+    elif efficiency_ready and efficiency_stats is not None:
         verdict = "efficiency_supported"
         reason = (
             f"non-inferior within -{round(non_inferiority_margin * 100, 1)} pts margin "
@@ -1575,14 +2411,53 @@ def score_ab(
             f"shifted sign-flip p={efficiency_stats['all_shifted_sign_flip']['p_positive']}) "
             f"with -{round(efficiency_stats['cost_reduction_pct'] * 100, 1)}% {cost_metric} reduction and clean guardrails"
         )
-    elif all_delta > 0 and heldout_delta > 0 and splits["all"]["regressed"] == 0:
-        verdict = "directional_positive"
-        reason = f"consistent zero-regression lift across splits (all delta=+{all_delta}, heldout delta=+{heldout_delta}, Fisher p={p_all}); more cases or replicates needed for p < {alpha}"
     else:
-        verdict = "inconclusive"
-        reason = f"no clear lift over noise (all delta={all_delta}, heldout delta={heldout_delta}, Fisher p={p_all})"
+        if resolved_suite_role == "release_gate":
+            if raw_supported and supported_gate_issues:
+                release_gate_failures = supported_gate_issues
+            elif precision_candidate and precision_gate_issues:
+                release_gate_failures = precision_gate_issues
+            elif efficiency_win:
+                release_gate_failures = common_gate_issues
+        if all_delta > 0 and heldout_delta > 0 and splits["all"]["regressed"] == 0:
+            verdict = "directional_positive"
+            if release_gate_failures:
+                reason = (
+                    f"consistent zero-regression lift across splits (all delta=+{all_delta}, heldout delta=+{heldout_delta}, Fisher p={p_all}), "
+                    f"blocked by release_gate: {'; '.join(release_gate_failures)}"
+                )
+            elif single_case_blocked:
+                reason = (
+                    f"lift observed in {splits['all']['improved_cases']} of {splits['all']['n_cases']} case(s) "
+                    f"(all delta=+{all_delta}, heldout delta=+{heldout_delta}, Fisher p={p_all}); >= 2 independent improved cases required for supported"
+                )
+            else:
+                reason = f"consistent zero-regression lift across splits (all delta=+{all_delta}, heldout delta=+{heldout_delta}, Fisher p={p_all}); more cases or replicates needed for p < {alpha}"
+        else:
+            verdict = "inconclusive"
+            if release_gate_failures:
+                reason = (
+                    f"blocked by release_gate ({'; '.join(release_gate_failures)}); "
+                    f"all delta={all_delta}, heldout delta={heldout_delta}, Fisher p={p_all}"
+                )
+            else:
+                reason = f"no clear lift over noise (all delta={all_delta}, heldout delta={heldout_delta}, Fisher p={p_all})"
 
     presumption_warnings: list[str] = []
+    if not fp_totals_known and (case_fps or cc_explicit_fp or clean_a_ok < clean_a_n or clean_b_ok < clean_b_n):
+        presumption_warnings.append(
+            "Incomplete per-case false-positive reporting (missing defect arm_a_fp/arm_b_fp coverage or clean-case failure FP counts); "
+            "aggregate false-positive totals were not auto-derived."
+        )
+    if single_case_blocked:
+        presumption_warnings.append(
+            f"Pooled Fisher p={p_all} reflects only {splits['all']['improved_cases']} improved case(s) out of {splits['all']['n_cases']}; "
+            f"at least 2 independent improved cases are required for supported."
+        )
+    if release_gate_failures:
+        presumption_warnings.append(
+            "Release-gate criteria not met: " + "; ".join(release_gate_failures)
+        )
     case_sf_all = splits["all"]["case_level_sign_flip"]
     if p_all < alpha and case_sf_all["p_two_sided"] >= alpha:
         presumption_warnings.append(
@@ -1673,6 +2548,7 @@ def score_ab(
 
     output = {
         "schema_version": 1,
+        "suite_role": resolved_suite_role,
         "verdict": verdict,
         "reason": reason,
         "min_replicates_required": min_replicates,
@@ -1695,6 +2571,8 @@ def score_ab(
         "presumption_warnings": presumption_warnings,
         "per_defect": per_defect,
     }
+    if resolved_suite_role == "release_gate" and release_gate_failures:
+        output["release_gate_failures"] = release_gate_failures
     if efficiency_stats is not None:
         output["efficiency"] = efficiency_stats
     if per_case_cost_stats is not None:
@@ -1779,13 +2657,15 @@ def _parser() -> argparse.ArgumentParser:
     gate.add_argument("--max-weak-recall", type=float, default=DEFAULT_CEILING_MAX_WEAK_RECALL)
 
     plan = sub.add_parser("plan-replicates", help="Compute independent agent replicates needed for statistical power")
-    plan.add_argument("--cases", type=int, required=True)
-    plan.add_argument("--baseline-rate", type=float, required=True)
+    plan.add_argument("--from-pilot", type=Path, help="Optional pilot results.json to infer baseline rate, case count, and Bessel paired-delta ICC")
+    plan.add_argument("--cases", type=int, default=None)
+    plan.add_argument("--baseline-rate", type=float, default=None)
     plan.add_argument("--target-lift", type=float, required=True)
     plan.add_argument("--min-replicates", type=int, default=DEFAULT_MIN_REPLICATES)
     plan.add_argument("--alpha", type=float, default=0.05, help="Two-sided significance level in (0, 1) (default: 0.05)")
     plan.add_argument("--power", type=float, default=0.80, help="Target statistical power in (0, 1) (default: 0.80)")
-    plan.add_argument("--icc", type=float, default=0.0, help="Assumed intra-case correlation in [0.0, 1.0) (default: 0.0)")
+    plan.add_argument("--icc", type=float, default=None, help="Assumed intra-case correlation in [0.0, 1.0) (defaults to 0.0, or pilot paired-delta ICC with --from-pilot)")
+    plan.add_argument("--paired-corr", type=float, default=None, help="Assumed within-case cross-arm correlation in [0.0, 1.0) when using a marginal ICC (default: 0.0)")
 
     score = sub.add_parser("score-ab", help="Score multi-replicate A/B eval results with CIs, Fisher p-value, case-level sign-flip, e-values, and non-inferiority gate")
     score.add_argument("--results", type=Path, required=True)
@@ -1813,6 +2693,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Minimum fractional cost reduction in (0, 1) required for efficiency_supported (default: 0.15)",
     )
     score.add_argument("--alpha", type=float, default=0.05, help="Significance level in (0, 1) (default: 0.05)")
+    score.add_argument(
+        "--suite-role",
+        choices=("dev_diagnostic", "release_gate"),
+        default=None,
+        help="Suite strictness tier overriding results.suite_role (default: results.suite_role or dev_diagnostic)",
+    )
 
     seq = sub.add_parser("sequential-check", help="Anytime-valid sequential e-value stopping check over streaming case-level A/B differences")
     seq.add_argument("--results", type=Path, required=True)
@@ -1832,6 +2718,7 @@ def _parser() -> argparse.ArgumentParser:
     rep.add_argument("--non-inferiority-margin", type=float)
     rep.add_argument("--min-cost-reduction", type=float, default=DEFAULT_MIN_COST_REDUCTION)
     rep.add_argument("--alpha", type=float, default=0.05)
+    rep.add_argument("--suite-role", choices=("dev_diagnostic", "release_gate"), default=None)
 
     return p
 
@@ -1853,15 +2740,32 @@ def main(argv=None) -> int:
             )
             code = 0 if out["passed"] else 1
         elif args.command == "plan-replicates":
-            out = plan_replicates(
-                cases=args.cases,
-                baseline_rate=args.baseline_rate,
-                target_lift=args.target_lift,
-                min_replicates=args.min_replicates,
-                alpha=args.alpha,
-                power=args.power,
-                icc=args.icc,
-            )
+            if args.from_pilot is not None:
+                pilot = json.loads(args.from_pilot.read_text(encoding="utf-8-sig"))
+                out = plan_replicates_from_pilot(
+                    pilot,
+                    target_lift=args.target_lift,
+                    cases=args.cases,
+                    baseline_rate=args.baseline_rate,
+                    min_replicates=args.min_replicates,
+                    alpha=args.alpha,
+                    power=args.power,
+                    icc=args.icc,
+                    paired_corr=args.paired_corr,
+                )
+            else:
+                if args.cases is None or args.baseline_rate is None:
+                    raise ValueError("--cases and --baseline-rate are required unless --from-pilot is supplied")
+                out = plan_replicates(
+                    cases=args.cases,
+                    baseline_rate=args.baseline_rate,
+                    target_lift=args.target_lift,
+                    min_replicates=args.min_replicates,
+                    alpha=args.alpha,
+                    power=args.power,
+                    icc=0.0 if args.icc is None else args.icc,
+                    paired_corr=0.0 if args.paired_corr is None else args.paired_corr,
+                )
             code = 0 if out["replicates_reachable_at_icc"] else 1
         elif args.command == "sequential-check":
             results = json.loads(args.results.read_text(encoding="utf-8-sig"))
@@ -1887,6 +2791,7 @@ def main(argv=None) -> int:
                 non_inferiority_margin=args.non_inferiority_margin,
                 min_cost_reduction=args.min_cost_reduction,
                 alpha=args.alpha,
+                suite_role=args.suite_role,
             )
             weak_recall_val = None
             if args.weak_recall is not None:
@@ -1925,6 +2830,7 @@ def main(argv=None) -> int:
                 non_inferiority_margin=args.non_inferiority_margin,
                 min_cost_reduction=args.min_cost_reduction,
                 alpha=args.alpha,
+                suite_role=args.suite_role,
             )
             code = 0 if out["verdict"] in ("supported", "precision_supported", "efficiency_supported") else 1
     except (ValueError, OSError, UnicodeError, json.JSONDecodeError, subprocess.CalledProcessError) as exc:

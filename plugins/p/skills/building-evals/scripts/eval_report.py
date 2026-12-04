@@ -145,10 +145,17 @@ def _build_plain_tldr(scored: dict, sanity_gate: dict | None, weak_recall: float
             "while delivering a substantial cost/token reduction."
         )
     elif verdict == "directional_positive":
-        next_step = (
-            "Promising, not proven yet: New looks better with zero regressions, but the luck chance is still above 5%. "
-            "Add more distinct test cases (use the simulator in Section 5 to see how many) before calling it a proven win."
-        )
+        rg_fails = scored.get("release_gate_failures") or []
+        if rg_fails:
+            next_step = (
+                "Blocked by release_gate — do NOT ship yet: New beat Old on dev and held-out splits with zero regressions, "
+                f"but strict promotion checks failed ({'; '.join(str(x) for x in rg_fails)})."
+            )
+        else:
+            next_step = (
+                "Promising, not proven yet: New looks better with zero regressions, but the luck chance is still above 5%. "
+                "Add more distinct test cases (use the simulator in Section 5 to see how many) before calling it a proven win."
+            )
     elif verdict == "underpowered":
         next_step = (
             "Too few runs to judge anything: you didn't run enough retries per case yet. "
@@ -160,10 +167,18 @@ def _build_plain_tldr(scored: dict, sanity_gate: dict | None, weak_recall: float
             f"({'; '.join(gr.get('issues') or ['recall dropped'])})."
         )
     else:
-        next_step = (
-            "No clear win yet: either the difference looks like random noise or unseen hold-out tests didn't improve. "
-            "Inspect the per-bug table in Section 6 to diagnose why before iterating."
-        )
+        rg_fails = scored.get("release_gate_failures") or []
+        if rg_fails:
+            next_step = (
+                "Blocked by release_gate — do NOT ship yet: strict promotion checks failed "
+                f"({'; '.join(str(x) for x in rg_fails)}). "
+                "Inspect Section 6 and release-gate diagnostics before iterating."
+            )
+        else:
+            next_step = (
+                "No clear win yet: either the difference looks like random noise or unseen hold-out tests didn't improve. "
+                "Inspect the per-bug table in Section 6 to diagnose why before iterating."
+            )
     return what_happened, luck_line, next_step
 
 
@@ -532,7 +547,10 @@ def _render_e_process_svg(e_proc: dict | None) -> str:
     if stop_step is not None and 1 <= stop_step <= n:
         sx = _x(stop_step)
         pt = traj[stop_step - 1]
-        is_pos = e_proc.get("stop_decision") == "stop_supported"
+        first_dec = e_proc.get("first_stop_decision")
+        if first_dec is None:
+            first_dec = e_proc.get("stop_decision")
+        is_pos = first_dec == "stop_supported"
         sy = _y(_log10(pt["e_pos"] if is_pos else pt["e_neg"]))
         scol = "#34d399" if is_pos else "#f43f5e"
         parts.append(f'<circle cx="{sx:.1f}" cy="{sy:.1f}" r="5.5" fill="{scol}" stroke="#0f172a" stroke-width="2"/>')
@@ -669,6 +687,8 @@ def render_html_report(
         "regression": ("Regression — Do Not Ship", "badge-bad"),
     }
     verdict_human, badge_class = verdict_labels.get(verdict, (verdict, "badge-muted"))
+    if scored.get("release_gate_failures"):
+        verdict_human, badge_class = ("Blocked by Release Gate", "badge-bad")
 
     all_s = scored["splits"]["all"]
     ho_s = scored["splits"]["heldout"]
@@ -694,6 +714,8 @@ def render_html_report(
         )
     for issue in gr.get("issues") or []:
         audit_items.append(f'<li class="audit-fail"><strong>Safety guardrail failed:</strong> {_esc(issue)}</li>')
+    for rgf in scored.get("release_gate_failures") or []:
+        audit_items.append(f'<li class="audit-fail"><strong>Release gate blocked:</strong> {_esc(rgf)}</li>')
     for w in warnings:
         audit_items.append(f'<li class="audit-warn"><strong>Heads up (presumption check):</strong> {_esc(w)}</li>')
     if not audit_items:
