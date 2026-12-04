@@ -19,6 +19,7 @@ import tempfile
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_ROOT = Path(__file__).resolve().parents[3]
 CONTRACT_PATH = SKILL_ROOT / "contract-v1.json"
+ANTIGRAVITY_INLINE_MAX_BYTES = 40 * 1024
 
 for _p in (str(SKILL_ROOT / "scripts"), str(PLUGIN_ROOT), str(PLUGIN_ROOT / "bin")):
     if _p not in sys.path:
@@ -877,6 +878,30 @@ def cmd_judge_packet(args) -> int:
         )
         requests.append({"judge_index": idx, "request_id": req_id, "prompt": prompt})
 
+    max_prompt_bytes = max(len(req["prompt"].encode("utf-8")) for req in requests)
+    warnings = []
+    if inline_mode:
+        harness = args.harness
+        if harness is None:
+            try:
+                meta = json.loads((round_dir / "round.json").read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                meta = {}
+            harness = meta.get("harness") if isinstance(meta, dict) else None
+        if isinstance(harness, str) and harness.strip().lower() == "antigravity":
+            if max_prompt_bytes > ANTIGRAVITY_INLINE_MAX_BYTES:
+                raise ValueError(
+                    f"Inline judge prompt is {max_prompt_bytes} bytes (limit {ANTIGRAVITY_INLINE_MAX_BYTES} bytes). "
+                    "Antigravity invoke_subagent truncates oversized inline prompts. "
+                    "Rerun judge-packet without --inline to use file-backed blinded paths."
+                )
+            warnings.append("On Antigravity, omit --inline for larger judge packets.")
+        elif max_prompt_bytes > ANTIGRAVITY_INLINE_MAX_BYTES:
+            warnings.append(
+                f"Large inline judge prompt ({max_prompt_bytes} bytes). "
+                "Omit --inline on size-constrained harnesses such as Antigravity."
+            )
+
     packet = {
         "artifacts_sha256": key_data["artifacts_sha256"],
         "blinded_dir": str(blinded_dir),
@@ -887,7 +912,16 @@ def cmd_judge_packet(args) -> int:
         packet["context_files"] = all_context
     out_path = round_dir / "judge-packets.json"
     out_path.write_text(json.dumps(packet, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"judge_packets_file": str(out_path), "request_ids": [r["request_id"] for r in requests]}, indent=2))
+    result = {
+        "judge_packets_file": str(out_path),
+        "request_ids": [r["request_id"] for r in requests],
+        "max_prompt_bytes": max_prompt_bytes,
+    }
+    if warnings:
+        result["warnings"] = warnings
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+    print(json.dumps(result, indent=2))
     return 0
 
 
@@ -1687,7 +1721,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_jp.add_argument("--round-dir", type=Path, required=True, help="Round directory containing sealed-key.json and blinded/.")
     p_jp.add_argument("--judges", type=int, help="Number of cold comparative judges (1-5; default from contract).")
-    p_jp.add_argument("--inline", action="store_true", help="Embed brief, context files, and X/Y inline instead of blinded paths.")
+    p_jp.add_argument("--harness", help="Override the harness recorded in round.json.")
+    p_jp.add_argument("--inline", action="store_true", help="Embed artifacts inline (40 KiB limit on Antigravity). Defaults to file-backed blinded paths.")
     p_jp.add_argument("--context-file", action="append", type=Path, default=[], help="Optional late shared context file to stage into blinded/context/ without mutating sealed-key.json.")
 
     p_un = sub.add_parser(
