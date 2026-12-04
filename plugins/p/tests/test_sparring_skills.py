@@ -578,7 +578,7 @@ class SparringSkillsTests(unittest.TestCase):
             jp_text = (round_dir / "judge-packets.json").read_text(encoding="utf-8")
             self.assertLess(len(jp_text), 12000)
             for req in json.loads(jp_text)["requests"]:
-                self.assertIn(str(round_dir / "blinded" / "candidate-X.md"), req["prompt"])
+                self.assertIn(str((round_dir / "blinded" / "candidate-X.md").resolve()), req["prompt"])
             self.assertLess(json.loads(r_jp.stdout)["max_prompt_bytes"], 12000)
 
     def test_inline_judge_transport_size_and_harness_override(self):
