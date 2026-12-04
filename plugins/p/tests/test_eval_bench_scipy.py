@@ -135,6 +135,58 @@ class EvalBenchScipyOracleTests(unittest.TestCase):
         self.assertAlmostEqual(tau_sq, got["between_case_var"], delta=1e-6)
         self.assertAlmostEqual(sig_w, got["within_case_replicate_var"], delta=1e-6)
 
+    @requires("scipy")
+    def test_benjamini_hochberg_matches_scipy(self):
+        from scipy import stats
+
+        p_map = {"recall": 0.003, "clean_specificity": 0.041, "fp": 0.022, "cost": 0.31, "extra": 0.011}
+        got = self.bench.benjamini_hochberg(p_map, alpha=0.05)
+        keys = list(p_map)
+        expected = stats.false_discovery_control([p_map[k] for k in keys], method="bh")
+        for k, exp_p in zip(keys, expected):
+            self.assertAlmostEqual(float(exp_p), got["adjusted_p"][k], delta=1e-6)
+
+    @requires("numpy")
+    @requires("scipy")
+    def test_calibrate_grader_ppi_pp_matches_numpy_scipy(self):
+        import numpy as np
+        from scipy import stats
+
+        cal = [
+            {"human": 1, "grader": 0.92},
+            {"human": 1, "grader": 0.81},
+            {"human": 0, "grader": 0.14},
+            {"human": 1, "grader": 0.65},
+            {"human": 0, "grader": 0.09},
+            {"human": 0, "grader": 0.44},
+            {"human": 1, "grader": 0.88},
+            {"human": 0, "grader": 0.21},
+            {"human": 1, "grader": 0.73},
+            {"human": 0, "grader": 0.18},
+        ]
+        unlab = [0.85, 0.12, 0.62, 0.91, 0.30, 0.15, 0.77, 0.54, 0.08, 0.69, 0.88, 0.41, 0.23, 0.79, 0.34]
+        got = self.bench.calibrate_grader({"calibration": cal, "unlabeled_grader": unlab}, alpha=0.05)["ppi_pp"]
+
+        y = np.asarray([r["human"] for r in cal], dtype=float)
+        f = np.asarray([r["grader"] for r in cal], dtype=float)
+        u = np.asarray(unlab, dtype=float)
+        cov_mat = np.cov(y, f, ddof=1)
+        cov_yf = float(cov_mat[0, 1])
+        var_f_cal = float(cov_mat[1, 1])
+        var_f_u = float(np.var(u, ddof=1))
+        lam = cov_yf / (var_f_cal + (len(y) / len(u)) * var_f_u)
+        est = float(np.mean(y) + lam * (np.mean(u) - np.mean(f)))
+        var_rect = float(np.var(y - lam * f, ddof=1))
+        se = float(np.sqrt(var_rect / len(y) + (lam ** 2) * var_f_u / len(u)))
+        t_crit = float(stats.t.ppf(0.975, len(y) - 1))
+
+        self.assertEqual("ok", got["status"])
+        self.assertAlmostEqual(lam, got["lambda_ppi"], delta=1e-6)
+        self.assertAlmostEqual(est, got["estimate"], delta=1e-4)
+        self.assertAlmostEqual(se, got["se"], delta=1e-6)
+        self.assertAlmostEqual(max(0.0, est - t_crit * se), got["ci_lower"], delta=1e-4)
+        self.assertAlmostEqual(min(1.0, est + t_crit * se), got["ci_upper"], delta=1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -60,14 +60,17 @@ before its scores can justify changing a prompt, skill, or workflow:
    arm labels (`Group X` / `Group Y`) per case before grading so graders cannot
    favor the candidate arm, and audit every clean-case flag or miss by hand.
 4. **Three-tier discrimination & ceiling gate.**
-   Run `<python> <skill-root>/scripts/eval_bench.py sanity-gate --suite <suite.json>`:
+   Run `<python> <skill-root>/scripts/eval_bench.py sanity-gate --suite <suite.json> [--pilot-results <results.json>]`:
    - Dummy baselines (`always-negative`, `always-positive`) must fail.
    - Gold oracle must hit ceiling (`1.0`).
    - Run a **weak baseline** (e.g., a single naive prompt or lighter model on
-     the exact same inputs) and pass `--weak-recall <rate>` to `sanity-gate`.
+     the exact same inputs) and pass `--weak-recall <rate>` to `sanity-gate`
+     (or per-case `weak_hits`/`weak_trials` + `strong_hits`/`strong_trials`).
      If the weak baseline hits `>= 0.85` recall, the benchmark is
      **ceiling-saturated** — replace toy fixtures with harder multi-file or
-     real historical diffs before drawing conclusions.
+     real historical diffs before drawing conclusions. Separate valid
+     `hard_items` (weak baseline `0/N` with `context_sufficient=true` and
+     non-zero strong/oracle feasibility) from `impossible_floor_items`.
 5. **Do not skimp on replicates or statistical power.**
    Never declare a winner from a single trial or a single ensemble draw.
    - Plan sample size first with
@@ -80,12 +83,16 @@ before its scores can justify changing a prompt, skill, or workflow:
      `>= 100` total independent agent evaluations for multi-case benchmarks)
      when fanning out parallel workers.
    - Score with
-     `<python> <skill-root>/scripts/eval_bench.py score-ab --results <results.json> [--suite-role dev_diagnostic|release_gate]`
+     `<python> <skill-root>/scripts/eval_bench.py score-ab --results <results.json> [--suite-role dev_diagnostic|release_gate] [--betting mixture|agrapa|hedged_capital] [--f-beta <BETA>]`
      to compute Wilson 95% confidence intervals, Newcombe-Wilson difference CIs,
      exact two-sided Fisher p-values, case-level exact paired sign-flip
      permutation p-values (valid under intra-case correlation), anytime-valid
-     sequential e-values (Ville's inequality), automatic presumption warnings,
-     optional non-inferiority + cost-efficiency gating
+     sequential e-values and confidence sequences (Ville's inequality, default
+     permutation-invariant `mixture` or predictable `agrapa` / `hedged_capital`),
+     multi-metric BH and e-BH FDR adjustment, `pass^k` / `pass@k` reliability,
+     severity-weighted recall and rate-normalized `F_beta`, jitter-resistant item
+     diagnostics, automatic presumption warnings, optional non-inferiority +
+     cost-efficiency gating
      (`--non-inferiority-margin <delta> --min-cost-reduction <frac>`, enabling
      `efficiency_supported` with optional Tango paired score test), optional
      exact hypergeometric combinatorial ensemble expectations
@@ -93,14 +100,20 @@ before its scores can justify changing a prompt, skill, or workflow:
      `4 Candidate` or `2 Core + 2 Lens`), rate-normalized guardrails, and a
      per-case/per-defect flip table.
    - Stream/early-stop checks: run
-     `<python> <skill-root>/scripts/eval_bench.py sequential-check --results <results.json> [--split all|heldout|dev --margin 0.0 --alpha 0.05]`
+     `<python> <skill-root>/scripts/eval_bench.py sequential-check --results <results.json> [--split all|heldout|dev --margin 0.0 --alpha 0.05 --betting mixture|agrapa|hedged_capital]`
      after any batch of cases to decide `stop_supported`, `stop_regression`, or
      `continue` without inflating Type I error from peeking.
    - Generate a zero-dependency interactive HTML report with
-     `<python> <skill-root>/scripts/eval_bench.py report --results <results.json> [--suite <suite.json> --weak-recall <rate> --non-inferiority-margin <delta> --suite-role dev_diagnostic|release_gate] --out <report.html>`
+     `<python> <skill-root>/scripts/eval_bench.py report --results <results.json> [--suite <suite.json> --weak-recall <rate> --non-inferiority-margin <delta> --suite-role dev_diagnostic|release_gate --betting mixture|agrapa|hedged_capital --f-beta <BETA>] --out <report.html>`
      to visually inspect ceiling saturation, dev vs. held-out CIs, exact Fisher
-     tail bars, case-level paired deltas, anytime-valid e-value curves,
-     non-inferiority/cost panels, and interactive power/ICC curves.
+     tail bars, case-level paired deltas, anytime-valid e-value curves & CS,
+     FDR/reliability/item diagnostics, non-inferiority/cost panels, and
+     interactive power/ICC curves.
+   - Stratified manual audit & noisy-grader calibration: run
+     `<python> <skill-root>/scripts/eval_bench.py audit-sample --results <results.json> [--size 10 --seed 0 --strata split_and_outcome|split|lang]`
+     to draw deterministic audit samples across regressions/splits/languages, and
+     `<python> <skill-root>/scripts/eval_bench.py calibrate-grader --input <calibration.json> [--alpha 0.05]`
+     for Rogan-Gladen + unbiased PPI++ prevalence calibration of LLM graders.
    - If the scorer reports `underpowered` or `inconclusive`, collect more
      replicates or harder cases instead of declaring victory.
 6. **Error-analysis refinement loop.**
@@ -132,8 +145,11 @@ before its scores can justify changing a prompt, skill, or workflow:
 ## Input JSON schemas
 
 - `suite.json` (for `sanity-gate` / `report --suite`):
-  `{"cases": [{"id": "c1", "split": "dev" | "heldout", "expected_verdict": "has-issues" | "good", "oracle_defects": ["key1"]}]}`
-  (`good` cases must declare `oracle_defects: []`; `has-issues` cases must declare at least one key; `heldout` must include at least one positive case).
+  `{"cases": [{"id": "c1", "split": "dev" | "heldout", "expected_verdict": "has-issues" | "good", "oracle_defects": ["key1"], "context_sufficient": true, "weak_hits": 2, "weak_trials": 6, "strong_hits": 5, "strong_trials": 6}]}`
+  (`good` cases must declare `oracle_defects: []`; `has-issues` cases must declare at least one key; `heldout` must include at least one positive case; `context_sufficient`, `weak_hits`/`weak_trials`, and `strong_hits`/`strong_trials` are optional per-case diagnostics, and suite-wide `weak_recall` is auto-derived from case counts only when every positive case supplies `weak_hits`/`weak_trials`).
 - `results.json` (for `score-ab` / `sequential-check` / `report`):
   `{"suite_role": "dev_diagnostic" | "release_gate", "defects": [{"case": "c1", "defect": "key1", "split": "dev" | "heldout", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6, "lang": ".py", "context_sufficient": true, "arm_a_fp": 2, "arm_b_fp": 0, "arm_a_cost": 42000, "arm_b_cost": 15000}], "clean_cases": [{"case": "clean1", "split": "dev" | "heldout", "arm_a_ok": 4, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0}], "guardrails": {"arm_a_false_positives": 4, "arm_b_false_positives": 0, "arm_a_harmful_fixes": 0, "arm_b_harmful_fixes": 0, "arm_a_clean_ok": 4, "arm_a_clean_trials": 6, "arm_b_clean_ok": 6, "arm_b_clean_trials": 6}, "cost": {"metric": "context_read", "unit": "bytes/case"}, "paired_counts": {"n11": 50, "n10": 1, "n01": 1, "n00": 8}}`
-  (each `(case, defect)` pair must be unique, each `case` must belong to a single split, and `clean_cases` IDs must not collide with `defects`; `suite_role`, `clean_cases`, `lang`, `category`, `context_sufficient`, paired `arm_a_fp`/`arm_b_fp`, per-row `arm_a_cost`/`arm_b_cost` sharing `cost.metric`/`cost.unit` (or aggregate `cost.arm_a_cost`/`cost.arm_b_cost` when per-row costs are omitted; if both are given they must agree), and `paired_counts` are optional and unlock `release_gate` cluster-robust / case-count promotion checks, split-verified `clean_cases` specificity checks, the observable split, language breakdown, per-case FP and scale-invariant cost sign-flip tests, held-out & outlier-gated `efficiency_supported` / `precision_supported` verdicts, Tango paired non-inferiority, cost presumption warnings, and interactive report filters).
+  (each `(case, defect)` pair must be unique, each `case` must belong to a single split, and `clean_cases` IDs must not collide with `defects`; `suite_role`, `clean_cases`, `lang`, `category`, `severity` (`critical` | `important` | `suggestion`), `weight`, `context_sufficient`, paired `arm_a_fp`/`arm_b_fp`, per-row `arm_a_cost`/`arm_b_cost` sharing `cost.metric`/`cost.unit` (or aggregate `cost.arm_a_cost`/`cost.arm_b_cost` when per-row costs are omitted; if both are given they must agree), and `paired_counts` are optional and unlock `release_gate` cluster-robust / case-count promotion checks, split-verified `clean_cases` specificity checks, weighted recall, precision (`TP/(TP+FP)`), & `F_beta`, multi-metric BH / e-BH FDR adjustment, `pass^k` / `pass@k` reliability, item diagnostics, the observable split, language breakdown, per-case FP and scale-invariant cost sign-flip tests, held-out & outlier-gated `efficiency_supported` / `precision_supported` verdicts, Tango paired non-inferiority, cost presumption warnings, and interactive report filters).
+- `calibration.json` (for `calibrate-grader`):
+  `{"calibration": [{"human": 0 | 1, "grader": 0.0..1.0}], "unlabeled_grader": [0.0..1.0]}`
+  (or summary `{"tp": 18, "fn": 2, "tn": 27, "fp": 3, "observed_positive": 110, "observed_total": 300}` for Rogan-Gladen without paired PPI++ variance reduction).

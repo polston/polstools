@@ -30,6 +30,36 @@ DEFAULT_MIN_REPLICATES = 6
 DEFAULT_CEILING_MAX_WEAK_RECALL = 0.85
 DEFAULT_MIN_COST_REDUCTION = 0.15
 DEFAULT_E_LAMBDAS = (0.05, 0.15, 0.30, 0.50, 0.75)
+SEVERITY_WEIGHTS = {"critical": 3.0, "important": 2.0, "suggestion": 1.0}
+RELIABILITY_KS = (1, 2, 3, 4, 6)
+
+
+def compute_pass_pow_k(hits: int, trials: int, k: int) -> float | None:
+    """Exact unbiased estimator for pass^k (all k sampled trials succeed)."""
+    _require_nonneg_int(hits, "hits")
+    _require_nonneg_int(trials, "trials")
+    _require_nonneg_int(k, "k")
+    if trials < 1 or hits > trials:
+        raise ValueError("hits/trials must satisfy trials >= 1 and 0 <= hits <= trials")
+    if k < 1:
+        raise ValueError("k must be >= 1")
+    if k > trials:
+        return None
+    return math.comb(hits, k) / math.comb(trials, k)
+
+
+def compute_pass_at_k(hits: int, trials: int, k: int) -> float | None:
+    """Exact unbiased Chen et al. estimator for pass@k (at least one of k sampled trials succeeds)."""
+    _require_nonneg_int(hits, "hits")
+    _require_nonneg_int(trials, "trials")
+    _require_nonneg_int(k, "k")
+    if trials < 1 or hits > trials:
+        raise ValueError("hits/trials must satisfy trials >= 1 and 0 <= hits <= trials")
+    if k < 1:
+        raise ValueError("k must be >= 1")
+    if k > trials:
+        return None
+    return 1.0 - (math.comb(trials - hits, k) / math.comb(trials, k))
 
 
 def _git(*args: str, cwd: Path) -> str:
@@ -226,7 +256,7 @@ def _score_suite_predictions(cases: list[dict], predictions: dict[str, dict]) ->
     total_true = total_confirmed = total_fp = 0
     clean_total = clean_ok = 0
     for case in cases:
-        cid = case["id"]
+        cid = case["id"].strip()
         pred = predictions[cid]
         oracle_keys = set(case.get("oracle_defects") or ())
         matched = set(pred.get("matched_defects") or ()) & oracle_keys
@@ -259,6 +289,22 @@ def _require_unit_closed_float(value: object, label: str) -> float:
     return float(value)
 
 
+def _parse_suite_case_counts(case: dict, cid: str, prefix: str) -> tuple[int | None, int | None]:
+    hk = f"{prefix}_hits"
+    tk = f"{prefix}_trials"
+    has_h = hk in case and case[hk] is not None
+    has_t = tk in case and case[tk] is not None
+    if has_h != has_t:
+        raise ValueError(f"case {cid} must provide both {hk} and {tk} together")
+    if not has_h:
+        return None, None
+    h = _require_nonneg_int(case[hk], f"case {cid} {hk}")
+    n = _require_nonneg_int(case[tk], f"case {cid} {tk}")
+    if n == 0 or h > n:
+        raise ValueError(f"case {cid} has invalid {prefix} hits/trials ({h}/{n})")
+    return h, n
+
+
 def run_sanity_gate(
     suite: dict,
     *,
@@ -266,8 +312,9 @@ def run_sanity_gate(
     min_heldout: int = 2,
     weak_recall: float | None = None,
     max_weak_recall: float = DEFAULT_CEILING_MAX_WEAK_RECALL,
+    pilot_results: dict | None = None,
 ) -> dict:
-    """Validate suite balance, splits, dummy discrimination, and ceiling saturation."""
+    """Validate suite balance, splits, dummy discrimination, ceiling saturation, and item difficulty."""
     if not isinstance(suite, dict):
         raise ValueError("suite must be a JSON object")
     _require_nonneg_int(min_clean, "min_clean")
@@ -285,13 +332,43 @@ def run_sanity_gate(
     if not isinstance(cases, list) or not cases:
         raise ValueError("suite.cases must be a non-empty list")
 
+    pilot_case_stats: dict[str, dict] = {}
+    has_item_signal = False
+    if pilot_results is not None:
+        score_ab(pilot_results, min_replicates=1)
+        has_item_signal = True
+        for row in pilot_results["defects"]:
+            pcid = row["case"].strip()
+            slot = pilot_case_stats.setdefault(
+                pcid,
+                {"ah": 0, "an": 0, "bh": 0, "bn": 0, "max_an": 0, "max_bn": 0, "ctx_values": []},
+            )
+            slot["ah"] += int(row["arm_a_hits"])
+            slot["an"] += int(row["arm_a_trials"])
+            slot["bh"] += int(row["arm_b_hits"])
+            slot["bn"] += int(row["arm_b_trials"])
+            slot["max_an"] = max(slot["max_an"], int(row["arm_a_trials"]))
+            slot["max_bn"] = max(slot["max_bn"], int(row["arm_b_trials"]))
+            if "context_sufficient" in row and row["context_sufficient"] is not None:
+                slot["ctx_values"].append(row["context_sufficient"])
+
     ids = set()
     pos_count = clean_count = dev_count = heldout_count = heldout_pos_count = 0
+    pilot_matched_pos = 0
+    explicit_weak_pos_cases = 0
+    explicit_weak_h = 0
+    explicit_weak_n = 0
+    hard_items: list[dict] = []
+    impossible_floor_items: list[dict] = []
+
     for idx, case in enumerate(cases):
         if not isinstance(case, dict):
             raise ValueError(f"case {idx} must be an object")
-        cid = case.get("id")
-        if not isinstance(cid, str) or not cid.strip() or cid in ids:
+        cid_raw = case.get("id")
+        if not isinstance(cid_raw, str) or not cid_raw.strip():
+            raise ValueError(f"case {idx} has missing or duplicate id")
+        cid = cid_raw.strip()
+        if cid in ids:
             raise ValueError(f"case {idx} has missing or duplicate id")
         ids.add(cid)
         split = case.get("split")
@@ -307,6 +384,17 @@ def run_sanity_gate(
         defects = case.get("oracle_defects")
         if not isinstance(defects, list) or not all(isinstance(d, str) and d.strip() for d in defects):
             raise ValueError(f"case {cid} oracle_defects must be a list of non-empty strings")
+
+        case_ctx = case.get("context_sufficient")
+        if case_ctx is not None:
+            if type(case_ctx) is not bool:
+                raise ValueError(f"case {cid} context_sufficient must be a boolean")
+            has_item_signal = True
+        w_h, w_n = _parse_suite_case_counts(case, cid, "weak")
+        s_h, s_n = _parse_suite_case_counts(case, cid, "strong")
+        if w_n is not None or s_n is not None:
+            has_item_signal = True
+
         if verdict == "good":
             if defects:
                 raise ValueError(f"clean case {cid} cannot declare non-empty oracle_defects")
@@ -317,13 +405,55 @@ def run_sanity_gate(
             pos_count += 1
             if split == "heldout":
                 heldout_pos_count += 1
+            if w_n is not None:
+                explicit_weak_pos_cases += 1
+                explicit_weak_h += w_h
+                explicit_weak_n += w_n
+
+            p_slot = pilot_case_stats.get(cid)
+            if p_slot is not None:
+                pilot_matched_pos += 1
+            eff_ctx = case_ctx
+            if eff_ctx is None and p_slot and p_slot["ctx_values"]:
+                eff_ctx = False if any(v is False for v in p_slot["ctx_values"]) else True
+            eff_wh, eff_wn = (w_h, w_n) if w_n is not None else ((p_slot["ah"], p_slot["an"]) if p_slot else (None, None))
+            eff_sh, eff_sn = (s_h, s_n) if s_n is not None else ((p_slot["bh"], p_slot["bn"]) if p_slot else (None, None))
+            eff_distinct_wn = w_n if w_n is not None else (p_slot["max_an"] if p_slot else None)
+            eff_distinct_sn = s_n if s_n is not None else (p_slot["max_bn"] if p_slot else None)
+
+            if eff_ctx is False:
+                impossible_floor_items.append({"id": cid, "split": split, "reason": "context_sufficient=false"})
+            elif (
+                eff_distinct_wn is not None
+                and eff_distinct_sn is not None
+                and eff_distinct_wn >= 4
+                and eff_distinct_sn >= 4
+                and eff_wh == 0
+                and eff_sh == 0
+            ):
+                impossible_floor_items.append({
+                    "id": cid,
+                    "split": split,
+                    "reason": f"zero detections across both weak ({eff_wh}/{eff_wn}) and strong ({eff_sh}/{eff_sn}) arms",
+                })
+            elif eff_wn is not None and eff_wn > 0 and eff_wh == 0:
+                item_entry = {"id": cid, "split": split, "weak": f"{eff_wh}/{eff_wn}"}
+                if eff_sn is not None:
+                    item_entry["strong"] = f"{eff_sh}/{eff_sn}"
+                hard_items.append(item_entry)
+
+    if pilot_results is not None and pilot_matched_pos == 0:
+        raise ValueError("pilot_results matched zero positive cases in suite.cases; check case IDs")
+
+    if weak_recall is None and pos_count > 0 and explicit_weak_pos_cases == pos_count and explicit_weak_n > 0:
+        weak_recall = round(explicit_weak_h / explicit_weak_n, 4)
 
     always_good = {
-        c["id"]: {"verdict": "good", "matched_defects": [], "false_positives": 0}
+        c["id"].strip(): {"verdict": "good", "matched_defects": [], "false_positives": 0}
         for c in cases
     }
     always_complain = {
-        c["id"]: {
+        c["id"].strip(): {
             "verdict": "has-issues",
             "matched_defects": list(c["oracle_defects"]),
             "false_positives": max(2, len(c["oracle_defects"]) + 1),
@@ -331,7 +461,7 @@ def run_sanity_gate(
         for c in cases
     }
     gold = {
-        c["id"]: {"verdict": c["expected_verdict"], "matched_defects": list(c["oracle_defects"]), "false_positives": 0}
+        c["id"].strip(): {"verdict": c["expected_verdict"], "matched_defects": list(c["oracle_defects"]), "false_positives": 0}
         for c in cases
     }
     s_good = _score_suite_predictions(cases, always_good)
@@ -351,8 +481,10 @@ def run_sanity_gate(
     if weak_recall is not None:
         weak_recall = _require_unit_closed_float(weak_recall, "weak_recall")
         checks["not_ceiling_saturated"] = weak_recall < max_weak_recall
+    if has_item_signal:
+        checks["no_impossible_floor_items"] = len(impossible_floor_items) == 0
 
-    return {
+    out = {
         "schema_version": 1,
         "passed": all(checks.values()),
         "checks": checks,
@@ -371,6 +503,17 @@ def run_sanity_gate(
             **({"weak_recall": weak_recall, "max_weak_recall": max_weak_recall} if weak_recall is not None else {}),
         },
     }
+    if has_item_signal:
+        out["item_difficulty"] = {
+            "hard_items": hard_items,
+            "impossible_floor_items": impossible_floor_items,
+            "weak_baseline_coverage": {
+                "annotated_positive_cases": explicit_weak_pos_cases,
+                "total_positive_cases": pos_count,
+                "complete": pos_count > 0 and explicit_weak_pos_cases == pos_count,
+            },
+        }
+    return out
 
 
 def _betacf(a: float, b: float, x: float) -> float:
@@ -1082,19 +1225,250 @@ def _log_mean_exp(vals: list[float]) -> float:
     return m + math.log(sum(math.exp(v - m) for v in vals) / len(vals))
 
 
+def _cs_point_peak_log(
+    xs: list[float],
+    mu_hats: list[float],
+    sig2_hats: list[float],
+    m: float,
+    *,
+    betting: str,
+    clean_lams: list[float],
+    alpha: float,
+    stop_at: float | None = None,
+    cap: float = 0.75,
+) -> float:
+    """Evaluate peak log-wealth of a betting martingale at null mean m (early-exits if stop_at is hit)."""
+    if not xs:
+        return 0.0
+    peak = float("-inf")
+    if betting == "mixture":
+        lp = [0.0] * len(clean_lams)
+        ln = [0.0] * len(clean_lams)
+        s_pos = m
+        s_neg = 1.0 - m
+        for x in xs:
+            yp = max(-1.0, (x - m) / s_pos)
+            yn = max(-1.0, (m - x) / s_neg)
+            for k, lam in enumerate(clean_lams):
+                lp[k] += math.log(1.0 + lam * yp)
+                ln[k] += math.log(1.0 + lam * yn)
+            cur_log = _log_mean_exp(lp + ln)
+            if cur_log > peak:
+                peak = cur_log
+            if stop_at is not None and cur_log >= stop_at:
+                return cur_log
+        return peak
+    if betting == "agrapa":
+        log_k = 0.0
+        lo_lam = -cap / (1.0 - m)
+        hi_lam = cap / m
+        for x, mu_hat, s2 in zip(xs, mu_hats, sig2_hats):
+            diff = mu_hat - m
+            lam_raw = diff / (s2 + diff * diff)
+            lam = lo_lam if lam_raw < lo_lam else (hi_lam if lam_raw > hi_lam else lam_raw)
+            log_k += math.log(1.0 + lam * (x - m))
+            if log_k > peak:
+                peak = log_k
+            if stop_at is not None and log_k >= stop_at:
+                return log_k
+        return peak
+    log_kp = 0.0
+    log_km = 0.0
+    c_log = 2.0 * math.log(2.0 / alpha)
+    hi_p = cap / m
+    hi_m = cap / (1.0 - m)
+    for step, (x, s2) in enumerate(zip(xs, sig2_hats), 1):
+        v_t = math.sqrt(c_log / (step * s2))
+        lam_p = hi_p if v_t > hi_p else v_t
+        lam_m = -(hi_m if v_t > hi_m else v_t)
+        log_kp += math.log(1.0 + lam_p * (x - m))
+        log_km += math.log(1.0 + lam_m * (x - m))
+        top = log_kp if log_kp > log_km else log_km
+        cur_log = top + math.log(0.5 * (math.exp(log_kp - top) + math.exp(log_km - top)))
+        if cur_log > peak:
+            peak = cur_log
+        if stop_at is not None and cur_log >= stop_at:
+            return cur_log
+    return peak
+
+
+def _cs_point_rejected(
+    xs: list[float],
+    mu_hats: list[float],
+    sig2_hats: list[float],
+    m: float,
+    *,
+    betting: str,
+    clean_lams: list[float],
+    alpha: float,
+    log_thresh: float,
+    cap: float = 0.75,
+) -> bool:
+    return (
+        _cs_point_peak_log(
+            xs,
+            mu_hats,
+            sig2_hats,
+            m,
+            betting=betting,
+            clean_lams=clean_lams,
+            alpha=alpha,
+            stop_at=log_thresh,
+            cap=cap,
+        )
+        >= log_thresh
+    )
+
+
+def _invert_confidence_sequence(
+    xs: list[float],
+    mu_hats: list[float],
+    sig2_hats: list[float],
+    *,
+    betting: str,
+    clean_lams: list[float],
+    alpha: float,
+) -> dict:
+    log_thresh = math.log(1.0 / alpha)
+    x_bar = sum(xs) / len(xs)
+    x_clamped = max(1e-4, min(1.0 - 1e-4, x_bar))
+    grid = sorted({1e-4, 1.0 - 1e-4, x_clamped, *(i / 50.0 for i in range(1, 50))})
+
+    def is_rej(m: float) -> bool:
+        return _cs_point_rejected(
+            xs,
+            mu_hats,
+            sig2_hats,
+            m,
+            betting=betting,
+            clean_lams=clean_lams,
+            alpha=alpha,
+            log_thresh=log_thresh,
+        )
+
+    rej_flags = [is_rej(m) for m in grid]
+    accepted_idx = [i for i, rej in enumerate(rej_flags) if not rej]
+    if accepted_idx:
+        lo_grid = grid[accepted_idx[0] - 1] if accepted_idx[0] > 0 else None
+        hi_acc = grid[accepted_idx[0]]
+        lo_acc = grid[accepted_idx[-1]]
+        hi_grid = grid[accepted_idx[-1] + 1] if accepted_idx[-1] < len(grid) - 1 else None
+    else:
+        # Coarse grid may straddle a sub-0.02 confidence interval on low-variance streams; refine local minima first.
+        peaks = [
+            _cs_point_peak_log(
+                xs,
+                mu_hats,
+                sig2_hats,
+                m,
+                betting=betting,
+                clean_lams=clean_lams,
+                alpha=alpha,
+            )
+            for m in grid
+        ]
+        ranked_idx = sorted(range(len(grid)), key=lambda i: peaks[i])
+        cand_idx = list(ranked_idx[:2])
+        x_idx = grid.index(x_clamped)
+        if x_idx not in cand_idx:
+            cand_idx.append(x_idx)
+
+        best_m = grid[cand_idx[0]]
+        best_peak = peaks[cand_idx[0]]
+        phi = (math.sqrt(5.0) - 1.0) / 2.0
+        for idx in cand_idx:
+            a = grid[max(0, idx - 1)]
+            b = grid[min(len(grid) - 1, idx + 1)]
+            if b <= a:
+                continue
+            c = b - phi * (b - a)
+            d = a + phi * (b - a)
+            fc = _cs_point_peak_log(xs, mu_hats, sig2_hats, c, betting=betting, clean_lams=clean_lams, alpha=alpha)
+            fd = _cs_point_peak_log(xs, mu_hats, sig2_hats, d, betting=betting, clean_lams=clean_lams, alpha=alpha)
+            for m_try, f_try in ((c, fc), (d, fd)):
+                if f_try < best_peak:
+                    best_peak, best_m = f_try, m_try
+                if best_peak < log_thresh:
+                    break
+            if best_peak < log_thresh:
+                break
+            for _ in range(25):
+                if fc < fd:
+                    b = d
+                    d = c
+                    fd = fc
+                    c = b - phi * (b - a)
+                    fc = _cs_point_peak_log(xs, mu_hats, sig2_hats, c, betting=betting, clean_lams=clean_lams, alpha=alpha)
+                    if fc < best_peak:
+                        best_peak, best_m = fc, c
+                else:
+                    a = c
+                    c = d
+                    fc = fd
+                    d = a + phi * (b - a)
+                    fd = _cs_point_peak_log(xs, mu_hats, sig2_hats, d, betting=betting, clean_lams=clean_lams, alpha=alpha)
+                    if fd < best_peak:
+                        best_peak, best_m = fd, d
+                if best_peak < log_thresh:
+                    break
+            if best_peak < log_thresh:
+                break
+
+        if best_peak >= log_thresh or is_rej(best_m):
+            return {"lower": None, "upper": None, "empty": True, "alpha": alpha, "betting": betting}
+        lo_grid = max((g for g in grid if g < best_m), default=None)
+        hi_acc = best_m
+        lo_acc = best_m
+        hi_grid = min((g for g in grid if g > best_m), default=None)
+
+    if lo_grid is None:
+        lo_m = 0.0
+    else:
+        lo_rej = lo_grid
+        for _ in range(20):
+            mid = 0.5 * (lo_rej + hi_acc)
+            if is_rej(mid):
+                lo_rej = mid
+            else:
+                hi_acc = mid
+        lo_m = hi_acc
+
+    if hi_grid is None:
+        hi_m = 1.0
+    else:
+        hi_rej = hi_grid
+        for _ in range(20):
+            mid = 0.5 * (lo_acc + hi_rej)
+            if is_rej(mid):
+                hi_rej = mid
+            else:
+                lo_acc = mid
+        hi_m = lo_acc
+
+    return {
+        "lower": round(max(-1.0, min(1.0, 2.0 * lo_m - 1.0)), 4),
+        "upper": round(max(-1.0, min(1.0, 2.0 * hi_m - 1.0)), 4),
+        "empty": False,
+        "alpha": alpha,
+        "betting": betting,
+    }
+
+
 def anytime_e_process(
     diffs: list[float],
     *,
     null_mean: float = 0.0,
     alpha: float = 0.05,
     lambdas: tuple[float, ...] = DEFAULT_E_LAMBDAS,
+    betting: str = "mixture",
+    compute_cs: bool = True,
 ) -> dict:
-    """Anytime-valid fixed-grid mixture betting e-process (Ville's inequality, finite-sample exact).
+    """Anytime-valid nonnegative betting e-process and CS (Ville's inequality, finite-sample exact).
 
     Tests H0+: E[d_t] <= null_mean (positive evidence E+) and H0-: E[d_t] >= null_mean (harm E-)
-    simultaneously for paired case-level differences d_t in [-1, 1]. Uses log-space updates for
-    numerical stability and two-sided Bonferroni stopping threshold (2 / alpha) so peeking after
-    every single case preserves Type I error <= alpha.
+    simultaneously for paired case-level differences d_t in [-1, 1] using fixed-grid mixture betting
+    ('mixture', permutation-invariant on final e-values), predictable 'agrapa', or predictable
+    'hedged_capital', plus optional two-sided anytime-valid confidence sequence inversion.
     """
     if not isinstance(diffs, list):
         raise ValueError("diffs must be a list of numbers")
@@ -1104,6 +1478,10 @@ def anytime_e_process(
     if not (-1.0 < null_mean < 1.0):
         raise ValueError("null_mean must lie strictly in (-1, 1)")
     alpha = _require_open_unit_float(alpha, "alpha")
+    if betting not in ("mixture", "agrapa", "hedged_capital"):
+        raise ValueError("betting must be 'mixture', 'agrapa', or 'hedged_capital'")
+    if type(compute_cs) is not bool:
+        raise ValueError("compute_cs must be a boolean")
     if not lambdas:
         raise ValueError("lambdas must be non-empty")
     clean_lams = []
@@ -1124,12 +1502,18 @@ def anytime_e_process(
     one_sided_thresh = 1.0 / alpha
     two_sided_thresh = 2.0 / alpha
     log_thresh_two = math.log(two_sided_thresh)
+    method_map = {
+        "mixture": "mixture_betting_e_process",
+        "agrapa": "agrapa_betting_e_process",
+        "hedged_capital": "hedged_capital_e_process",
+    }
 
     if not cleaned:
         return {
             "n_steps": 0,
             "null_mean": null_mean,
             "alpha": alpha,
+            "betting": betting,
             "one_sided_threshold": round(one_sided_thresh, 4),
             "two_sided_threshold": round(two_sided_thresh, 4),
             "e_pos": 1.0,
@@ -1142,12 +1526,29 @@ def anytime_e_process(
             "stop_decision": "continue",
             "first_stop_step": None,
             "first_stop_decision": None,
+            "confidence_sequence": {"lower": -1.0, "upper": 1.0, "empty": False, "alpha": alpha, "betting": betting} if compute_cs else None,
             "trajectory": [],
-            "method": "mixture_betting_e_process",
+            "method": method_map[betting],
         }
 
-    log_pos = [0.0 for _ in clean_lams]
-    log_neg = [0.0 for _ in clean_lams]
+    xs = [0.5 * (d + 1.0) for d in cleaned]
+    m_0 = 0.5 * (null_mean + 1.0)
+    cap = 0.75
+
+    # Precompute strictly predictable prior moments before observing each step X_t
+    mu_hats: list[float] = []
+    sig2_hats: list[float] = []
+    sum_x = 0.0
+    sum_x2 = 0.0
+    for k, x in enumerate(xs):
+        mu_hat = (0.5 + sum_x) / (1.0 + k)
+        ss_res = max(0.0, sum_x2 - 2.0 * mu_hat * sum_x + k * mu_hat * mu_hat)
+        s2_hat = max(1e-6, (0.25 + ss_res) / (1.0 + k))
+        mu_hats.append(mu_hat)
+        sig2_hats.append(s2_hat)
+        sum_x += x
+        sum_x2 += x * x
+
     max_log_pos = 0.0
     max_log_neg = 0.0
     first_stop_step: int | None = None
@@ -1155,44 +1556,82 @@ def anytime_e_process(
     cum_sum = 0.0
     trajectory = []
 
-    scale_pos = 1.0 + null_mean
-    scale_neg = 1.0 - null_mean
+    if betting == "mixture":
+        log_pos = [0.0 for _ in clean_lams]
+        log_neg = [0.0 for _ in clean_lams]
+        scale_pos = 1.0 + null_mean
+        scale_neg = 1.0 - null_mean
+        for step, d in enumerate(cleaned, 1):
+            cum_sum += d
+            y_pos = max(-1.0, (d - null_mean) / scale_pos)
+            y_neg = max(-1.0, (null_mean - d) / scale_neg)
+            for k, lam in enumerate(clean_lams):
+                log_pos[k] += math.log(1.0 + lam * y_pos)
+                log_neg[k] += math.log(1.0 + lam * y_neg)
+            cur_log_pos = _log_mean_exp(log_pos)
+            cur_log_neg = _log_mean_exp(log_neg)
+            if cur_log_pos > max_log_pos:
+                max_log_pos = cur_log_pos
+            if cur_log_neg > max_log_neg:
+                max_log_neg = cur_log_neg
+            if first_stop_step is None:
+                if cur_log_pos >= log_thresh_two:
+                    first_stop_step = step
+                    stop_decision = "stop_supported"
+                elif cur_log_neg >= log_thresh_two:
+                    first_stop_step = step
+                    stop_decision = "stop_regression"
+            trajectory.append({
+                "step": step,
+                "e_pos": round(math.exp(min(cur_log_pos, 50.0)), 4),
+                "e_neg": round(math.exp(min(cur_log_neg, 50.0)), 4),
+                "cum_mean": round(cum_sum / step, 4),
+            })
+        final_log_pos = _log_mean_exp(log_pos)
+        final_log_neg = _log_mean_exp(log_neg)
+    else:
+        cur_log_pos = 0.0
+        cur_log_neg = 0.0
+        hi_pos = cap / m_0
+        lo_neg = -cap / (1.0 - m_0)
+        c_log = 2.0 * math.log(2.0 / alpha)
+        for step, (d, x, mu_hat, s2) in enumerate(zip(cleaned, xs, mu_hats, sig2_hats), 1):
+            cum_sum += d
+            if betting == "agrapa":
+                diff = mu_hat - m_0
+                lam_raw = diff / (s2 + diff * diff)
+                lam_pos = min(hi_pos, max(0.0, lam_raw))
+                lam_neg = max(lo_neg, min(0.0, lam_raw))
+            else:
+                v_t = math.sqrt(c_log / (step * s2))
+                lam_pos = min(hi_pos, max(0.0, v_t))
+                lam_neg = -min(-lo_neg, max(0.0, v_t))
+            cur_log_pos += math.log(1.0 + lam_pos * (x - m_0))
+            cur_log_neg += math.log(1.0 + lam_neg * (x - m_0))
+            if cur_log_pos > max_log_pos:
+                max_log_pos = cur_log_pos
+            if cur_log_neg > max_log_neg:
+                max_log_neg = cur_log_neg
+            if first_stop_step is None:
+                if cur_log_pos >= log_thresh_two:
+                    first_stop_step = step
+                    stop_decision = "stop_supported"
+                elif cur_log_neg >= log_thresh_two:
+                    first_stop_step = step
+                    stop_decision = "stop_regression"
+            trajectory.append({
+                "step": step,
+                "e_pos": round(math.exp(min(cur_log_pos, 50.0)), 4),
+                "e_neg": round(math.exp(min(cur_log_neg, 50.0)), 4),
+                "cum_mean": round(cum_sum / step, 4),
+            })
+        final_log_pos = cur_log_pos
+        final_log_neg = cur_log_neg
 
-    for step, d in enumerate(cleaned, 1):
-        cum_sum += d
-        y_pos = max(-1.0, (d - null_mean) / scale_pos)
-        y_neg = max(-1.0, (null_mean - d) / scale_neg)
-        for k, lam in enumerate(clean_lams):
-            log_pos[k] += math.log(1.0 + lam * y_pos)
-            log_neg[k] += math.log(1.0 + lam * y_neg)
-        cur_log_pos = _log_mean_exp(log_pos)
-        cur_log_neg = _log_mean_exp(log_neg)
-        if cur_log_pos > max_log_pos:
-            max_log_pos = cur_log_pos
-        if cur_log_neg > max_log_neg:
-            max_log_neg = cur_log_neg
-        if first_stop_step is None:
-            if cur_log_pos >= log_thresh_two:
-                first_stop_step = step
-                stop_decision = "stop_supported"
-            elif cur_log_neg >= log_thresh_two:
-                first_stop_step = step
-                stop_decision = "stop_regression"
-        trajectory.append({
-            "step": step,
-            "e_pos": round(math.exp(min(cur_log_pos, 50.0)), 4),
-            "e_neg": round(math.exp(min(cur_log_neg, 50.0)), 4),
-            "cum_mean": round(cum_sum / step, 4),
-        })
-
-    final_log_pos = _log_mean_exp(log_pos)
-    final_log_neg = _log_mean_exp(log_neg)
     anytime_p_pos = min(1.0, math.exp(-max_log_pos))
     anytime_p_neg = min(1.0, math.exp(-max_log_neg))
     anytime_p_two = min(1.0, 2.0 * min(anytime_p_pos, anytime_p_neg))
 
-    # Current cumulative decision is permutation-invariant and cannot fail open if later
-    # cases in the same batch reverse an earlier prefix crossing.
     if final_log_neg >= log_thresh_two:
         current_decision = "stop_regression"
     elif final_log_pos >= log_thresh_two:
@@ -1200,10 +1639,24 @@ def anytime_e_process(
     else:
         current_decision = "continue"
 
+    cs_out = (
+        _invert_confidence_sequence(
+            xs,
+            mu_hats,
+            sig2_hats,
+            betting=betting,
+            clean_lams=clean_lams,
+            alpha=alpha,
+        )
+        if compute_cs
+        else None
+    )
+
     return {
         "n_steps": len(cleaned),
         "null_mean": null_mean,
         "alpha": alpha,
+        "betting": betting,
         "one_sided_threshold": round(one_sided_thresh, 4),
         "two_sided_threshold": round(two_sided_thresh, 4),
         "e_pos": round(math.exp(min(final_log_pos, 50.0)), 4),
@@ -1216,8 +1669,159 @@ def anytime_e_process(
         "stop_decision": current_decision,
         "first_stop_step": first_stop_step,
         "first_stop_decision": stop_decision if first_stop_step is not None else None,
+        "confidence_sequence": cs_out,
         "trajectory": trajectory,
-        "method": "mixture_betting_e_process",
+        "method": method_map[betting],
+    }
+
+
+def benjamini_hochberg(p_values: dict[str, float], *, alpha: float = 0.05) -> dict:
+    """Apply Benjamini-Hochberg step-up FDR control across named hypothesis tests."""
+    if not isinstance(p_values, dict):
+        raise ValueError("p_values must be a dict mapping metric name -> p-value")
+    alpha = _require_open_unit_float(alpha, "alpha")
+    cleaned: list[tuple[str, float]] = []
+    for key, val in p_values.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("p_values keys must be non-empty strings")
+        cleaned.append((key, _require_unit_closed_float(val, f"p_values[{key!r}]")))
+
+    m = len(cleaned)
+    if m == 0:
+        return {"alpha": alpha, "m": 0, "rejected": [], "adjusted_p": {}, "method": "benjamini_hochberg"}
+
+    ordered = sorted(cleaned, key=lambda kv: (kv[1], kv[0]))
+    raw_adj = [min(1.0, p * m / (idx + 1)) for idx, (_, p) in enumerate(ordered)]
+    mono = [0.0] * m
+    running = 1.0
+    for idx in range(m - 1, -1, -1):
+        running = min(running, raw_adj[idx])
+        mono[idx] = running
+
+    adj_map_raw = {ordered[idx][0]: mono[idx] for idx in range(m)}
+    rejected = [name for name, _ in cleaned if adj_map_raw[name] <= alpha + 1e-12]
+    return {
+        "alpha": alpha,
+        "m": m,
+        "rejected": rejected,
+        "adjusted_p": {name: round(adj_map_raw[name], 6) for name, _ in cleaned},
+        "method": "benjamini_hochberg",
+    }
+
+
+def e_benjamini_hochberg(e_values: dict[str, float], *, alpha: float = 0.05) -> dict:
+    """Apply Wang & Ramdas (2022) e-BH step-up FDR control over nonnegative e-values."""
+    if not isinstance(e_values, dict):
+        raise ValueError("e_values must be a dict mapping metric name -> e-value")
+    alpha = _require_open_unit_float(alpha, "alpha")
+    cleaned: list[tuple[str, float]] = []
+    for key, val in e_values.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("e_values keys must be non-empty strings")
+        cleaned.append((key, _require_nonneg_float(val, f"e_values[{key!r}]")))
+
+    m = len(cleaned)
+    if m == 0:
+        return {"alpha": alpha, "m": 0, "k_rejected": 0, "rejected": [], "adjusted_e_p": {}, "method": "e_benjamini_hochberg"}
+
+    ordered_desc = sorted(cleaned, key=lambda kv: (-kv[1], kv[0]))
+    k_star = 0
+    for rank, (_, ev) in enumerate(ordered_desc, 1):
+        if ev >= (m / (alpha * rank)) - 1e-12:
+            k_star = rank
+
+    raw_ep = [
+        1.0 if ev <= 0.0 else min(1.0, m / (rank * ev))
+        for rank, (_, ev) in enumerate(ordered_desc, 1)
+    ]
+    mono_ep = [1.0] * m
+    running = 1.0
+    for idx in range(m - 1, -1, -1):
+        running = min(running, raw_ep[idx])
+        mono_ep[idx] = running
+
+    adj_ep_map = {ordered_desc[idx][0]: mono_ep[idx] for idx in range(m)}
+    rejected_set = {name for name, _ in ordered_desc[:k_star]}
+    rejected = [name for name, _ in cleaned if name in rejected_set]
+    return {
+        "alpha": alpha,
+        "m": m,
+        "k_rejected": k_star,
+        "rejected": rejected,
+        "adjusted_e_p": {name: round(adj_ep_map[name], 6) for name, _ in cleaned},
+        "method": "e_benjamini_hochberg",
+    }
+
+
+def sign_symmetric_e_value(
+    diffs: list[float],
+    *,
+    alpha: float = 0.05,
+    lambdas: tuple[float, ...] = DEFAULT_E_LAMBDAS,
+) -> dict:
+    """Scale-invariant sign-symmetric test martingale over arbitrary paired differences z_t.
+
+    Uses predictable normalization s_t = sqrt(sum_{j<t} z_j^2 / (t - 1)) so y_t = z_t / max(|z_t|, s_t)
+    lies in [-1, 1], stays strictly conditional sign-symmetric under paired exchangeability, and
+    remains invariant to positive unit rescaling.
+    """
+    if not isinstance(diffs, list):
+        raise ValueError("diffs must be a list of finite numbers")
+    alpha = _require_open_unit_float(alpha, "alpha")
+    if not lambdas:
+        raise ValueError("lambdas must be non-empty")
+    clean_lams = []
+    for lam in lambdas:
+        if isinstance(lam, bool) or not isinstance(lam, (int, float)) or not math.isfinite(lam) or not (0.0 < lam < 1.0):
+            raise ValueError("every lambda must lie strictly in (0, 1)")
+        clean_lams.append(float(lam))
+
+    cleaned: list[float] = []
+    for val in diffs:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ValueError("diffs entries must be finite numbers")
+        cleaned.append(float(val))
+
+    if not cleaned:
+        return {
+            "n_steps": 0,
+            "alpha": alpha,
+            "e_pos": 1.0,
+            "e_neg": 1.0,
+            "e_two_sided": 1.0,
+            "max_e_two_sided": 1.0,
+            "anytime_p_two_sided": 1.0,
+            "method": "sign_symmetric_e_value",
+        }
+
+    log_pos = [0.0 for _ in clean_lams]
+    log_neg = [0.0 for _ in clean_lams]
+    sum_z2 = 0.0
+    max_log_two = 0.0
+    for step, z in enumerate(cleaned, 1):
+        s_t = math.sqrt(sum_z2 / (step - 1)) if (step > 1 and sum_z2 > 0.0) else 0.0
+        y_t = 0.0 if z == 0.0 else z / max(abs(z), s_t)
+        for k, lam in enumerate(clean_lams):
+            log_pos[k] += math.log(1.0 + lam * y_t)
+            log_neg[k] += math.log(1.0 - lam * y_t)
+        cur_log_two = _log_mean_exp(log_pos + log_neg)
+        if cur_log_two > max_log_two:
+            max_log_two = cur_log_two
+        sum_z2 += z * z
+
+    final_log_pos = _log_mean_exp(log_pos)
+    final_log_neg = _log_mean_exp(log_neg)
+    final_log_two = _log_mean_exp(log_pos + log_neg)
+    anytime_p_two = min(1.0, math.exp(-max_log_two))
+    return {
+        "n_steps": len(cleaned),
+        "alpha": alpha,
+        "e_pos": round(math.exp(min(final_log_pos, 50.0)), 4),
+        "e_neg": round(math.exp(min(final_log_neg, 50.0)), 4),
+        "e_two_sided": round(math.exp(min(final_log_two, 50.0)), 4),
+        "max_e_two_sided": round(math.exp(min(max_log_two, 50.0)), 4),
+        "anytime_p_two_sided": round(anytime_p_two, 6),
+        "method": "sign_symmetric_e_value",
     }
 
 
@@ -1482,6 +2086,7 @@ def _summarize_per_case_cost(items: list[tuple[str, float, float]]) -> tuple[dic
         "mean_reduction_pct": mean_red_pct,
         "median_reduction_pct": med_red_pct,
         "median_scaled_diff": med_scaled,
+        "scaled_diffs": scaled_diffs,
         "sign_flip": sf,
     }
     return serialized, raw
@@ -1497,6 +2102,8 @@ def score_ab(
     min_cost_reduction: float = DEFAULT_MIN_COST_REDUCTION,
     alpha: float = 0.05,
     suite_role: str | None = None,
+    betting: str = "mixture",
+    f_beta: float = 1.0,
 ) -> dict:
     """Score multi-replicate A vs. B results with exact statistics, power, non-inferiority, and e-values."""
     if not isinstance(results, dict):
@@ -1504,6 +2111,11 @@ def score_ab(
     if type(min_replicates) is not int or min_replicates < 1:
         raise ValueError("min_replicates must be >= 1")
     alpha = _require_open_unit_float(alpha, "alpha")
+    if isinstance(f_beta, bool) or not isinstance(f_beta, (int, float)) or not math.isfinite(f_beta) or float(f_beta) <= 0.0:
+        raise ValueError("f_beta must be a positive finite number")
+    f_beta = float(f_beta)
+    if betting not in ("mixture", "agrapa", "hedged_capital"):
+        raise ValueError("betting must be 'mixture', 'agrapa', or 'hedged_capital'")
     raw_suite_role = results.get("suite_role")
     if raw_suite_role is not None and raw_suite_role not in ("dev_diagnostic", "release_gate"):
         raise ValueError("results.suite_role must be 'dev_diagnostic' or 'release_gate'")
@@ -1570,6 +2182,9 @@ def score_ab(
     case_fps: dict[str, tuple[str, int, int]] = {}
     case_costs: dict[str, tuple[str, float, float]] = {}
     has_ctx_flag = False
+    has_custom_weights = False
+    item_diag_items: list[dict] = []
+    item_status_counts: Counter[str] = Counter()
     for idx, row in enumerate(defects):
         if not isinstance(row, dict):
             raise ValueError(f"defect row {idx} must be an object")
@@ -1616,6 +2231,21 @@ def score_ab(
             if not isinstance(category, str) or not category.strip():
                 raise ValueError(f"defect {cid}/{dk} category must be a non-empty string")
             category = category.strip()
+        severity = row.get("severity")
+        if severity is not None:
+            if not isinstance(severity, str) or severity not in SEVERITY_WEIGHTS:
+                raise ValueError(f"defect {cid}/{dk} severity must be one of {tuple(SEVERITY_WEIGHTS)}")
+        raw_weight = row.get("weight")
+        if raw_weight is not None:
+            if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)) or not math.isfinite(raw_weight) or float(raw_weight) <= 0.0:
+                raise ValueError(f"defect {cid}/{dk} weight must be a positive finite number")
+            row_weight = float(raw_weight)
+            has_custom_weights = True
+        elif severity is not None:
+            row_weight = SEVERITY_WEIGHTS[severity]
+            has_custom_weights = True
+        else:
+            row_weight = 1.0
         row_fp_a = row.get("arm_a_fp")
         row_fp_b = row.get("arm_b_fp")
         if (row_fp_a is None) != (row_fp_b is None):
@@ -1645,6 +2275,33 @@ def score_ab(
         rate_b = h_b / n_b
         p_val = fisher_exact_two_sided(h_a, n_a - h_a, h_b, n_b - h_b)
         direction = "improved" if rate_b > rate_a else ("regressed" if rate_b < rate_a else "tied")
+        ci_a = wilson_ci(h_a, n_a)
+        ci_b = wilson_ci(h_b, n_b)
+        mean_jitter = 0.5 * (rate_a * (1.0 - rate_a) + rate_b * (1.0 - rate_b))
+        item_delta = rate_b - rate_a
+        if (h_a == n_a and h_b == n_b and n_a >= 4 and n_b >= 4) or (ci_a[0] >= 0.70 and ci_b[0] >= 0.70):
+            item_status = "ceiling_item"
+        elif (h_a == 0 and h_b == 0 and n_a >= 4 and n_b >= 4) or (ci_a[1] <= 0.30 and ci_b[1] <= 0.30):
+            item_status = "floor_item"
+        elif p_val < alpha and item_delta > 0.0:
+            item_status = "discriminating_improved"
+        elif p_val < alpha and item_delta < 0.0:
+            item_status = "discriminating_regressed"
+        elif mean_jitter >= 0.15 and abs(item_delta) < 0.25:
+            item_status = "noisy_tie"
+        else:
+            item_status = "informative"
+        item_status_counts[item_status] += 1
+        item_diag_items.append({
+            "case": cid,
+            "defect": dk,
+            "split": split,
+            "difficulty": round(1.0 - 0.5 * (rate_a + rate_b), 4),
+            "delta": round(item_delta, 4),
+            "mean_jitter": round(mean_jitter, 4),
+            "fisher_p": p_val,
+            "status": item_status,
+        })
         entry = {
             "case": cid,
             "defect": dk,
@@ -1657,6 +2314,10 @@ def score_ab(
             "fisher_p": p_val,
             "direction": direction,
         }
+        if severity is not None:
+            entry["severity"] = severity
+        if severity is not None or raw_weight is not None:
+            entry["weight"] = round(row_weight, 4)
         if ctx_ok is not None:
             entry["context_sufficient"] = ctx_ok
         if lang is not None:
@@ -1682,6 +2343,7 @@ def score_ab(
             "arm_a_trials": n_a,
             "arm_b_hits": h_b,
             "arm_b_trials": n_b,
+            "weight": row_weight,
             "direction": direction,
             "context_sufficient": ctx_ok,
             "lang": lang,
@@ -1780,7 +2442,7 @@ def score_ab(
             for cid, md in zip(by_case_rows, raw_case_deltas)
         ]
         case_sign_flip = paired_sign_flip_p(raw_case_deltas)
-        e_proc = anytime_e_process(raw_case_deltas, null_mean=0.0, alpha=alpha)
+        e_proc = anytime_e_process(raw_case_deltas, null_mean=0.0, alpha=alpha, betting=betting)
         nc_ci = newcombe_score_ci(tot_ha, tot_na, tot_hb, tot_nb, alpha=alpha)
         icc_summary = _compute_paired_delta_icc_rows(rows)
         cluster_inf = cluster_robust_paired_inference(
@@ -1792,6 +2454,33 @@ def score_ab(
             alpha=alpha,
         )
 
+        w_sum = sum(r["weight"] for r in rows)
+        w_rate_a = sum(r["weight"] * (r["arm_a_hits"] / r["arm_a_trials"]) for r in rows) / w_sum
+        w_rate_b = sum(r["weight"] * (r["arm_b_hits"] / r["arm_b_trials"]) for r in rows) / w_sum
+        min_row_na = min(r["arm_a_trials"] for r in rows)
+        min_row_nb = min(r["arm_b_trials"] for r in rows)
+        ks_a = [k for k in RELIABILITY_KS if k <= min_row_na]
+        ks_b = [k for k in RELIABILITY_KS if k <= min_row_nb]
+        reliability = {
+            "k_values": [k for k in RELIABILITY_KS if k <= min(min_row_na, min_row_nb)],
+            "arm_a_pass_pow_k": {
+                str(k): round(sum(compute_pass_pow_k(r["arm_a_hits"], r["arm_a_trials"], k) for r in rows) / len(rows), 4)
+                for k in ks_a
+            },
+            "arm_b_pass_pow_k": {
+                str(k): round(sum(compute_pass_pow_k(r["arm_b_hits"], r["arm_b_trials"], k) for r in rows) / len(rows), 4)
+                for k in ks_b
+            },
+            "arm_a_pass_at_k": {
+                str(k): round(sum(compute_pass_at_k(r["arm_a_hits"], r["arm_a_trials"], k) for r in rows) / len(rows), 4)
+                for k in ks_a
+            },
+            "arm_b_pass_at_k": {
+                str(k): round(sum(compute_pass_at_k(r["arm_b_hits"], r["arm_b_trials"], k) for r in rows) / len(rows), 4)
+                for k in ks_b
+            },
+        }
+
         out = {
             "n_defects": len(rows),
             "n_cases": len(by_case_rows),
@@ -1799,6 +2488,9 @@ def score_ab(
             "arm_b_pooled": f"{tot_hb}/{tot_nb}",
             "arm_a_rate": round(rate_a, 4),
             "arm_b_rate": round(rate_b, 4),
+            "weighted_arm_a_rate": round(w_rate_a, 4),
+            "weighted_arm_b_rate": round(w_rate_b, 4),
+            "weighted_delta": round(w_rate_b - w_rate_a, 4),
             "arm_a_wilson_95ci": list(wilson_ci(tot_ha, tot_na)),
             "arm_b_wilson_95ci": list(wilson_ci(tot_hb, tot_nb)),
             "delta": round(rate_b - rate_a, 4),
@@ -1806,6 +2498,7 @@ def score_ab(
             "pooled_fisher_p": fisher_exact_two_sided(tot_ha, tot_na - tot_ha, tot_hb, tot_nb - tot_hb),
             "case_level_sign_flip": case_sign_flip,
             "e_process": e_proc,
+            "reliability": reliability,
             "paired_delta_icc": icc_summary,
             "cluster_robust_paired_inference": cluster_inf,
             "per_case_deltas": per_case_deltas,
@@ -2016,8 +2709,35 @@ def score_ab(
     fp_sf_ho = paired_sign_flip_p(fp_ho_diffs) if fp_ho_diffs else None
     fp_reduction_pct = round((fp_a - fp_b) / fp_a, 4) if (fp_totals_known and fp_a > 0) else None
 
+    if fp_totals_known:
+        all_w_sum = sum(r["weight"] for r in raw_defect_rows)
+        rec_a = (
+            (sum(r["weight"] * (r["arm_a_hits"] / r["arm_a_trials"]) for r in raw_defect_rows) / all_w_sum)
+            if has_custom_weights
+            else (sum(r["arm_a_hits"] for r in raw_defect_rows) / sum(r["arm_a_trials"] for r in raw_defect_rows))
+        )
+        rec_b = (
+            (sum(r["weight"] * (r["arm_b_hits"] / r["arm_b_trials"]) for r in raw_defect_rows) / all_w_sum)
+            if has_custom_weights
+            else (sum(r["arm_b_hits"] for r in raw_defect_rows) / sum(r["arm_b_trials"] for r in raw_defect_rows))
+        )
+        tp_per_run_a = sum(r["arm_a_hits"] for r in raw_defect_rows) / agent_runs_a
+        tp_per_run_b = sum(r["arm_b_hits"] for r in raw_defect_rows) / agent_runs_b
+        prec_a_val = 0.0 if tp_per_run_a <= 0.0 else tp_per_run_a / (tp_per_run_a + fp_rate_a)
+        prec_b_val = 0.0 if tp_per_run_b <= 0.0 else tp_per_run_b / (tp_per_run_b + fp_rate_b)
+        beta2 = f_beta * f_beta
+        fb_a_val = 0.0 if (prec_a_val <= 0.0 or rec_a <= 0.0) else ((1.0 + beta2) * prec_a_val * rec_a) / (beta2 * prec_a_val + rec_a)
+        fb_b_val = 0.0 if (prec_b_val <= 0.0 or rec_b <= 0.0) else ((1.0 + beta2) * prec_b_val * rec_b) / (beta2 * prec_b_val + rec_b)
+    else:
+        prec_a_val = prec_b_val = fb_a_val = fb_b_val = None
+
     precision_stats = {
         "fp_totals_known": fp_totals_known,
+        "f_beta_beta": round(f_beta, 4),
+        "arm_a_precision": round(prec_a_val, 4) if prec_a_val is not None else None,
+        "arm_b_precision": round(prec_b_val, 4) if prec_b_val is not None else None,
+        "arm_a_f_beta": round(fb_a_val, 4) if fb_a_val is not None else None,
+        "arm_b_f_beta": round(fb_b_val, 4) if fb_b_val is not None else None,
         "clean_cases": len(parsed_clean_cases),
         "heldout_clean_n_cases": len(ho_clean_cases),
         "arm_a_clean_rate": round(clean_rate_a, 4) if clean_rate_a is not None else None,
@@ -2187,7 +2907,7 @@ def score_ab(
         ho_shift_sf = paired_sign_flip_p([d + non_inferiority_margin for d in ho_case_diffs]) if ho_case_diffs else None
         all_nc = splits["all"]["newcombe_ci"]
         ho_nc = splits["heldout"]["newcombe_ci"] if has_heldout else None
-        e_noninf = anytime_e_process(all_case_diffs, null_mean=-non_inferiority_margin, alpha=alpha)
+        e_noninf = anytime_e_process(all_case_diffs, null_mean=-non_inferiority_margin, alpha=alpha, betting=betting)
 
         non_inferior_all = (
             all_delta >= -non_inferiority_margin - 1e-12
@@ -2546,6 +3266,64 @@ def score_ab(
                 f"({round(raw_ho['mean_reduction_pct'] * 100, 1)}%) by >= 15 pts; inspect for dev cost overfitting."
             )
 
+    mt_p_values: dict[str, float] = {
+        "recall": splits["all"]["case_level_sign_flip"]["p_two_sided"],
+    }
+    all_e = splits["all"]["e_process"]
+    mt_e_values: dict[str, float] = {
+        "recall": round(0.5 * (all_e["e_pos"] + all_e["e_neg"]), 4),
+    }
+    if parsed_clean_cases and clean_case_sign_flip is not None:
+        mt_p_values["clean_specificity"] = clean_case_sign_flip["p_two_sided"]
+        clean_e = sign_symmetric_e_value(clean_case_rate_diffs, alpha=alpha)
+        mt_e_values["clean_specificity"] = clean_e["e_two_sided"]
+    elif clean_fisher_p is not None:
+        mt_p_values["clean_specificity"] = clean_fisher_p
+    if fp_all_diffs and fp_sf_all is not None:
+        mt_p_values["fp"] = fp_sf_all["p_two_sided"]
+        fp_e = sign_symmetric_e_value(fp_all_diffs, alpha=alpha)
+        mt_e_values["fp"] = fp_e["e_two_sided"]
+    if case_costs:
+        mt_p_values["cost"] = pcc_raw["all"]["sign_flip"]["p_two_sided"]
+        cost_e = sign_symmetric_e_value(pcc_raw["all"]["scaled_diffs"], alpha=alpha)
+        mt_e_values["cost"] = cost_e["e_two_sided"]
+
+    bh_res = benjamini_hochberg(mt_p_values, alpha=alpha)
+    ebh_res = e_benjamini_hochberg(mt_e_values, alpha=alpha)
+    multiple_testing_stats = {
+        "p_values": mt_p_values,
+        "e_values": mt_e_values,
+        "bh": bh_res,
+        "e_bh": ebh_res,
+    }
+    if bh_res["m"] >= 2:
+        bh_rej = set(bh_res["rejected"])
+        suppressed = [k for k, p in mt_p_values.items() if p < alpha and k not in bh_rej]
+        if suppressed:
+            presumption_warnings.append(
+                f"Benjamini-Hochberg FDR adjustment across {bh_res['m']} tested metric families "
+                f"({', '.join(mt_p_values)}) suppressed nominal significance on: {', '.join(suppressed)}."
+            )
+    if ebh_res["m"] >= 2:
+        ebh_rej = set(ebh_res["rejected"])
+        e_thresh = 1.0 / alpha
+        suppressed_e = [k for k, ev in mt_e_values.items() if ev >= e_thresh - 1e-12 and k not in ebh_rej]
+        if suppressed_e:
+            presumption_warnings.append(
+                f"e-BH FDR adjustment across {ebh_res['m']} e-value families rejected only k={ebh_res['k_rejected']} "
+                f"(suppressed e >= {round(e_thresh, 2)}: {', '.join(suppressed_e)})."
+            )
+
+    item_diagnostics = {
+        "n_items": len(item_diag_items),
+        "mean_jitter": round(sum(it["mean_jitter"] for it in item_diag_items) / len(item_diag_items), 4),
+        "summary": {
+            st: item_status_counts.get(st, 0)
+            for st in ("ceiling_item", "floor_item", "discriminating_improved", "discriminating_regressed", "noisy_tie", "informative")
+        },
+        "items": item_diag_items,
+    }
+
     output = {
         "schema_version": 1,
         "suite_role": resolved_suite_role,
@@ -2555,6 +3333,8 @@ def score_ab(
         "observed_min_replicates": {"arm_a": min_n_a, "arm_b": min_n_b},
         "splits": splits,
         "precision": precision_stats,
+        "multiple_testing": multiple_testing_stats,
+        "item_diagnostics": item_diagnostics,
         "guardrails": {
             "arm_a_false_positives": fp_a,
             "arm_b_false_positives": fp_b,
@@ -2591,6 +3371,7 @@ def sequential_check(
     split: str = "all",
     margin: float = 0.0,
     alpha: float = 0.05,
+    betting: str = "mixture",
 ) -> dict:
     """Anytime-valid sequential stopping check over streaming case-level A/B differences."""
     if split not in ("all", "dev", "heldout"):
@@ -2601,11 +3382,13 @@ def sequential_check(
     if not (0.0 <= margin <= 0.5):
         raise ValueError("margin must lie in [0.0, 0.5]")
     alpha = _require_open_unit_float(alpha, "alpha")
+    if betting not in ("mixture", "agrapa", "hedged_capital"):
+        raise ValueError("betting must be 'mixture', 'agrapa', or 'hedged_capital'")
 
-    scored = score_ab(results, min_replicates=1, alpha=alpha)
+    scored = score_ab(results, min_replicates=1, alpha=alpha, betting=betting)
     sp = scored["splits"][split]
     diffs = [item["mean_delta"] for item in sp.get("per_case_deltas", [])]
-    e_proc = anytime_e_process(diffs, null_mean=-margin, alpha=alpha)
+    e_proc = anytime_e_process(diffs, null_mean=-margin, alpha=alpha, betting=betting)
     guardrail_issues = list(scored["guardrails"]["issues"])
     ho_split = scored["splits"]["heldout"]
     has_ho = ho_split.get("n_defects", 0) > 0
@@ -2640,6 +3423,330 @@ def sequential_check(
     return out
 
 
+def audit_sample(
+    results: dict,
+    *,
+    sample_size: int = 10,
+    seed: int = 0,
+    strata: str = "split_and_outcome",
+) -> dict:
+    """Draw a deterministic stratified sample across splits, outcomes, or languages for manual audit."""
+    if not isinstance(results, dict):
+        raise ValueError("results must be a JSON object")
+    if type(sample_size) is not int or sample_size < 1:
+        raise ValueError("sample_size must be a positive integer")
+    if type(seed) is not int:
+        raise ValueError("seed must be an integer")
+    if strata not in ("split_and_outcome", "split", "lang"):
+        raise ValueError("strata must be 'split_and_outcome', 'split', or 'lang'")
+
+    scored = score_ab(results, min_replicates=1)
+    units: list[dict] = []
+    for entry in scored["per_defect"]:
+        if entry["arm_a_rate"] == 0.0 and entry["arm_b_rate"] == 0.0:
+            outcome = "both_zero"
+        else:
+            outcome = entry["direction"]
+        units.append({
+            "kind": "defect",
+            "case": entry["case"],
+            "defect": entry["defect"],
+            "split": entry["split"],
+            "lang": entry.get("lang"),
+            "outcome": outcome,
+            "delta": entry["delta"],
+        })
+    for crow in results.get("clean_cases") or []:
+        cid = crow["case"].strip()
+        outcome = "clean_failed" if (crow["arm_a_ok"] < crow["arm_a_trials"] or crow["arm_b_ok"] < crow["arm_b_trials"]) else "clean_ok"
+        units.append({
+            "kind": "clean_case",
+            "case": cid,
+            "defect": None,
+            "split": crow["split"],
+            "lang": crow["lang"].strip() if isinstance(crow.get("lang"), str) and crow["lang"].strip() else None,
+            "outcome": outcome,
+            "delta": round((crow["arm_b_ok"] / crow["arm_b_trials"]) - (crow["arm_a_ok"] / crow["arm_a_trials"]), 4),
+        })
+
+    buckets: dict[str, list[dict]] = {}
+    for u in units:
+        if strata == "split_and_outcome":
+            key = f"{u['split']}:{u['outcome']}"
+        elif strata == "split":
+            key = u["split"]
+        else:
+            key = f"{u['split']}:{u['lang'] or 'unknown'}"
+        u["stratum"] = key
+        buckets.setdefault(key, []).append(u)
+
+    rng = random.Random(seed)
+    for key in sorted(buckets):
+        buckets[key].sort(key=lambda u: (u["kind"], u["case"], u["defect"] or ""))
+        rng.shuffle(buckets[key])
+
+    outcome_rank = {"regressed": 4, "clean_failed": 4, "both_zero": 3, "improved": 2, "tied": 1, "clean_ok": 1}
+
+    def _stratum_priority(key: str) -> tuple[int, int, str]:
+        sp_part, _, out_part = key.partition(":")
+        return (-outcome_rank.get(out_part, 0), 0 if sp_part == "heldout" else 1, key)
+
+    target = min(sample_size, len(units))
+    alloc: dict[str, int] = {key: 0 for key in buckets}
+    # Pass 1: guarantee stratum representation prioritizing regressions, clean failures, and heldout
+    for key in sorted(buckets, key=_stratum_priority):
+        if sum(alloc.values()) >= target:
+            break
+        alloc[key] = 1
+
+    # Pass 2: proportional largest-remainder allocation for remaining capacity
+    remaining = target - sum(alloc.values())
+    if remaining > 0:
+        cap = {key: len(buckets[key]) - alloc[key] for key in buckets}
+        tot_cap = sum(cap.values())
+        if tot_cap > 0:
+            raw_shares = {key: remaining * (cap[key] / tot_cap) for key in buckets}
+            for key in buckets:
+                add = min(cap[key], int(math.floor(raw_shares[key])))
+                alloc[key] += add
+                cap[key] -= add
+            leftover = target - sum(alloc.values())
+            for key in sorted(buckets, key=lambda k: (-(raw_shares[k] - math.floor(raw_shares[k])), _stratum_priority(k))):
+                if leftover <= 0:
+                    break
+                if cap[key] > 0:
+                    alloc[key] += 1
+                    cap[key] -= 1
+                    leftover -= 1
+
+    selected: list[dict] = []
+    for key in sorted(buckets):
+        selected.extend(buckets[key][:alloc[key]])
+
+    return {
+        "schema_version": 1,
+        "strata": strata,
+        "seed": seed,
+        "requested_size": sample_size,
+        "total_units": len(units),
+        "selected_count": len(selected),
+        "stratum_counts": {key: alloc[key] for key in sorted(buckets) if alloc[key] > 0},
+        "available_strata": {key: len(buckets[key]) for key in sorted(buckets)},
+        "selected": selected,
+    }
+
+
+def _parse_cal_binary(val: object, label: str) -> int:
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, (int, float)) and math.isfinite(val) and val in (0, 1):
+        return int(val)
+    raise ValueError(f"{label} must be 0, 1, or boolean")
+
+
+def _parse_cal_prob(val: object, label: str) -> float:
+    if isinstance(val, bool):
+        return 1.0 if val else 0.0
+    if isinstance(val, (int, float)) and math.isfinite(val) and 0.0 <= float(val) <= 1.0:
+        return float(val)
+    raise ValueError(f"{label} must be boolean or in [0.0, 1.0]")
+
+
+def calibrate_grader(data: dict, *, alpha: float = 0.05) -> dict:
+    """Estimate calibrated prevalence via Rogan-Gladen (summary/binary) and unbiased PPI++ (paired + unlabeled)."""
+    if not isinstance(data, dict):
+        raise ValueError("calibration payload must be a JSON object")
+    alpha = _require_open_unit_float(alpha, "alpha")
+
+    cal_raw = data.get("calibration")
+    y_cal: list[int] = []
+    f_cal: list[float] = []
+    if cal_raw is not None:
+        if not isinstance(cal_raw, list):
+            raise ValueError("calibration must be a list of {'human', 'grader'} objects")
+        for idx, row in enumerate(cal_raw):
+            if not isinstance(row, dict):
+                raise ValueError(f"calibration row {idx} must be an object")
+            y_cal.append(_parse_cal_binary(row.get("human"), f"calibration[{idx}].human"))
+            f_cal.append(_parse_cal_prob(row.get("grader"), f"calibration[{idx}].grader"))
+
+    has_summary_conf = any(k in data for k in ("tp", "fn", "tn", "fp"))
+    if has_summary_conf:
+        if not all(k in data for k in ("tp", "fn", "tn", "fp")):
+            raise ValueError("summary calibration counts require all of tp, fn, tn, fp")
+        tp = _require_nonneg_int(data["tp"], "tp")
+        fn = _require_nonneg_int(data["fn"], "fn")
+        tn = _require_nonneg_int(data["tn"], "tn")
+        fp = _require_nonneg_int(data["fp"], "fp")
+        if cal_raw is not None:
+            row_tp = sum(1 for y, f in zip(y_cal, f_cal) if y == 1 and f >= 0.5)
+            row_fn = sum(1 for y, f in zip(y_cal, f_cal) if y == 1 and f < 0.5)
+            row_tn = sum(1 for y, f in zip(y_cal, f_cal) if y == 0 and f < 0.5)
+            row_fp = sum(1 for y, f in zip(y_cal, f_cal) if y == 0 and f >= 0.5)
+            if (tp, fn, tn, fp) != (row_tp, row_fn, row_tn, row_fp):
+                raise ValueError("summary tp/fn/tn/fp conflict with row-level calibration counts")
+    elif cal_raw is not None:
+        tp = sum(1 for y, f in zip(y_cal, f_cal) if y == 1 and f >= 0.5)
+        fn = sum(1 for y, f in zip(y_cal, f_cal) if y == 1 and f < 0.5)
+        tn = sum(1 for y, f in zip(y_cal, f_cal) if y == 0 and f < 0.5)
+        fp = sum(1 for y, f in zip(y_cal, f_cal) if y == 0 and f >= 0.5)
+    else:
+        raise ValueError("must provide 'calibration' rows or summary tp/fn/tn/fp")
+
+    unlab_raw = data.get("unlabeled_grader")
+    has_obs_counts = ("observed_positive" in data) or ("observed_total" in data)
+    if has_obs_counts and not ("observed_positive" in data and "observed_total" in data):
+        raise ValueError("observed_positive and observed_total must be provided together")
+
+    if unlab_raw is not None:
+        if not isinstance(unlab_raw, list) or not unlab_raw:
+            raise ValueError("unlabeled_grader must be a non-empty list")
+        f_unlab = [_parse_cal_prob(v, f"unlabeled_grader[{idx}]") for idx, v in enumerate(unlab_raw)]
+        obs_n = len(f_unlab)
+        obs_pos = sum(1 for v in f_unlab if v >= 0.5)
+        f_unlab_bar = sum(f_unlab) / obs_n
+        var_f_unlab = sum((v - f_unlab_bar) ** 2 for v in f_unlab) / (obs_n - 1) if obs_n >= 2 else 0.0
+        if has_obs_counts:
+            exp_pos = _require_nonneg_int(data["observed_positive"], "observed_positive")
+            exp_n = _require_nonneg_int(data["observed_total"], "observed_total")
+            if exp_n != obs_n or exp_pos != obs_pos:
+                raise ValueError("observed_positive/observed_total conflict with unlabeled_grader list")
+    elif has_obs_counts:
+        obs_pos = _require_nonneg_int(data["observed_positive"], "observed_positive")
+        obs_n = _require_nonneg_int(data["observed_total"], "observed_total")
+        if obs_n < 1 or obs_pos > obs_n:
+            raise ValueError("observed_total must be >= 1 and observed_positive <= observed_total")
+        f_unlab_bar = obs_pos / obs_n
+        var_f_unlab = (obs_pos * (obs_n - obs_pos) / (obs_n * (obs_n - 1))) if obs_n >= 2 else 0.0
+    else:
+        raise ValueError("must provide unlabeled_grader or observed_positive/observed_total")
+
+    n_pos = tp + fn
+    n_neg = tn + fp
+    p_obs = obs_pos / obs_n
+    z_crit = NormalDist().inv_cdf(1.0 - alpha / 2.0)
+
+    if n_pos == 0 or n_neg == 0:
+        rogan_gladen = {
+            "status": "insufficient_calibration",
+            "n_pos": n_pos,
+            "n_neg": n_neg,
+            "observed_prevalence": round(p_obs, 4),
+            "adjusted_prevalence": None,
+            "reason": "calibration set requires at least one human-positive and one human-negative item",
+        }
+    else:
+        q1 = tp / n_pos
+        q0 = tn / n_neg
+        youden_j = q0 + q1 - 1.0
+        if youden_j <= 1e-12:
+            rogan_gladen = {
+                "status": "uninformative_grader",
+                "n_pos": n_pos,
+                "n_neg": n_neg,
+                "observed_prevalence": round(p_obs, 4),
+                "sensitivity": round(q1, 4),
+                "specificity": round(q0, 4),
+                "youden_j": round(youden_j, 4),
+                "adjusted_prevalence": None,
+                "reason": "Youden J = sensitivity + specificity - 1 <= 0; Rogan-Gladen correction is undefined/uninformative",
+            }
+        else:
+            p_adj_unclamped = (p_obs + q0 - 1.0) / youden_j
+            p_adj = max(0.0, min(1.0, p_adj_unclamped))
+            p_v = (obs_pos + 0.5) / (obs_n + 1.0)
+            q1_v = (tp + 0.5) / (n_pos + 1.0)
+            q0_v = (tn + 0.5) / (n_neg + 1.0)
+            j_v = q0_v + q1_v - 1.0
+            pi_v = max(0.0, min(1.0, (p_v + q0_v - 1.0) / j_v)) if j_v > 0.0 else p_adj
+            var_rg = (
+                p_v * (1.0 - p_v) / obs_n
+                + (pi_v ** 2) * q1_v * (1.0 - q1_v) / n_pos
+                + ((1.0 - pi_v) ** 2) * q0_v * (1.0 - q0_v) / n_neg
+            ) / (youden_j ** 2)
+            se_rg = math.sqrt(max(0.0, var_rg))
+            rogan_gladen = {
+                "status": "ok",
+                "n_pos": n_pos,
+                "n_neg": n_neg,
+                "observed_prevalence": round(p_obs, 4),
+                "sensitivity": round(q1, 4),
+                "specificity": round(q0, 4),
+                "youden_j": round(youden_j, 4),
+                "unclamped_prevalence": round(p_adj_unclamped, 4),
+                "adjusted_prevalence": round(p_adj, 4),
+                "se": round(se_rg, 4),
+                "ci_lower": round(max(0.0, min(1.0, p_adj_unclamped - z_crit * se_rg)), 4),
+                "ci_upper": round(max(0.0, min(1.0, p_adj_unclamped + z_crit * se_rg)), 4),
+                "alpha": alpha,
+            }
+
+    n_cal = len(y_cal)
+    if n_cal < 2 or obs_n < 2:
+        ppi_pp = {
+            "status": "insufficient_calibration",
+            "n_cal": n_cal,
+            "n_unlabeled": obs_n,
+            "reason": "PPI++ requires >= 2 row-level calibration pairs and >= 2 unlabeled observations",
+        }
+    elif n_pos == 0 or n_neg == 0:
+        ppi_pp = {
+            "status": "insufficient_calibration",
+            "n_cal": n_cal,
+            "n_pos": n_pos,
+            "n_neg": n_neg,
+            "n_unlabeled": obs_n,
+            "reason": "PPI++ calibration set requires at least one human-positive and one human-negative item",
+        }
+    else:
+        f_cal_eff = f_cal if unlab_raw is not None else [1.0 if f >= 0.5 else 0.0 for f in f_cal]
+        y_bar = sum(y_cal) / n_cal
+        f_bar = sum(f_cal_eff) / n_cal
+        cov_yf = sum((y - y_bar) * (f - f_bar) for y, f in zip(y_cal, f_cal_eff)) / (n_cal - 1)
+        var_f_cal = sum((f - f_bar) ** 2 for f in f_cal_eff) / (n_cal - 1)
+        denom = var_f_cal + (n_cal / obs_n) * var_f_unlab
+        lam_ppi = 0.0 if denom <= 1e-12 else cov_yf / denom
+        est_raw = y_bar + lam_ppi * (f_unlab_bar - f_bar)
+        est = max(0.0, min(1.0, est_raw))
+        r_bar = y_bar - lam_ppi * f_bar
+        var_rect = sum(((y - lam_ppi * f) - r_bar) ** 2 for y, f in zip(y_cal, f_cal_eff)) / (n_cal - 1)
+        se_ppi = math.sqrt(max(0.0, var_rect / n_cal + (lam_ppi ** 2) * var_f_unlab / obs_n))
+        t_crit = _student_t_quantile(1.0 - alpha / 2.0, n_cal - 1)
+        var_y = sum((y - y_bar) ** 2 for y in y_cal) / (n_cal - 1)
+        se_class = math.sqrt(max(0.0, var_y / n_cal))
+        var_red_pct = round((1.0 - (se_ppi ** 2) / (se_class ** 2)) * 100.0, 2) if se_class > 0.0 else 0.0
+        ppi_pp = {
+            "status": "ok",
+            "n_cal": n_cal,
+            "n_unlabeled": obs_n,
+            "lambda_ppi": round(lam_ppi, 6),
+            "unclamped_estimate": round(est_raw, 4),
+            "estimate": round(est, 4),
+            "se": round(se_ppi, 6),
+            "df": n_cal - 1,
+            "ci_lower": round(max(0.0, min(1.0, est_raw - t_crit * se_ppi)), 4),
+            "ci_upper": round(max(0.0, min(1.0, est_raw + t_crit * se_ppi)), 4),
+            "classical_human_only": {
+                "estimate": round(y_bar, 4),
+                "se": round(se_class, 6),
+                "ci_lower": round(max(0.0, y_bar - t_crit * se_class), 4),
+                "ci_upper": round(min(1.0, y_bar + t_crit * se_class), 4),
+            },
+            "variance_reduction_pct": var_red_pct,
+            "alpha": alpha,
+            "method": "ppi_plus_plus",
+        }
+
+    return {
+        "schema_version": 1,
+        "alpha": alpha,
+        "calibration_total": n_pos + n_neg,
+        "unlabeled_total": obs_n,
+        "rogan_gladen": rogan_gladen,
+        "ppi_pp": ppi_pp,
+    }
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
@@ -2649,12 +3756,23 @@ def _parser() -> argparse.ArgumentParser:
     mine.add_argument("--ref", default="HEAD")
     mine.add_argument("--limit", type=int, default=120)
 
-    gate = sub.add_parser("sanity-gate", help="Validate benchmark suite balance, dummies, and ceiling saturation")
+    gate = sub.add_parser("sanity-gate", help="Validate benchmark suite balance, dummies, ceiling saturation, and item difficulty")
     gate.add_argument("--suite", type=Path, required=True)
     gate.add_argument("--min-clean", type=int, default=2)
     gate.add_argument("--min-heldout", type=int, default=2)
     gate.add_argument("--weak-recall", type=float)
     gate.add_argument("--max-weak-recall", type=float, default=DEFAULT_CEILING_MAX_WEAK_RECALL)
+    gate.add_argument("--pilot-results", type=Path, help="Optional pilot results.json to separate hard items from impossible floor items")
+
+    audit = sub.add_parser("audit-sample", help="Draw a stratified deterministic sample across splits, outcomes, or languages for manual audit")
+    audit.add_argument("--results", type=Path, required=True)
+    audit.add_argument("--size", type=int, default=10)
+    audit.add_argument("--seed", type=int, default=0)
+    audit.add_argument("--strata", choices=("split_and_outcome", "split", "lang"), default="split_and_outcome")
+
+    cal = sub.add_parser("calibrate-grader", help="Calibrate noisy automated grader prevalence with Rogan-Gladen and PPI++")
+    cal.add_argument("--input", type=Path, required=True)
+    cal.add_argument("--alpha", type=float, default=0.05)
 
     plan = sub.add_parser("plan-replicates", help="Compute independent agent replicates needed for statistical power")
     plan.add_argument("--from-pilot", type=Path, help="Optional pilot results.json to infer baseline rate, case count, and Bessel paired-delta ICC")
@@ -2699,12 +3817,25 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="Suite strictness tier overriding results.suite_role (default: results.suite_role or dev_diagnostic)",
     )
+    score.add_argument(
+        "--betting",
+        choices=("mixture", "agrapa", "hedged_capital"),
+        default="mixture",
+        help="Anytime-valid e-process betting strategy (default: mixture)",
+    )
+    score.add_argument(
+        "--f-beta",
+        type=float,
+        default=1.0,
+        help="Positive beta parameter for rate-normalized weighted F_beta inside precision output (default: 1.0)",
+    )
 
     seq = sub.add_parser("sequential-check", help="Anytime-valid sequential e-value stopping check over streaming case-level A/B differences")
     seq.add_argument("--results", type=Path, required=True)
     seq.add_argument("--split", choices=("all", "dev", "heldout"), default="all")
     seq.add_argument("--margin", type=float, default=0.0, help="Non-inferiority margin in [0.0, 0.5] (0.0 = superiority test)")
     seq.add_argument("--alpha", type=float, default=0.05, help="Two-sided anytime Type I error bound in (0, 1)")
+    seq.add_argument("--betting", choices=("mixture", "agrapa", "hedged_capital"), default="mixture")
 
     rep = sub.add_parser("report", help="Generate a self-contained interactive HTML report explaining stats, power, and presumptions")
     rep.add_argument("--results", type=Path, required=True)
@@ -2719,6 +3850,8 @@ def _parser() -> argparse.ArgumentParser:
     rep.add_argument("--min-cost-reduction", type=float, default=DEFAULT_MIN_COST_REDUCTION)
     rep.add_argument("--alpha", type=float, default=0.05)
     rep.add_argument("--suite-role", choices=("dev_diagnostic", "release_gate"), default=None)
+    rep.add_argument("--betting", choices=("mixture", "agrapa", "hedged_capital"), default="mixture")
+    rep.add_argument("--f-beta", type=float, default=1.0)
 
     return p
 
@@ -2731,14 +3864,33 @@ def main(argv=None) -> int:
             code = 0 if out["pairs"] else 1
         elif args.command == "sanity-gate":
             suite = json.loads(args.suite.read_text(encoding="utf-8-sig"))
+            pilot_res = (
+                json.loads(args.pilot_results.read_text(encoding="utf-8-sig"))
+                if args.pilot_results is not None
+                else None
+            )
             out = run_sanity_gate(
                 suite,
                 min_clean=args.min_clean,
                 min_heldout=args.min_heldout,
                 weak_recall=args.weak_recall,
                 max_weak_recall=args.max_weak_recall,
+                pilot_results=pilot_res,
             )
             code = 0 if out["passed"] else 1
+        elif args.command == "audit-sample":
+            results = json.loads(args.results.read_text(encoding="utf-8-sig"))
+            out = audit_sample(
+                results,
+                sample_size=args.size,
+                seed=args.seed,
+                strata=args.strata,
+            )
+            code = 0 if out["selected_count"] > 0 else 1
+        elif args.command == "calibrate-grader":
+            cal_data = json.loads(args.input.read_text(encoding="utf-8-sig"))
+            out = calibrate_grader(cal_data, alpha=args.alpha)
+            code = 0 if (out["rogan_gladen"].get("status") == "ok" or out["ppi_pp"].get("status") == "ok") else 1
         elif args.command == "plan-replicates":
             if args.from_pilot is not None:
                 pilot = json.loads(args.from_pilot.read_text(encoding="utf-8-sig"))
@@ -2774,6 +3926,7 @@ def main(argv=None) -> int:
                 split=args.split,
                 margin=args.margin,
                 alpha=args.alpha,
+                betting=args.betting,
             )
             code = 0 if out["recommended_action"] == "stop_supported" else 1
         elif args.command == "report":
@@ -2792,6 +3945,8 @@ def main(argv=None) -> int:
                 min_cost_reduction=args.min_cost_reduction,
                 alpha=args.alpha,
                 suite_role=args.suite_role,
+                betting=args.betting,
+                f_beta=args.f_beta,
             )
             weak_recall_val = None
             if args.weak_recall is not None:
@@ -2800,6 +3955,8 @@ def main(argv=None) -> int:
             if args.suite is not None:
                 suite = json.loads(args.suite.read_text(encoding="utf-8-sig"))
                 gate_out = run_sanity_gate(suite, weak_recall=weak_recall_val)
+                if weak_recall_val is None and "weak_recall" in (gate_out.get("baselines") or {}):
+                    weak_recall_val = gate_out["baselines"]["weak_recall"]
             ha, na = (int(x) for x in scored["splits"]["all"]["arm_a_pooled"].split("/"))
             hb, nb = (int(x) for x in scored["splits"]["all"]["arm_b_pooled"].split("/"))
             fisher_dist = fisher_exact_distribution(ha, na - ha, hb, nb - hb)
@@ -2831,6 +3988,8 @@ def main(argv=None) -> int:
                 min_cost_reduction=args.min_cost_reduction,
                 alpha=args.alpha,
                 suite_role=args.suite_role,
+                betting=args.betting,
+                f_beta=args.f_beta,
             )
             code = 0 if out["verdict"] in ("supported", "precision_supported", "efficiency_supported") else 1
     except (ValueError, OSError, UnicodeError, json.JSONDecodeError, subprocess.CalledProcessError) as exc:
