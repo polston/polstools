@@ -9,26 +9,49 @@ Stdlib-only Python 3. Follows the polstools exit-code convention:
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import Counter
 from fractions import Fraction
 import itertools
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
+import shlex
+import shutil
+import stat
 from statistics import NormalDist, median
 import subprocess
 import sys
+import tempfile
+import time
 
-FIX_RE = re.compile(r"^fix(?:\([^)]*\))?:", re.I)
-FEAT_RE = re.compile(r"^feat(?:\([^)]*\))?:", re.I)
+FIX_RE = re.compile(r"^fix(?:\([^)]*\))?!?:", re.I)
+FEAT_RE = re.compile(r"^feat(?:\([^)]*\))?!?:", re.I)
+RELEASE_RE = re.compile(r"^chore\(release\):", re.I)
+REVERT_RE = re.compile(r"^revert(?:\b|\()", re.I)
+STYLE_NOISE_RE = re.compile(r"^(?:style|docs|chore|ci|build|perf|refactor)(?:\([^)]*\))?!?:", re.I)
+COSMETIC_NOISE_RE = re.compile(
+    r"\b(?:fix\s+typos?|typos?\s+in|reformat|auto-?format|code\s+formatting|formatting\s+only|whitespace\s+only|lint\s+fix)\b",
+    re.I,
+)
+BROAD_FIX_RE = re.compile(
+    r"\b(?:fix(?:es|ed|ing)?|bug|bugfix|hotfix|crash|regression|panic|segfault|race\s+condition|deadlock|memory\s+leak|null\s+pointer|off[- ]by[- ]one|prevent\s+crash|resolve[ds]?\s+(?:bug|crash|issue|error)|repair(?:s|ed|ing)?)\b",
+    re.I,
+)
+TRAILER_LINE_RE = re.compile(r"^\s*(?:Fixes|Introduced-by)\s*:\s*(\S+)", re.I | re.M)
+HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 CODE_EXTS = frozenset({".py", ".sh", ".ps1", ".js", ".ts", ".tsx", ".go", ".rs", ".json"})
 
 DEFAULT_MIN_REPLICATES = 6
 DEFAULT_CEILING_MAX_WEAK_RECALL = 0.85
 DEFAULT_MIN_COST_REDUCTION = 0.15
+DEFAULT_VERIFY_LIMIT = 10
+DEFAULT_VERIFY_TIMEOUT = 60
 DEFAULT_E_LAMBDAS = (0.05, 0.15, 0.30, 0.50, 0.75)
 SEVERITY_WEIGHTS = {"critical": 3.0, "important": 2.0, "suggestion": 1.0}
 RELIABILITY_KS = (1, 2, 3, 4, 6)
@@ -72,6 +95,525 @@ def _git(*args: str, cwd: Path) -> str:
     )
 
 
+def _git_bytes(*args: str, cwd: Path) -> bytes:
+    return subprocess.check_output(
+        ["git", "-c", "core.quotePath=false", *args],
+        cwd=cwd,
+    )
+
+
+def _git_rev_commit(repo_root: Path, rev: str) -> str | None:
+    if not isinstance(rev, str) or not rev.strip() or rev.startswith("-"):
+        return None
+    proc = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha if FULL_SHA_RE.match(sha) else None
+
+
+def _git_is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
+    proc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0
+
+
+def _is_safe_rel_path(path: str) -> bool:
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        return False
+    norm = path.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        return False
+    parts = [p for p in norm.split("/") if p]
+    return bool(parts) and not any(p in (".", "..") for p in parts)
+
+
+def _is_fix_subject(subj: str, match_mode: str) -> bool:
+    if (
+        RELEASE_RE.match(subj)
+        or REVERT_RE.match(subj)
+        or FEAT_RE.match(subj)
+        or STYLE_NOISE_RE.match(subj)
+        or COSMETIC_NOISE_RE.search(subj)
+        or subj.lstrip().lower().startswith("merge ")
+    ):
+        return False
+    if match_mode == "conventional":
+        return bool(FIX_RE.match(subj))
+    return bool(FIX_RE.match(subj) or BROAD_FIX_RE.search(subj))
+
+
+def _resolve_ignore_revs_file(repo_root: Path, warnings: list[str]) -> Path | None:
+    ignore_path = repo_root / ".git-blame-ignore-revs"
+    if not ignore_path.is_file():
+        return None
+    entries: list[str] = []
+    for raw_line in ignore_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        cleaned = raw_line.split("#", 1)[0].strip()
+        if cleaned:
+            entries.append(cleaned)
+    if not entries:
+        return None
+    for idx, entry in enumerate(entries, 1):
+        if not FULL_SHA_RE.match(entry):
+            warnings.append(
+                f".git-blame-ignore-revs entry {idx} ({entry[:20]}) is not a valid 40-char commit SHA; "
+                "falling back to git blame without --ignore-revs-file."
+            )
+            return None
+        proc = subprocess.run(
+            ["git", "cat-file", "-e", f"{entry}^{{commit}}"],
+            cwd=repo_root,
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            warnings.append(
+                f".git-blame-ignore-revs commit {entry[:12]} is missing from local history (e.g. shallow clone); "
+                "falling back to git blame without --ignore-revs-file."
+            )
+            return None
+    return ignore_path
+
+
+def _resolve_pure_addition_range(
+    repo_root: Path,
+    parent: str,
+    full: str,
+    old_path: str,
+    old_start: int,
+    *,
+    new_path: str | None = None,
+) -> tuple[int, int] | None:
+    """Resolve an enclosing function/class range for pure-addition hunks via Python AST or git diff -W."""
+    try:
+        raw_bytes = _git_bytes("show", f"{parent}:{old_path}", cwd=repo_root)
+    except subprocess.CalledProcessError:
+        return None
+    if not raw_bytes:
+        return None
+    old_source = raw_bytes.decode("utf-8", errors="replace")
+    line_count = len(old_source.splitlines())
+    if line_count == 0:
+        return None
+    anchor = min(max(1, old_start), line_count)
+
+    if Path(old_path).suffix.lower() == ".py":
+        try:
+            tree = ast.parse(old_source)
+            best_span: tuple[int, int] | None = None
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    lineno = getattr(node, "lineno", None)
+                    end_lineno = getattr(node, "end_lineno", None)
+                    if lineno is not None and end_lineno is not None and lineno <= anchor <= end_lineno:
+                        if best_span is None or (end_lineno - lineno) < (best_span[1] - best_span[0]):
+                            best_span = (lineno, min(end_lineno, line_count))
+            if best_span is not None:
+                return best_span
+        except (SyntaxError, ValueError):
+            pass
+
+    diff_paths = [old_path]
+    if new_path and new_path != old_path:
+        diff_paths.append(new_path)
+    try:
+        w_diff = _git(
+            "diff", "-W", "-M", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
+            parent, full, "--", *diff_paths, cwd=repo_root,
+        )
+    except subprocess.CalledProcessError:
+        return (anchor, anchor)
+    cur_old: str | None = None
+    in_header = False
+    for wline in w_diff.splitlines():
+        if wline.startswith("diff --git "):
+            cur_old = None
+            in_header = True
+            continue
+        if in_header:
+            if wline.startswith("--- "):
+                cur_old = _parse_diff_path(wline[4:], "a/")
+                continue
+            if wline.startswith("+++ "):
+                in_header = False
+                continue
+        if wline.startswith("@@ "):
+            in_header = False
+            if cur_old != old_path:
+                continue
+        else:
+            continue
+        wm = HUNK_RE.match(wline)
+        if wm:
+            w_start = int(wm.group(1))
+            w_count = int(wm.group(2)) if wm.group(2) is not None else 1
+            if w_start >= 1 and w_count >= 1:
+                w_end = min(w_start + w_count - 1, line_count)
+                if w_start <= anchor <= w_end:
+                    return (w_start, w_end)
+    return (anchor, anchor)
+
+
+def _merge_line_ranges(ranges: list[tuple[str, int, int]]) -> list[tuple[str, int, int]]:
+    by_path: dict[str, list[tuple[int, int]]] = {}
+    for fp, start, end in ranges:
+        lo, hi = (start, end) if start <= end else (end, start)
+        by_path.setdefault(fp, []).append((lo, hi))
+    merged: list[tuple[str, int, int]] = []
+    for fp in sorted(by_path):
+        intervals = sorted(by_path[fp])
+        cur_s, cur_e = intervals[0]
+        for s, e in intervals[1:]:
+            if s <= cur_e + 1:
+                if e > cur_e:
+                    cur_e = e
+            else:
+                merged.append((fp, cur_s, cur_e))
+                cur_s, cur_e = s, e
+        merged.append((fp, cur_s, cur_e))
+    return merged
+
+
+def _extract_verified_trailer_intro(repo_root: Path, body: str, fix_full: str, parent_full: str) -> str | None:
+    for m in TRAILER_LINE_RE.finditer(body):
+        tok = m.group(1).rstrip(".,;)")
+        if not tok or tok.startswith("-") or tok.startswith("#") or not HEX_SHA_RE.match(tok):
+            continue
+        cand_full = _git_rev_commit(repo_root, tok)
+        if cand_full is not None and cand_full != fix_full and _git_is_ancestor(repo_root, cand_full, parent_full):
+            return cand_full
+    return None
+
+
+def _split_command_argv(cmd: str) -> list[str]:
+    if not isinstance(cmd, str) or not cmd.strip():
+        raise ValueError("verify_test_cmd must be a non-empty command string")
+    if os.name == "nt":
+        # CommandLineToArgvW-compatible parser: preserves Windows backslashes while supporting mid-token and escaped quotes.
+        argv: list[str] = []
+        i = 0
+        n = len(cmd)
+        while i < n:
+            while i < n and cmd[i] in " \t\r\n":
+                i += 1
+            if i >= n:
+                break
+            buf: list[str] = []
+            in_quotes = False
+            while i < n:
+                ch = cmd[i]
+                if not in_quotes and ch in " \t\r\n":
+                    break
+                if ch == "\\":
+                    bs = 0
+                    while i < n and cmd[i] == "\\":
+                        bs += 1
+                        i += 1
+                    if i < n and cmd[i] == '"':
+                        buf.append("\\" * (bs // 2))
+                        if bs % 2 == 1:
+                            buf.append('"')
+                            i += 1
+                        elif in_quotes and i + 1 < n and cmd[i + 1] == '"':
+                            buf.append('"')
+                            i += 2
+                        else:
+                            in_quotes = not in_quotes
+                            i += 1
+                    else:
+                        buf.append("\\" * bs)
+                elif ch == '"':
+                    if in_quotes and i + 1 < n and cmd[i + 1] == '"':
+                        buf.append('"')
+                        i += 2
+                    else:
+                        in_quotes = not in_quotes
+                        i += 1
+                else:
+                    buf.append(ch)
+                    i += 1
+            if in_quotes:
+                raise ValueError("unterminated quote in verify_test_cmd")
+            argv.append("".join(buf))
+    else:
+        argv = shlex.split(cmd, posix=True)
+    if not argv or not argv[0]:
+        raise ValueError("verify_test_cmd must specify an executable")
+    return argv
+
+
+def _resolve_command_argv(argv: list[str], *, repo_root: Path | None = None) -> list[str]:
+    if not argv or not argv[0]:
+        raise ValueError("verify_test_cmd must specify an executable")
+    exe = argv[0]
+    has_sep = ("/" in exe) or ("\\" in exe)
+    resolved: str | None = None
+    if not has_sep or os.path.isabs(exe):
+        resolved = shutil.which(exe)
+        if resolved is None and os.name == "nt" and not has_sep and exe.lower() in ("sh", "sh.exe"):
+            git_exe = shutil.which("git")
+            candidates: list[Path] = []
+            if git_exe:
+                git_root = Path(git_exe).resolve().parent.parent
+                candidates.extend([git_root / "bin" / "sh.exe", git_root / "usr" / "bin" / "sh.exe"])
+            candidates.append(Path("C:/Program Files/Git/bin/sh.exe"))
+            for cand in candidates:
+                if cand.is_file():
+                    resolved = str(cand)
+                    break
+        if resolved is None and os.path.isfile(exe):
+            resolved = exe
+    else:
+        cwd_abs = os.path.abspath(str(Path.cwd()))
+        bases: list[Path] = []
+        if repo_root is not None:
+            bases.append(Path(os.path.abspath(str(repo_root))))
+        cwd_path = Path(cwd_abs)
+        if not bases or os.path.abspath(str(bases[0])) != cwd_abs:
+            bases.append(cwd_path)
+        for base in bases:
+            cand = os.path.abspath(os.path.join(str(base), exe))
+            found = shutil.which(cand)
+            if found is None and os.path.isfile(cand):
+                found = cand
+            if found is not None:
+                resolved = found
+                break
+    if resolved is not None:
+        # Use os.path.abspath (not Path.resolve) so virtualenv symlinks retain pyvenv.cfg.
+        return [os.path.abspath(resolved), *argv[1:]]
+    raise ValueError(f"verify_test_cmd executable not found: {exe}")
+
+
+def _argv_for_worktree(resolved_argv: list[str], raw_exe: str | None, wt_dir: Path) -> list[str]:
+    if not raw_exe or os.path.isabs(raw_exe) or ("/" not in raw_exe and "\\" not in raw_exe):
+        return resolved_argv
+    norm = raw_exe.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if _is_safe_rel_path(norm):
+        wt_cand = os.path.abspath(os.path.join(str(wt_dir), norm))
+        found = shutil.which(wt_cand)
+        if found is None and os.path.isfile(wt_cand):
+            found = wt_cand
+        if found is not None:
+            return [os.path.abspath(found), *resolved_argv[1:]]
+    return resolved_argv
+
+
+def _fix_test_file_changes(repo_root: Path, parent: str, full: str) -> list[tuple[str, str | None, str | None]]:
+    raw = _git_bytes("diff-tree", "--no-commit-id", "-r", "-M", "--name-status", "-z", parent, full, cwd=repo_root)
+    tokens = [t.decode("utf-8", errors="replace") for t in raw.split(b"\x00") if t]
+    changes: list[tuple[str, str | None, str | None]] = []
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx]
+        idx += 1
+        if status.startswith(("R", "C")):
+            if idx + 1 >= len(tokens):
+                break
+            old_p, new_p = tokens[idx], tokens[idx + 1]
+            idx += 2
+            if _is_test_file(old_p) or _is_test_file(new_p):
+                changes.append((status, old_p, new_p))
+        else:
+            if idx >= len(tokens):
+                break
+            p = tokens[idx]
+            idx += 1
+            if _is_test_file(p):
+                if status == "D":
+                    changes.append((status, p, None))
+                else:
+                    changes.append((status, None, p))
+    return changes
+
+
+def _chmod_and_retry(func, path: str) -> None:
+    try:
+        mode = stat.S_IRWXU if os.path.isdir(path) else (stat.S_IWRITE | stat.S_IREAD)
+        os.chmod(path, mode)
+    except OSError:
+        pass
+    func(path)
+
+
+def _cleanup_worktree(repo_root: Path, tmp_parent: Path, wt_dir: Path) -> None:
+    for attempt in range(3):
+        proc = subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt_dir)],
+            cwd=repo_root,
+            capture_output=True,
+        )
+        if proc.returncode == 0 or not wt_dir.exists():
+            break
+        if attempt < 2:
+            time.sleep(0.15)
+    for attempt in range(3):
+        if not tmp_parent.exists():
+            break
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(tmp_parent, onexc=lambda f, p, _e: _chmod_and_retry(f, p))
+            else:
+                shutil.rmtree(tmp_parent, onerror=lambda f, p, _e: _chmod_and_retry(f, p))
+            break
+        except OSError:
+            if attempt < 2:
+                time.sleep(0.15)
+    subprocess.run(["git", "worktree", "prune"], cwd=repo_root, capture_output=True)
+
+
+def _safe_worktree_leaf(wt_dir: Path, wt_resolved: Path, rel_path: str) -> Path:
+    if not _is_safe_rel_path(rel_path):
+        raise ValueError(f"unsafe relative test path in git diff: {rel_path}")
+    leaf = wt_dir / rel_path
+    if not leaf.parent.resolve().is_relative_to(wt_resolved):
+        raise ValueError(f"test path escapes worktree: {rel_path}")
+    return leaf
+
+
+def _verify_pair_with_worktree(
+    repo_root: Path,
+    parent_full: str,
+    fix_full: str,
+    resolved_argv: list[str],
+    *,
+    timeout: int,
+    raw_exe: str | None = None,
+) -> dict:
+    """Test fail-to-pass in an isolated worktree by overlaying <fix> test changes onto <fix>~1."""
+    tmp_parent = Path(tempfile.mkdtemp(prefix="eval-bench-wt-"))
+    wt_dir = tmp_parent / "wt"
+    overlaid: list[str] = []
+    try:
+        _git("worktree", "add", "--detach", "--quiet", str(wt_dir), parent_full, cwd=repo_root)
+        wt_resolved = wt_dir.resolve()
+        test_changes = _fix_test_file_changes(repo_root, parent_full, fix_full)
+
+        # Pass 1: unlink deleted and renamed-away paths before writing any overlaid files (swap-safe, symlink-safe).
+        for status, old_p, new_p in test_changes:
+            if old_p is None:
+                continue
+            if (status == "D" or (status.startswith("R") and old_p != new_p)) and _is_test_file(old_p):
+                old_target = _safe_worktree_leaf(wt_dir, wt_resolved, old_p)
+                if old_target.is_symlink() or old_target.exists():
+                    old_target.unlink()
+
+        # Pass 2: write added/modified/renamed test blobs and preserve 100755 executable bits & 120000 symlinks.
+        to_write: list[str] = []
+        seen_write: set[str] = set()
+        for _, _, new_p in test_changes:
+            if new_p is not None and _is_test_file(new_p) and new_p not in seen_write:
+                if not _is_safe_rel_path(new_p):
+                    raise ValueError(f"unsafe relative test path in git diff: {new_p}")
+                seen_write.add(new_p)
+                to_write.append(new_p)
+
+        exec_paths: set[str] = set()
+        symlink_paths: set[str] = set()
+        if to_write:
+            ls_raw = _git_bytes("ls-tree", "-z", fix_full, "--", *to_write, cwd=repo_root)
+            for rec in ls_raw.split(b"\x00"):
+                if not rec:
+                    continue
+                meta_b, _, path_b = rec.partition(b"\t")
+                mode_str = meta_b.split(b" ", 1)[0].decode("ascii", errors="ignore")
+                decoded_path = path_b.decode("utf-8", errors="replace")
+                if mode_str == "100755":
+                    exec_paths.add(decoded_path)
+                elif mode_str == "120000":
+                    symlink_paths.add(decoded_path)
+
+        for new_p in to_write:
+            new_target = _safe_worktree_leaf(wt_dir, wt_resolved, new_p)
+            new_target.parent.mkdir(parents=True, exist_ok=True)
+            if new_target.is_symlink() or (new_p in symlink_paths and new_target.is_file()):
+                new_target.unlink()
+            content = _git_bytes("show", f"{fix_full}:{new_p}", cwd=repo_root)
+            if new_p in symlink_paths:
+                try:
+                    os.symlink(content.decode("utf-8", errors="surrogateescape"), new_target)
+                except (OSError, NotImplementedError):
+                    new_target.write_bytes(content)
+            else:
+                new_target.write_bytes(content)
+                if new_p in exec_paths:
+                    try:
+                        os.chmod(new_target, new_target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                    except OSError:
+                        pass
+            overlaid.append(new_p)
+
+        pre_argv = _argv_for_worktree(resolved_argv, raw_exe, wt_dir)
+        pre_timeout = False
+        try:
+            pre_proc = subprocess.run(
+                pre_argv,
+                cwd=wt_dir,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+            pre_rc: int | None = pre_proc.returncode
+        except subprocess.TimeoutExpired:
+            pre_timeout = True
+            pre_rc = None
+
+        _git("reset", "--hard", "--quiet", cwd=wt_dir)
+        _git("clean", "-fdxq", cwd=wt_dir)
+        _git("checkout", "--detach", "--force", "--quiet", fix_full, cwd=wt_dir)
+
+        post_argv = _argv_for_worktree(resolved_argv, raw_exe, wt_dir)
+        post_timeout = False
+        try:
+            post_proc = subprocess.run(
+                post_argv,
+                cwd=wt_dir,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+            post_rc: int | None = post_proc.returncode
+        except subprocess.TimeoutExpired:
+            post_timeout = True
+            post_rc = None
+
+        if pre_timeout or post_timeout:
+            status_lbl = "timeout"
+        elif pre_rc != 0 and post_rc == 0:
+            status_lbl = "fail_to_pass"
+        elif pre_rc == 0 and post_rc == 0:
+            status_lbl = "pass_on_both"
+        else:
+            status_lbl = "fail_on_fix"
+
+        return {
+            "status": status_lbl,
+            "verified_fail_to_pass": status_lbl == "fail_to_pass",
+            "pre_fix_exit": pre_rc,
+            "post_fix_exit": post_rc,
+            "overlaid_test_files": sorted(set(overlaid)),
+        }
+    finally:
+        _cleanup_worktree(repo_root, tmp_parent, wt_dir)
+
+
 def _is_test_file(path: str) -> bool:
     norm = path.replace("\\", "/")
     name = Path(norm).name
@@ -104,10 +646,30 @@ def _parse_diff_path(raw: str, prefix: str) -> str | None:
     return cleaned
 
 
-def mine_history(repo: Path, *, ref: str = "HEAD", limit: int = 120) -> dict:
-    """Mine real (intro_commit -> later_fix_commit) pairs and untouched feat candidates."""
+def mine_history(
+    repo: Path,
+    *,
+    ref: str = "HEAD",
+    limit: int = 120,
+    match_mode: str = "conventional",
+    verify_test_cmd: str | None = None,
+    verify_limit: int = DEFAULT_VERIFY_LIMIT,
+    verify_timeout: int = DEFAULT_VERIFY_TIMEOUT,
+) -> dict:
+    """Mine real (intro_commit -> later_fix_commit) pairs and untouched feat candidates with SZZ hardening."""
     if type(limit) is not int or limit < 1:
         raise ValueError("limit must be a positive integer")
+    if match_mode not in ("conventional", "broad"):
+        raise ValueError("match_mode must be 'conventional' or 'broad'")
+    if type(verify_limit) is not int or verify_limit < 1:
+        raise ValueError("verify_limit must be a positive integer")
+    if type(verify_timeout) is not int or verify_timeout < 1:
+        raise ValueError("verify_timeout must be a positive integer")
+    raw_verify_argv: list[str] | None = None
+    raw_verify_exe: str | None = None
+    if verify_test_cmd is not None:
+        raw_verify_argv = _split_command_argv(verify_test_cmd)
+        raw_verify_exe = raw_verify_argv[0]
     if not isinstance(ref, str) or not ref.strip() or ref.startswith("-"):
         raise ValueError("ref must be a non-empty git revision not starting with '-'")
     if not repo.exists():
@@ -119,42 +681,63 @@ def mine_history(repo: Path, *, ref: str = "HEAD", limit: int = 120) -> dict:
     if not top:
         raise ValueError(f"not a git repository: {repo}")
     repo_root = Path(top)
+    resolved_verify_argv: list[str] | None = (
+        _resolve_command_argv(raw_verify_argv, repo_root=repo_root) if raw_verify_argv is not None else None
+    )
 
     raw = _git(
         "log", "--first-parent", "--no-merges", "-n", str(limit),
-        "--format=%h\t%H\t%s", ref, cwd=repo_root,
+        "--format=%h%x1f%H%x1f%s%x1f%B%x1e", ref, cwd=repo_root,
     )
-    commits = []
+    commits: list[tuple[str, str, str, str]] = []
     subjects: dict[str, str] = {}
     shorts: dict[str, str] = {}
-    for line in raw.splitlines():
-        if "\t" not in line:
+    for rec in raw.split("\x1e"):
+        rec = rec.lstrip("\r\n")
+        if "\x1f" not in rec:
             continue
-        short, full, subj = line.split("\t", 2)
-        if subj.startswith("chore(release):"):
+        parts = rec.split("\x1f", 3)
+        if len(parts) < 4:
             continue
-        commits.append((short, full, subj))
+        short, full, subj, body = parts
+        body = body.rstrip("\r\n")
+        if RELEASE_RE.match(subj):
+            continue
+        commits.append((short, full, subj, body))
         subjects[full] = subj
         shorts[full] = short
 
+    warnings: list[str] = []
+    ignore_revs_file = _resolve_ignore_revs_file(repo_root, warnings)
+    shallow_ignore_warned = False
+    abbrev_len = max((len(s) for s, _, _, _ in commits), default=7)
+
     pairs = []
     fixed_intros: set[str] = set()
-    for short, full, subj in commits:
-        if not FIX_RE.match(subj):
+    verified_attempted = 0
+    for short, full, subj, body in commits:
+        if not _is_fix_subject(subj, match_mode):
+            continue
+        parent_full = _git_rev_commit(repo_root, f"{full}~1")
+        if parent_full is None:
             continue
         diff = _git(
             "show", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
             "--unified=0", "--format=", full, cwd=repo_root,
         )
         in_header = False
+        in_hunk = False
         old_path: str | None = None
         new_path: str | None = None
         code_files: set[str] = set()
         test_files: set[str] = set()
+        all_files: set[str] = set()
         ranges: list[tuple[str, int, int]] = []
+        diff_lines = 0
         for line in diff.splitlines():
             if line.startswith("diff --git "):
                 in_header = True
+                in_hunk = False
                 old_path = None
                 new_path = None
                 continue
@@ -166,6 +749,7 @@ def mine_history(repo: Path, *, ref: str = "HEAD", limit: int = 120) -> dict:
                     new_path = _parse_diff_path(line[4:], "b/")
                     target_path = new_path or old_path
                     if target_path:
+                        all_files.add(target_path)
                         if _is_code_file(target_path):
                             code_files.add(target_path)
                         elif _is_test_file(target_path):
@@ -174,6 +758,7 @@ def mine_history(repo: Path, *, ref: str = "HEAD", limit: int = 120) -> dict:
                     continue
             if line.startswith("@@ "):
                 in_header = False
+                in_hunk = True
                 if old_path and _is_code_file(old_path):
                     match = HUNK_RE.match(line)
                     if match:
@@ -181,17 +766,47 @@ def mine_history(repo: Path, *, ref: str = "HEAD", limit: int = 120) -> dict:
                         old_count = int(match.group(2)) if match.group(2) is not None else 1
                         if old_count > 0:
                             ranges.append((old_path, old_start, old_start + old_count - 1))
-                        elif old_start > 0:
-                            ranges.append((old_path, old_start, old_start))
-        if not code_files or not ranges:
+                        else:
+                            resolved_range = _resolve_pure_addition_range(
+                                repo_root, parent_full, full, old_path, old_start, new_path=new_path
+                            )
+                            if resolved_range is not None:
+                                ranges.append((old_path, resolved_range[0], resolved_range[1]))
+            elif in_hunk and (line.startswith("+") or line.startswith("-")):
+                diff_lines += 1
+
+        trailer_intro = _extract_verified_trailer_intro(repo_root, body, full, parent_full)
+        merged_ranges = _merge_line_ranges(ranges) if ranges else []
+        if not code_files or (not merged_ranges and trailer_intro is None):
             continue
+
         blamed: Counter[str] = Counter()
-        parent = f"{full}~1"
-        for filepath, start, end in ranges:
+        zero_sha = "0" * 40
+        for filepath, start, end in merged_ranges:
+            blame_cmd = ["blame", "-w", "-M", "-C", "--porcelain"]
+            if ignore_revs_file is not None:
+                blame_cmd.extend(["--ignore-revs-file", str(ignore_revs_file)])
+            blame_cmd.extend(["-L", f"{start},{end}", parent_full, "--", filepath])
             try:
-                out = _git("blame", "--porcelain", "-L", f"{start},{end}", parent, "--", filepath, cwd=repo_root)
-            except subprocess.CalledProcessError:
-                continue
+                out = _git(*blame_cmd, cwd=repo_root)
+            except subprocess.CalledProcessError as exc:
+                if ignore_revs_file is not None and exc.returncode == 128:
+                    try:
+                        out = _git(
+                            "blame", "-w", "-M", "-C", "--porcelain",
+                            "-L", f"{start},{end}", parent_full, "--", filepath, cwd=repo_root,
+                        )
+                    except subprocess.CalledProcessError:
+                        continue
+                    ignore_revs_file = None
+                    if not shallow_ignore_warned:
+                        warnings.append(
+                            "git blame --ignore-revs-file exited 128 (likely missing ignored revision in shallow history); "
+                            "retrying blame without --ignore-revs-file."
+                        )
+                        shallow_ignore_warned = True
+                else:
+                    continue
             for bline in out.splitlines():
                 if bline.startswith("\t"):
                     continue
@@ -199,14 +814,24 @@ def mine_history(repo: Path, *, ref: str = "HEAD", limit: int = 120) -> dict:
                 if (
                     len(parts) >= 3
                     and len(parts[0]) == 40
+                    and parts[0] != zero_sha
+                    and parts[0] != full
                     and all(c in "0123456789abcdef" for c in parts[0])
                     and parts[1].isdigit()
                     and parts[2].isdigit()
                 ):
                     blamed[parts[0]] += 1
-        if not blamed:
+
+        if trailer_intro is not None:
+            intro_full = trailer_intro
+            attribution_source = "trailer"
+            blamed_lines = blamed.get(intro_full, 0)
+        elif blamed:
+            intro_full, blamed_lines = blamed.most_common(1)[0]
+            attribution_source = "blame"
+        else:
             continue
-        intro_full, blamed_lines = blamed.most_common(1)[0]
+
         if intro_full == full:
             continue
         fixed_intros.add(intro_full)
@@ -216,21 +841,45 @@ def mine_history(repo: Path, *, ref: str = "HEAD", limit: int = 120) -> dict:
                 intro_subj = _git("show", "-s", "--format=%s", intro_full, cwd=repo_root).strip()
             except subprocess.CalledProcessError:
                 intro_subj = ""
-        intro_short = shorts.get(intro_full, intro_full[:len(short)])
-        pairs.append({
+        intro_short = shorts.get(intro_full, intro_full[:abbrev_len])
+        total_blamed = sum(blamed.values())
+        top_blame_share = round(blamed_lines / total_blamed, 4) if total_blamed > 0 else 0.0
+
+        pair_entry = {
             "intro_sha": intro_short,
             "intro_subject": intro_subj,
             "fix_sha": short,
             "fix_subject": subj,
+            "attribution_source": attribution_source,
             "blamed_lines": blamed_lines,
+            "top_blame_share": top_blame_share,
+            "diff_lines": diff_lines,
+            "files_touched": len(all_files),
             "code_files": sorted(code_files),
             "test_files": sorted(test_files),
             "has_regression_test": bool(test_files),
-        })
+        }
+        if resolved_verify_argv is not None:
+            if verified_attempted < verify_limit:
+                verified_attempted += 1
+                pair_entry["verification"] = _verify_pair_with_worktree(
+                    repo_root,
+                    parent_full,
+                    full,
+                    resolved_verify_argv,
+                    timeout=verify_timeout,
+                    raw_exe=raw_verify_exe,
+                )
+            else:
+                pair_entry["verification"] = {
+                    "status": "skipped_limit",
+                    "verified_fail_to_pass": False,
+                }
+        pairs.append(pair_entry)
 
     clean_candidates = []
-    for short, full, subj in commits:
-        if FIX_RE.match(subj) or full in fixed_intros or not FEAT_RE.match(subj):
+    for short, full, subj, _body in commits:
+        if _is_fix_subject(subj, match_mode) or full in fixed_intros or not FEAT_RE.match(subj):
             continue
         files = _git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", full, cwd=repo_root).splitlines()
         code_f = [f for f in files if _is_code_file(f)]
@@ -246,7 +895,10 @@ def mine_history(repo: Path, *, ref: str = "HEAD", limit: int = 120) -> dict:
 
     return {
         "schema_version": 1,
+        "match_mode": match_mode,
         "scanned_commits": len(commits),
+        "ignore_revs_file": ignore_revs_file.name if ignore_revs_file is not None else None,
+        "warnings": warnings,
         "pairs": pairs,
         "clean_candidates": clean_candidates,
     }
@@ -3755,6 +4407,10 @@ def _parser() -> argparse.ArgumentParser:
     mine.add_argument("--repo", type=Path, default=Path("."))
     mine.add_argument("--ref", default="HEAD")
     mine.add_argument("--limit", type=int, default=120)
+    mine.add_argument("--match-mode", choices=("conventional", "broad"), default="conventional")
+    mine.add_argument("--verify-test-cmd", default=None, help="Optional test command to verify fail-to-pass across fix~1 and fix in isolated worktrees")
+    mine.add_argument("--verify-limit", type=int, default=DEFAULT_VERIFY_LIMIT)
+    mine.add_argument("--verify-timeout", type=int, default=DEFAULT_VERIFY_TIMEOUT)
 
     gate = sub.add_parser("sanity-gate", help="Validate benchmark suite balance, dummies, ceiling saturation, and item difficulty")
     gate.add_argument("--suite", type=Path, required=True)
@@ -3860,8 +4516,19 @@ def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command == "mine-history":
-            out = mine_history(args.repo, ref=args.ref, limit=args.limit)
-            code = 0 if out["pairs"] else 1
+            out = mine_history(
+                args.repo,
+                ref=args.ref,
+                limit=args.limit,
+                match_mode=args.match_mode,
+                verify_test_cmd=args.verify_test_cmd,
+                verify_limit=args.verify_limit,
+                verify_timeout=args.verify_timeout,
+            )
+            if args.verify_test_cmd is not None:
+                code = 0 if any((p.get("verification") or {}).get("verified_fail_to_pass") for p in out["pairs"]) else 1
+            else:
+                code = 0 if out["pairs"] else 1
         elif args.command == "sanity-gate":
             suite = json.loads(args.suite.read_text(encoding="utf-8-sig"))
             pilot_res = (
