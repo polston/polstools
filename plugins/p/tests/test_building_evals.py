@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -1698,6 +1699,576 @@ class BuildingEvalsTests(unittest.TestCase):
         empty_ep = self.bench.anytime_e_process([])
         self.assertIn("first_stop_decision", empty_ep)
         self.assertIsNone(empty_ep["first_stop_decision"])
+
+    def test_adaptive_e_process_cs_calibration_and_cli_flags(self):
+        import random as _rnd
+
+        for strategy, method_name in (
+            ("mixture", "mixture_betting_e_process"),
+            ("agrapa", "agrapa_betting_e_process"),
+            ("hedged_capital", "hedged_capital_e_process"),
+        ):
+            ep_pos = self.bench.anytime_e_process([0.5] * 25, betting=strategy)
+            ep_neg = self.bench.anytime_e_process([-0.5] * 25, betting=strategy)
+            self.assertEqual(method_name, ep_pos["method"])
+            self.assertEqual(strategy, ep_pos["betting"])
+            self.assertEqual("stop_supported", ep_pos["stop_decision"])
+            self.assertEqual("stop_regression", ep_neg["stop_decision"])
+            cs_pos = ep_pos["confidence_sequence"]
+            cs_neg = ep_neg["confidence_sequence"]
+            self.assertIsNotNone(cs_pos)
+            self.assertGreater(cs_pos["lower"], 0.0)
+            self.assertLessEqual(cs_pos["lower"], 0.5)
+            self.assertGreaterEqual(cs_pos["upper"], 0.5)
+            # Exact sign-flip symmetry around 0
+            self.assertAlmostEqual(-cs_pos["upper"], cs_neg["lower"], places=4)
+            self.assertAlmostEqual(-cs_pos["lower"], cs_neg["upper"], places=4)
+
+            # Prefix monotonicity: CS_t is a subset of CS_s for t > s
+            ep_10 = self.bench.anytime_e_process([0.5, 0.2, 0.6, 0.4, 0.5, 0.3, 0.7, 0.4, 0.5, 0.6], betting=strategy)
+            ep_25 = self.bench.anytime_e_process([0.5, 0.2, 0.6, 0.4, 0.5, 0.3, 0.7, 0.4, 0.5, 0.6] + [0.5] * 15, betting=strategy)
+            self.assertGreaterEqual(ep_25["confidence_sequence"]["lower"], ep_10["confidence_sequence"]["lower"] - 1e-4)
+            self.assertLessEqual(ep_25["confidence_sequence"]["upper"], ep_10["confidence_sequence"]["upper"] + 1e-4)
+
+            # Empty input CS spans [-1, 1]
+            empty_cs = self.bench.anytime_e_process([], betting=strategy)["confidence_sequence"]
+            self.assertEqual({"lower": -1.0, "upper": 1.0, "empty": False, "alpha": 0.05, "betting": strategy}, empty_cs)
+
+            # Contradictory regime-shift sequence yielding empty CS intersection reports lower/upper=None, empty=True
+            rep_spec = importlib.util.spec_from_file_location("eval_report", SCRIPT_PATH.parent / "eval_report.py")
+            eval_report = importlib.util.module_from_spec(rep_spec)
+            rep_spec.loader.exec_module(eval_report)
+            regime_ep = self.bench.anytime_e_process([1.0] * 25 + [-1.0] * 80, betting=strategy)
+            rcs = regime_ep["confidence_sequence"]
+            self.assertTrue(rcs["empty"])
+            self.assertIsNone(rcs["lower"])
+            self.assertIsNone(rcs["upper"])
+            self.assertIn("CS: empty (regime shift)", eval_report._render_e_process_svg(regime_ep))
+
+            # Fractional alpha levels preserve precision (e.g., alpha=0.025 -> 97.5% CS, not 98%)
+            frac_ep = self.bench.anytime_e_process([0.5] * 20, alpha=0.025, betting=strategy)
+            self.assertIn("97.5% CS", eval_report._render_e_process_svg(frac_ep))
+
+            # Finite-sample Ville calibration under null streams
+            rng = _rnd.Random(101)
+            false_stops = 0
+            cs_misses = 0
+            trials = 200
+            for _ in range(trials):
+                stream = [1.0 if rng.getrandbits(1) else -1.0 for _ in range(30)]
+                res = self.bench.anytime_e_process(stream, betting=strategy)
+                if res["stop_decision"] != "continue":
+                    false_stops += 1
+                cs = res["confidence_sequence"]
+                if cs.get("empty") or not (cs["lower"] <= 0.0 <= cs["upper"]):
+                    cs_misses += 1
+            self.assertLessEqual(false_stops / trials, 0.075)
+            self.assertLessEqual(cs_misses / trials, 0.075)
+
+        with self.assertRaises(ValueError):
+            self.bench.anytime_e_process([0.1, 0.2], betting="unknown")
+
+        # Off-grid narrow CS (< 0.02 wide) rejected at every coarse grid point is still recovered by refinement
+        lams_ref = [float(lam) for lam in self.bench.DEFAULT_E_LAMBDAS]
+        log_thresh_05 = math.log(1.0 / 0.05)
+        for strat, narrow_stream in (
+            ("agrapa", [0.4] * 16 + [0.02] * 200),
+            ("hedged_capital", [0.02] * 200 + [-0.7] * 16),
+            ("mixture", [0.02] * 200 + [0.7] * 24),
+        ):
+            xs_n = [0.5 * (d + 1.0) for d in narrow_stream]
+            x_bar_n = sum(xs_n) / len(xs_n)
+            x_clamped_n = max(1e-4, min(1.0 - 1e-4, x_bar_n))
+            coarse_grid = sorted({1e-4, 1.0 - 1e-4, x_clamped_n, *(i / 50.0 for i in range(1, 50))})
+            mu_h, sig2_h = [], []
+            sx = sx2 = 0.0
+            for k, x in enumerate(xs_n):
+                mh = (0.5 + sx) / (1.0 + k)
+                ss = max(0.0, sx2 - 2.0 * mh * sx + k * mh * mh)
+                mu_h.append(mh)
+                sig2_h.append(max(1e-6, (0.25 + ss) / (1.0 + k)))
+                sx += x
+                sx2 += x * x
+            self.assertTrue(
+                all(
+                    self.bench._cs_point_rejected(
+                        xs_n,
+                        mu_h,
+                        sig2_h,
+                        m,
+                        betting=strat,
+                        clean_lams=lams_ref,
+                        alpha=0.05,
+                        log_thresh=log_thresh_05,
+                    )
+                    for m in coarse_grid
+                )
+            )
+            ep_ref = self.bench.anytime_e_process(narrow_stream, betting=strat, compute_cs=True)
+            cs_ref = ep_ref["confidence_sequence"]
+            self.assertFalse(cs_ref["empty"])
+            self.assertLess(cs_ref["lower"], cs_ref["upper"])
+            mid_m = 0.5 * (0.5 * (cs_ref["lower"] + 1.0) + 0.5 * (cs_ref["upper"] + 1.0))
+            self.assertFalse(
+                self.bench._cs_point_rejected(
+                    xs_n,
+                    mu_h,
+                    sig2_h,
+                    mid_m,
+                    betting=strat,
+                    clean_lams=lams_ref,
+                    alpha=0.05,
+                    log_thresh=log_thresh_05,
+                )
+            )
+
+        # CLI --betting support across score-ab, sequential-check, and report
+        payload = {
+            "defects": [
+                {"case": f"d{i}", "defect": "o", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 5, "arm_b_trials": 6}
+                for i in range(6)
+            ] + [
+                {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 5, "arm_b_trials": 6}
+                for i in range(8)
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            res_p = tdir / "res.json"
+            html_p = tdir / "rep.html"
+            res_p.write_text(json.dumps(payload), encoding="utf-8")
+            r_sc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "score-ab", "--results", str(res_p), "--betting", "agrapa"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_sc.returncode, r_sc.stderr)
+            sc_out = json.loads(r_sc.stdout)
+            self.assertEqual("agrapa", sc_out["splits"]["all"]["e_process"]["betting"])
+
+            r_seq = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "sequential-check", "--results", str(res_p), "--betting", "hedged_capital"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_seq.returncode, r_seq.stderr)
+            self.assertEqual("hedged_capital", json.loads(r_seq.stdout)["e_process"]["betting"])
+
+            r_rep = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "report", "--results", str(res_p), "--betting", "agrapa", "--out", str(html_p)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_rep.returncode, r_rep.stderr)
+            html_txt = html_p.read_text(encoding="utf-8")
+            self.assertIn("Betting: agrapa", html_txt)
+            self.assertIn("CS [", html_txt)
+
+    def test_multiple_testing_bh_ebh_and_sign_symmetric_e_value(self):
+        # Empty and monotone step-up BH & Wang-Ramdas e-BH checks
+        self.assertEqual(0, self.bench.benjamini_hochberg({})["m"])
+        self.assertEqual(0, self.bench.e_benjamini_hochberg({})["m"])
+
+        bh = self.bench.benjamini_hochberg({"m1": 0.004, "m2": 0.03, "m3": 0.04, "m4": 0.8}, alpha=0.05)
+        # m1 adj = min(..., 0.004*4=0.016), m2 adj = min(..., 0.03*4/2=0.06, 0.04*4/3=0.053333) > 0.05 -> only m1 rejected
+        self.assertEqual(["m1"], bh["rejected"])
+        self.assertAlmostEqual(0.053333, bh["adjusted_p"]["m2"], places=5)
+
+        ebh = self.bench.e_benjamini_hochberg({"m1": 90.0, "m2": 30.0, "m3": 1.0, "m4": 0.5}, alpha=0.05)
+        # thresholds m/(alpha*k): k=1 -> 80 (90>=80 ok), k=2 -> 40 (30<40) -> only m1 rejected
+        self.assertEqual(["m1"], ebh["rejected"])
+        self.assertEqual(1, ebh["k_rejected"])
+
+        # Exact positive unit-scale invariance of sign_symmetric_e_value
+        base = [1200.0, -50.0, 900.0, 1500.0, 800.0, 1100.0, 600.0, 700.0, 400.0, 1000.0]
+        e1 = self.bench.sign_symmetric_e_value(base)
+        e2 = self.bench.sign_symmetric_e_value([x * 1e-5 for x in base])
+        e3 = self.bench.sign_symmetric_e_value([x * 1000.0 for x in base])
+        self.assertEqual(e1["e_pos"], e2["e_pos"])
+        self.assertEqual(e1["e_two_sided"], e3["e_two_sided"])
+        self.assertEqual(1.0, self.bench.sign_symmetric_e_value([])["e_two_sided"])
+
+        # score_ab attaches multiple_testing and warns when BH suppresses a nominal p < 0.05
+        # 5 cases positive (+0.2, 2/32 = 0.0625 >= 0.05) vs 6 cases -> let's give recall 6/6 (+0.3333 -> sf p=0.03125 < 0.05),
+        # while fp and cost tie (p=1.0), so across m=3 families BH adjusts 0.03125 * 3 = 0.09375 > 0.05!
+        bh_supp = {
+            "defects": [
+                {
+                    "case": f"{sp}{i}",
+                    "defect": "d1",
+                    "split": sp,
+                    "arm_a_hits": 2,
+                    "arm_a_trials": 6,
+                    "arm_b_hits": 4,
+                    "arm_b_trials": 6,
+                    "arm_a_fp": 0,
+                    "arm_b_fp": 0,
+                    "arm_a_cost": 100,
+                    "arm_b_cost": 100,
+                }
+                for sp in ("dev", "heldout")
+                for i in range(3)
+            ]
+        }
+        sc_bh = self.bench.score_ab(bh_supp, min_replicates=6)
+        mt = sc_bh["multiple_testing"]
+        self.assertEqual(3, mt["bh"]["m"])
+        self.assertLess(mt["p_values"]["recall"], 0.05)
+        self.assertEqual([], mt["bh"]["rejected"])
+        self.assertTrue(any("Benjamini-Hochberg FDR" in w for w in sc_bh["presumption_warnings"]))
+
+        # Outlier-resistant scaled cost e-value stays strong even with one massive baseline cost case
+        cost_outlier_res = {
+            "defects": [
+                {"case": "big", "defect": "o", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_cost": 100000, "arm_b_cost": 90000},
+            ] + [
+                {"case": f"{sp}{i}", "defect": "o", "split": sp, "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_cost": 200, "arm_b_cost": 100}
+                for sp, cnt in (("dev", 7), ("heldout", 8))
+                for i in range(cnt)
+            ],
+            "cost": {"metric": "tokens", "unit": "tokens/case"},
+        }
+        sc_co = self.bench.score_ab(cost_outlier_res, min_replicates=6)
+        self.assertGreater(sc_co["multiple_testing"]["e_values"]["cost"], 20.0)
+
+    def test_reliability_pass_pow_k_weights_f_beta_and_item_diagnostics(self):
+        self.assertAlmostEqual(4 / 6, self.bench.compute_pass_pow_k(4, 6, 1))
+        self.assertAlmostEqual(4 / 20, self.bench.compute_pass_pow_k(4, 6, 3))
+        self.assertAlmostEqual(14 / 15, self.bench.compute_pass_at_k(4, 6, 2))
+        self.assertAlmostEqual(1.0, self.bench.compute_pass_at_k(4, 6, 3))
+        self.assertIsNone(self.bench.compute_pass_pow_k(4, 6, 7))
+        self.assertIsNone(self.bench.compute_pass_at_k(4, 6, 7))
+        with self.assertRaises(ValueError):
+            self.bench.compute_pass_pow_k(7, 6, 2)
+
+        # Full-suite FP data unavailable -> precision & F_beta must be None
+        no_fp_res = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 6, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6, "severity": "critical"},
+                {"case": "c2", "defect": "d1", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 0, "arm_b_trials": 6, "severity": "suggestion"},
+                {"case": "h1", "defect": "d1", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6, "severity": "critical"},
+                {"case": "h2", "defect": "d1", "split": "heldout", "arm_a_hits": 6, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6, "weight": 2.0},
+                {"case": "h3", "defect": "d1", "split": "heldout", "arm_a_hits": 3, "arm_a_trials": 6, "arm_b_hits": 3, "arm_b_trials": 6},
+            ]
+        }
+        sc_nofp = self.bench.score_ab(no_fp_res, min_replicates=6)
+        self.assertIsNone(sc_nofp["precision"]["arm_a_precision"])
+        self.assertIsNone(sc_nofp["precision"]["arm_b_f_beta"])
+        self.assertEqual([1, 2, 3, 4, 6], sc_nofp["splits"]["all"]["reliability"]["k_values"])
+        diag_sum = sc_nofp["item_diagnostics"]["summary"]
+        self.assertEqual(1, diag_sum["ceiling_item"])
+        self.assertEqual(1, diag_sum["floor_item"])
+        self.assertEqual(1, diag_sum["discriminating_improved"])
+        self.assertEqual(1, diag_sum["discriminating_regressed"])
+        self.assertEqual(1, diag_sum["noisy_tie"])
+
+        # Complete FP data with critical weighting & F_2 vs F_0.5 behavior
+        fp_res = json.loads(json.dumps(no_fp_res))
+        for row in fp_res["defects"]:
+            row["arm_a_fp"] = 3
+            row["arm_b_fp"] = 0
+        sc_f2 = self.bench.score_ab(fp_res, min_replicates=6, f_beta=2.0)
+        sc_f05 = self.bench.score_ab(fp_res, min_replicates=6, f_beta=0.5)
+        self.assertIsNotNone(sc_f2["precision"]["arm_a_precision"])
+        self.assertEqual(1.0, sc_f2["precision"]["arm_b_precision"])
+        # Because Arm B has higher precision (1.0) than recall (~0.55), F_0.5 > F_2
+        self.assertGreater(sc_f05["precision"]["arm_b_f_beta"], sc_f2["precision"]["arm_b_f_beta"])
+
+        # Zero recall -> P = 0.0 and F_beta = 0.0 cleanly (no zero division)
+        zero_tp_fp = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 0, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 2},
+                {"case": "h1", "defect": "d1", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 0, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 2},
+            ]
+        }
+        sc_z = self.bench.score_ab(zero_tp_fp, min_replicates=6)
+        self.assertEqual(0.0, sc_z["precision"]["arm_a_precision"])
+        self.assertEqual(0.0, sc_z["precision"]["arm_a_f_beta"])
+
+        # Precision equals true TP/(TP+FP) across clean_cases scaling and multi-defect cases
+        prec_10_10 = {
+            "defects": [
+                {
+                    "case": f"p{i}",
+                    "defect": "d1",
+                    "split": "dev" if i < 3 else "heldout",
+                    "arm_a_hits": 3,
+                    "arm_a_trials": 6,
+                    "arm_b_hits": 4,
+                    "arm_b_trials": 6,
+                    "arm_a_fp": 1 if i < 5 else 2,
+                    "arm_b_fp": 0,
+                }
+                for i in range(10)
+            ],
+            "clean_cases": [
+                {
+                    "case": f"c{i}",
+                    "split": "dev" if i < 3 else "heldout",
+                    "arm_a_ok": 4 if i < 5 else 5,
+                    "arm_a_trials": 6,
+                    "arm_b_ok": 6,
+                    "arm_b_trials": 6,
+                    "arm_a_fp": 2 if i < 5 else 1,
+                    "arm_b_fp": 0,
+                }
+                for i in range(10)
+            ],
+        }
+        sc_p10 = self.bench.score_ab(prec_10_10, min_replicates=6)
+        # Arm A: 30 TPs, 15 + 15 = 30 FPs -> TP/(TP+FP) = 0.5, recall = 0.5 -> F_1 = 0.5
+        self.assertEqual(0.5, sc_p10["precision"]["arm_a_precision"])
+        self.assertEqual(0.5, sc_p10["precision"]["arm_a_f_beta"])
+        prec_10_30 = {
+            "defects": prec_10_10["defects"],
+            "clean_cases": [
+                {
+                    "case": f"c{k}_{c['case']}",
+                    "split": c["split"],
+                    "arm_a_ok": c["arm_a_ok"],
+                    "arm_a_trials": c["arm_a_trials"],
+                    "arm_b_ok": c["arm_b_ok"],
+                    "arm_b_trials": c["arm_b_trials"],
+                    "arm_a_fp": c["arm_a_fp"],
+                    "arm_b_fp": c["arm_b_fp"],
+                }
+                for k in range(3)
+                for c in prec_10_10["clean_cases"]
+            ],
+        }
+        sc_p30 = self.bench.score_ab(prec_10_30, min_replicates=6)
+        # Adding clean negatives with same FP rate gives 30 TPs vs 60 FPs -> P = 1/3, R = 1/2 -> F_1 = 0.4
+        self.assertEqual(0.3333, sc_p30["precision"]["arm_a_precision"])
+        self.assertEqual(0.4, sc_p30["precision"]["arm_a_f_beta"])
+
+        multi_def_prec = {
+            "defects": [
+                {"case": "m1", "defect": "k1", "split": "dev", "arm_a_hits": 6, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6, "arm_a_fp": 12, "arm_b_fp": 0},
+                {"case": "m1", "defect": "k2", "split": "dev", "arm_a_hits": 6, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6},
+                {"case": "m2", "defect": "k1", "split": "heldout", "arm_a_hits": 6, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6, "arm_a_fp": 12, "arm_b_fp": 0},
+                {"case": "m2", "defect": "k2", "split": "heldout", "arm_a_hits": 6, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6},
+            ]
+        }
+        sc_mdp = self.bench.score_ab(multi_def_prec, min_replicates=6)
+        # 24 TPs vs 24 FPs over 12 agent runs -> P = 0.5
+        self.assertEqual(0.5, sc_mdp["precision"]["arm_a_precision"])
+
+        # HTML report includes 4f/4g panels and --f-beta CLI works
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            rp = tdir / "res.json"
+            hp = tdir / "rep.html"
+            rp.write_text(json.dumps(fp_res), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "report", "--results", str(rp), "--f-beta", "2.0", "--out", str(hp)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            html_txt = hp.read_text(encoding="utf-8")
+            self.assertIn("Multi-Metric FDR (BH / e-BH)", html_txt)
+            self.assertIn("Item Difficulty, Jitter", html_txt)
+            self.assertIn("Precision (TP/(TP+FP)):", html_txt)
+            self.assertIn("pass^k", html_txt)
+
+    def test_audit_sample_sanity_gate_hard_items_and_calibrate_grader(self):
+        # 1. Stratified audit_sample: deterministic by seed, covers regression/clean_failed/heldout first
+        res_sample = {
+            "defects": [
+                {"case": f"d{i}", "defect": "k", "split": "dev", "lang": ".py", "arm_a_hits": 3, "arm_a_trials": 6, "arm_b_hits": 5, "arm_b_trials": 6}
+                for i in range(4)
+            ] + [
+                {"case": "h_reg", "defect": "k", "split": "heldout", "lang": ".go", "arm_a_hits": 5, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6},
+                {"case": "h_zero", "defect": "k", "split": "heldout", "lang": ".rs", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 0, "arm_b_trials": 6},
+            ],
+            "clean_cases": [
+                {"case": "cn_fail", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 4, "arm_b_trials": 6},
+                {"case": "cn_ok", "split": "dev", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+            ],
+        }
+        s1 = self.bench.audit_sample(res_sample, sample_size=4, seed=7)
+        s2 = self.bench.audit_sample(res_sample, sample_size=4, seed=7)
+        self.assertEqual(s1, s2)
+        self.assertEqual(4, s1["selected_count"])
+        picked_cases = {item["case"] for item in s1["selected"]}
+        self.assertIn("h_reg", picked_cases)
+        self.assertIn("cn_fail", picked_cases)
+
+        # 2. sanity-gate separates legitimate hard_items (weak=0/N with context_sufficient=True & strong>0) from impossible floor items
+        hard_suite = {
+            "cases": [
+                {"id": "d_hard", "split": "dev", "expected_verdict": "has-issues", "oracle_defects": ["k"], "context_sufficient": True, "weak_hits": 0, "weak_trials": 6, "strong_hits": 4, "strong_trials": 6},
+                {"id": "h1", "split": "heldout", "expected_verdict": "has-issues", "oracle_defects": ["k"], "context_sufficient": True, "weak_hits": 1, "weak_trials": 6, "strong_hits": 5, "strong_trials": 6},
+                {"id": "h2", "split": "heldout", "expected_verdict": "has-issues", "oracle_defects": ["k"], "context_sufficient": True, "weak_hits": 1, "weak_trials": 6, "strong_hits": 5, "strong_trials": 6},
+                {"id": "c1", "split": "dev", "expected_verdict": "good", "oracle_defects": []},
+                {"id": "c2", "split": "heldout", "expected_verdict": "good", "oracle_defects": []},
+            ]
+        }
+        gate_hard = self.bench.run_sanity_gate(hard_suite)
+        self.assertTrue(gate_hard["passed"])
+        self.assertTrue(gate_hard["checks"]["no_impossible_floor_items"])
+        self.assertTrue(gate_hard["checks"]["not_ceiling_saturated"])
+        self.assertIn("weak_recall", gate_hard["baselines"])
+        self.assertEqual(["d_hard"], [x["id"] for x in gate_hard["item_difficulty"]["hard_items"]])
+        self.assertEqual([], gate_hard["item_difficulty"]["impossible_floor_items"])
+        self.assertEqual(
+            {"annotated_positive_cases": 3, "total_positive_cases": 3, "complete": True},
+            gate_hard["item_difficulty"]["weak_baseline_coverage"],
+        )
+
+        # Partial weak_hits coverage across positive cases must NOT auto-derive weak_recall or check ceiling saturation
+        partial_suite = {
+            "cases": [
+                {"id": "p0", "split": "dev", "expected_verdict": "has-issues", "oracle_defects": ["k"], "weak_hits": 0, "weak_trials": 6},
+                {"id": "p1", "split": "dev", "expected_verdict": "has-issues", "oracle_defects": ["k"]},
+                {"id": "p2", "split": "heldout", "expected_verdict": "has-issues", "oracle_defects": ["k"]},
+                {"id": "p3", "split": "heldout", "expected_verdict": "has-issues", "oracle_defects": ["k"]},
+                {"id": "p4", "split": "heldout", "expected_verdict": "has-issues", "oracle_defects": ["k"]},
+                {"id": "c1", "split": "dev", "expected_verdict": "good", "oracle_defects": []},
+                {"id": "c2", "split": "heldout", "expected_verdict": "good", "oracle_defects": []},
+            ]
+        }
+        gate_partial = self.bench.run_sanity_gate(partial_suite)
+        self.assertNotIn("weak_recall", gate_partial["baselines"])
+        self.assertNotIn("not_ceiling_saturated", gate_partial["checks"])
+        self.assertEqual(
+            {"annotated_positive_cases": 1, "total_positive_cases": 5, "complete": False},
+            gate_partial["item_difficulty"]["weak_baseline_coverage"],
+        )
+
+        impossible_suite = json.loads(json.dumps(hard_suite))
+        impossible_suite["cases"][0]["strong_hits"] = 0
+        gate_imp = self.bench.run_sanity_gate(impossible_suite)
+        self.assertFalse(gate_imp["passed"])
+        self.assertFalse(gate_imp["checks"]["no_impossible_floor_items"])
+        self.assertEqual(["d_hard"], [x["id"] for x in gate_imp["item_difficulty"]["impossible_floor_items"]])
+
+        # 3. calibrate_grader: Rogan-Gladen + PPI++ variance reduction + Youden J <= 0 guard
+        cal_good = {
+            "calibration": (
+                [{"human": 1, "grader": 1}] * 18
+                + [{"human": 1, "grader": 0}] * 2
+                + [{"human": 0, "grader": 1}] * 2
+                + [{"human": 0, "grader": 0}] * 18
+            ),
+            "unlabeled_grader": ([1] * 90) + ([0] * 110),
+        }
+        cal_out = self.bench.calibrate_grader(cal_good, alpha=0.05)
+        self.assertEqual("ok", cal_out["rogan_gladen"]["status"])
+        self.assertAlmostEqual(0.8, cal_out["rogan_gladen"]["youden_j"], places=4)
+        self.assertAlmostEqual((0.45 + 0.9 - 1.0) / 0.8, cal_out["rogan_gladen"]["adjusted_prevalence"], places=4)
+        self.assertEqual("ok", cal_out["ppi_pp"]["status"])
+        self.assertGreater(cal_out["ppi_pp"]["variance_reduction_pct"], 40.0)
+
+        cal_bad_j = {
+            "calibration": [
+                {"human": 1, "grader": 0},
+                {"human": 1, "grader": 0},
+                {"human": 0, "grader": 1},
+                {"human": 0, "grader": 1},
+            ],
+            "observed_positive": 50,
+            "observed_total": 100,
+        }
+        bad_out = self.bench.calibrate_grader(cal_bad_j)
+        self.assertEqual("uninformative_grader", bad_out["rogan_gladen"]["status"])
+        self.assertIsNone(bad_out["rogan_gladen"]["adjusted_prevalence"])
+        one_unlab = self.bench.calibrate_grader({
+            "calibration": cal_good["calibration"],
+            "unlabeled_grader": [1],
+        })
+        self.assertEqual("insufficient_calibration", one_unlab["ppi_pp"]["status"])
+        single_cls = {
+            "calibration": [
+                {"human": 0, "grader": 0.1},
+                {"human": 0, "grader": 0.8},
+                {"human": 0, "grader": 0.3},
+            ],
+            "unlabeled_grader": [0.9, 0.8, 0.2, 0.7],
+        }
+        single_out = self.bench.calibrate_grader(single_cls)
+        self.assertEqual("insufficient_calibration", single_out["rogan_gladen"]["status"])
+        self.assertEqual("insufficient_calibration", single_out["ppi_pp"]["status"])
+
+        # A 2-trial multi-defect pilot (2 defects x 0/2) must NOT trip the >=4 distinct-trial impossible_floor check
+        multi_def_two_trials = {
+            "defects": [
+                {"case": "d_hard", "defect": "k1", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 2, "arm_b_hits": 0, "arm_b_trials": 2},
+                {"case": "d_hard", "defect": "k2", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 2, "arm_b_hits": 0, "arm_b_trials": 2},
+                {"case": "h1", "defect": "k1", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 2, "arm_b_hits": 2, "arm_b_trials": 2},
+            ]
+        }
+        gate_two = self.bench.run_sanity_gate(
+            {
+                "cases": [
+                    {"id": "d_hard", "split": "dev", "expected_verdict": "has-issues", "oracle_defects": ["k1", "k2"]},
+                    {"id": "h1", "split": "heldout", "expected_verdict": "has-issues", "oracle_defects": ["k1"]},
+                    {"id": "c1", "split": "heldout", "expected_verdict": "good", "oracle_defects": []},
+                    {"id": "c2", "split": "dev", "expected_verdict": "good", "oracle_defects": []},
+                ]
+            },
+            pilot_results=multi_def_two_trials,
+        )
+        self.assertTrue(gate_two["checks"]["no_impossible_floor_items"])
+        self.assertEqual([], gate_two["item_difficulty"]["impossible_floor_items"])
+
+        # Mismatched pilot case IDs raise ValueError instead of silently passing, while whitespace-padded suite IDs strip cleanly
+        with self.assertRaises(ValueError):
+            self.bench.run_sanity_gate(
+                {
+                    "cases": [
+                        {"id": "other_1", "split": "dev", "expected_verdict": "has-issues", "oracle_defects": ["k"]},
+                        {"id": "other_2", "split": "heldout", "expected_verdict": "has-issues", "oracle_defects": ["k"]},
+                        {"id": "c1", "split": "dev", "expected_verdict": "good", "oracle_defects": []},
+                        {"id": "c2", "split": "heldout", "expected_verdict": "good", "oracle_defects": []},
+                    ]
+                },
+                pilot_results=multi_def_two_trials,
+            )
+        ws_gate = self.bench.run_sanity_gate(
+            {
+                "cases": [
+                    {"id": " d_hard ", "split": "dev", "expected_verdict": "has-issues", "oracle_defects": ["k1", "k2"]},
+                    {"id": " h1 ", "split": "heldout", "expected_verdict": "has-issues", "oracle_defects": ["k1"]},
+                    {"id": "c1", "split": "heldout", "expected_verdict": "good", "oracle_defects": []},
+                    {"id": "c2", "split": "dev", "expected_verdict": "good", "oracle_defects": []},
+                ]
+            },
+            pilot_results=multi_def_two_trials,
+        )
+        self.assertEqual(["d_hard"], [x["id"] for x in ws_gate["item_difficulty"]["hard_items"]])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            cal_p = tdir / "cal.json"
+            samp_p = tdir / "res.json"
+            cal_p.write_text(json.dumps(cal_good), encoding="utf-8")
+            samp_p.write_text(json.dumps(res_sample), encoding="utf-8")
+            r_cal = subprocess.run([sys.executable, "-B", str(SCRIPT_PATH), "calibrate-grader", "--input", str(cal_p)], capture_output=True, text=True)
+            self.assertEqual(0, r_cal.returncode, r_cal.stderr)
+            single_cal_p = tdir / "single_cls.json"
+            single_cal_p.write_text(json.dumps(single_cls), encoding="utf-8")
+            r_cal_bad = subprocess.run([sys.executable, "-B", str(SCRIPT_PATH), "calibrate-grader", "--input", str(single_cal_p)], capture_output=True, text=True)
+            self.assertEqual(1, r_cal_bad.returncode, r_cal_bad.stderr)
+            self.assertEqual("insufficient_calibration", json.loads(r_cal_bad.stdout)["ppi_pp"]["status"])
+            r_aud = subprocess.run([sys.executable, "-B", str(SCRIPT_PATH), "audit-sample", "--results", str(samp_p), "--size", "4"], capture_output=True, text=True)
+            self.assertEqual(0, r_aud.returncode, r_aud.stderr)
+
+            suite_p = tdir / "suite.json"
+            suite_p.write_text(json.dumps({
+                "cases": [
+                    {"id": "d0", "split": "dev", "expected_verdict": "has-issues", "oracle_defects": ["k"]},
+                    {"id": "h_zero", "split": "heldout", "expected_verdict": "has-issues", "oracle_defects": ["k"]},
+                    {"id": "h_reg", "split": "heldout", "expected_verdict": "has-issues", "oracle_defects": ["k"]},
+                    {"id": "c1", "split": "dev", "expected_verdict": "good", "oracle_defects": []},
+                    {"id": "c2", "split": "heldout", "expected_verdict": "good", "oracle_defects": []},
+                ]
+            }), encoding="utf-8")
+            # Pilot shows h_zero scored 0/6 on both weak and strong -> sanity-gate --pilot-results flags impossible floor (exit 1)
+            r_sg = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "sanity-gate", "--suite", str(suite_p), "--pilot-results", str(samp_p)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(1, r_sg.returncode, r_sg.stderr)
+            sg_out = json.loads(r_sg.stdout)
+            self.assertFalse(sg_out["checks"]["no_impossible_floor_items"])
+            self.assertEqual(["h_zero"], [x["id"] for x in sg_out["item_difficulty"]["impossible_floor_items"]])
 
 
 if __name__ == "__main__":

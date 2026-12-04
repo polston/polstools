@@ -334,6 +334,28 @@ def _render_precision_svg(scored: dict) -> str:
             False,
         ))
 
+    if prec.get("arm_a_precision") is not None and prec.get("arm_b_precision") is not None:
+        bars.append((
+            "Rate Precision (TP/(TP+FP))",
+            "Higher is better (normalized rate)",
+            prec["arm_a_precision"],
+            prec["arm_b_precision"],
+            f"{prec['arm_a_precision'] * 100:.1f}%",
+            f"{prec['arm_b_precision'] * 100:.1f}%",
+            True,
+        ))
+        if prec.get("arm_a_f_beta") is not None and prec.get("arm_b_f_beta") is not None:
+            beta_s = prec.get("f_beta_beta", 1.0)
+            bars.append((
+                f"Weighted F_beta (b={beta_s})",
+                "Higher is better (recall & precision)",
+                prec["arm_a_f_beta"],
+                prec["arm_b_f_beta"],
+                f"{prec['arm_a_f_beta'] * 100:.1f}%",
+                f"{prec['arm_b_f_beta'] * 100:.1f}%",
+                True,
+            ))
+
     w = 680
     row_h = 58
     pad_l, pad_r, pad_t, pad_b = 178, 128, 28, 16
@@ -558,7 +580,19 @@ def _render_e_process_svg(e_proc: dict | None) -> str:
 
     parts.append(f'<text x="{pad_l}" y="14" fill="#34d399" font-size="10">Green: E+ (New &gt; null) = {e_proc["e_pos"]:.2f}x (max {e_proc["max_e_pos"]:.2f}x)</text>')
     parts.append(f'<text x="{w - pad_r}" y="14" text-anchor="end" fill="#f43f5e" font-size="10">Red: E- (Harm) = {e_proc["e_neg"]:.2f}x</text>')
-    parts.append(f'<text x="{pad_l + plot_w / 2:.1f}" y="{h - 6}" text-anchor="middle" fill="#94a3b8" font-size="9.5">Streaming case order (1 to {n}) &middot; Anytime p = {e_proc["anytime_p_two_sided"]:.4f} &middot; Decision: {_esc(e_proc["stop_decision"])}</text>')
+    cs_info = e_proc.get("confidence_sequence")
+    bet_lbl = e_proc.get("betting", "mixture")
+    cs_txt = ""
+    if cs_info:
+        conf_pct = round((1.0 - float(e_proc.get("alpha", 0.05))) * 100.0, 2)
+        if cs_info.get("empty") or cs_info.get("lower") is None or cs_info.get("upper") is None:
+            cs_txt = f" &middot; {conf_pct:g}% CS: empty (regime shift)"
+        else:
+            cs_txt = f" &middot; {conf_pct:g}% CS [{cs_info['lower']:+.3f}, {cs_info['upper']:+.3f}]"
+    parts.append(
+        f'<text x="{pad_l + plot_w / 2:.1f}" y="{h - 6}" text-anchor="middle" fill="#94a3b8" font-size="9.5">'
+        f'Cases (1..{n}) &middot; Betting: {_esc(bet_lbl)} &middot; Anytime p = {e_proc["anytime_p_two_sided"]:.4f}{cs_txt} &middot; {_esc(e_proc["stop_decision"])}</text>'
+    )
     parts.append("</svg>")
     return "".join(parts)
 
@@ -896,6 +930,111 @@ def render_html_report(
         else f'<div style="margin-top:16px;">{seq_eff_cards[0]}</div>'
     )
 
+    mt = scored.get("multiple_testing") or {}
+    rel = all_s.get("reliability") or {}
+    diag = scored.get("item_diagnostics") or {}
+    adv_cards = []
+    if mt or rel:
+        mt_rows = []
+        p_vals_mt = mt.get("p_values") or {}
+        e_vals_mt = mt.get("e_values") or {}
+        bh_mt = mt.get("bh") or {}
+        ebh_mt = mt.get("e_bh") or {}
+        bh_adj = bh_mt.get("adjusted_p") or {}
+        bh_rej = set(bh_mt.get("rejected") or ())
+        ebh_adj = ebh_mt.get("adjusted_e_p") or {}
+        ebh_rej = set(ebh_mt.get("rejected") or ())
+        for mname, mp in p_vals_mt.items():
+            ev_s = f"{e_vals_mt[mname]:.2f}x" if mname in e_vals_mt else "n/a"
+            bh_p_s = f"{bh_adj[mname]:.4f}" if mname in bh_adj else "n/a"
+            ebh_s = f"{ebh_adj[mname]:.4f}" if mname in ebh_adj else "n/a"
+            bh_flag = '<span class="dir-up">Yes</span>' if mname in bh_rej else '<span class="muted">No</span>'
+            ebh_flag = (
+                ('<span class="dir-up">Yes</span>' if mname in ebh_rej else '<span class="muted">No</span>')
+                if mname in ebh_adj
+                else '<span class="muted">-</span>'
+            )
+            mt_rows.append(
+                f'<tr><td><code>{_esc(mname)}</code></td><td>{mp:.4f}</td><td>{bh_p_s} ({bh_flag})</td>'
+                f'<td>{ev_s}</td><td>{ebh_s} ({ebh_flag})</td></tr>'
+            )
+        rel_rows = []
+        for kv in rel.get("k_values") or []:
+            ks = str(kv)
+            pa_k = (rel.get("arm_a_pass_pow_k") or {}).get(ks)
+            pb_k = (rel.get("arm_b_pass_pow_k") or {}).get(ks)
+            ata_k = (rel.get("arm_a_pass_at_k") or {}).get(ks)
+            atb_k = (rel.get("arm_b_pass_at_k") or {}).get(ks)
+            if pa_k is not None and pb_k is not None:
+                rel_rows.append(
+                    f'<tr><td>k={kv}</td><td>{_pct(pa_k)} &rarr; <strong>{_pct(pb_k)}</strong></td>'
+                    f'<td>{_pct(ata_k)} &rarr; <strong>{_pct(atb_k)}</strong></td></tr>'
+                )
+        mt_tbl = (
+            '<table><thead><tr><th>Family</th><th>Raw p</th><th>BH Adj p</th><th>e-val</th><th>e-BH p</th></tr></thead>'
+            f'<tbody>{"".join(mt_rows)}</tbody></table>'
+            if mt_rows
+            else ""
+        )
+        rel_tbl = (
+            '<div class="sub" style="margin-top:10px;"><strong>Multi-Trial Consistency (pass^k &amp; pass@k):</strong></div>'
+            '<table><thead><tr><th>Trials (k)</th><th>pass^k (All Pass)</th><th>pass@k (&ge;1 Pass)</th></tr></thead>'
+            f'<tbody>{"".join(rel_rows)}</tbody></table>'
+            if rel_rows
+            else ""
+        )
+        adv_cards.append(
+            '<div class="card" style="margin-bottom:0;">'
+            '<h2>4f. Multi-Metric FDR (BH / e-BH) &amp; Reliability</h2>'
+            '<div class="howto"><strong>How to read this:</strong> Testing recall, precision, FPs, and cost together inflates false discoveries unless adjusted with BH (p-values) and e-BH (optional-stopping e-values). <code>pass^k</code> measures all-k consistency.</div>'
+            f'{mt_tbl}{rel_tbl}'
+            '</div>'
+        )
+    if diag:
+        dsum = diag.get("summary") or {}
+        flagged_items = [
+            it for it in (diag.get("items") or [])
+            if it.get("status") in ("ceiling_item", "floor_item", "noisy_tie", "discriminating_regressed")
+        ][:8]
+        item_rows = "".join(
+            f'<tr><td><code>{_esc(it["case"])}</code></td><td>{_esc(it["defect"])}</td>'
+            f'<td>{_esc(it["status"])}</td><td>{it["difficulty"]:.2f}</td><td>{it["mean_jitter"]:.3f}</td></tr>'
+            for it in flagged_items
+        )
+        item_tbl = (
+            '<table><thead><tr><th>Case</th><th>Bug</th><th>Status</th><th>Diff</th><th>Jitter</th></tr></thead>'
+            f'<tbody>{item_rows}</tbody></table>'
+            if item_rows
+            else '<p class="sub">No ceiling, floor, noisy-tie, or regressed items flagged across items.</p>'
+        )
+        prec_line = ""
+        if prec.get("arm_a_precision") is not None and prec.get("arm_b_precision") is not None:
+            fbeta_part = (
+                f' | Weighted F<sub>{_esc(prec.get("f_beta_beta", 1.0))}</sub>: '
+                f'<strong>{prec["arm_a_f_beta"] * 100:.1f}% &rarr; {prec["arm_b_f_beta"] * 100:.1f}%</strong>'
+                if prec.get("arm_a_f_beta") is not None and prec.get("arm_b_f_beta") is not None
+                else ""
+            )
+            prec_line = (
+                f'<p class="sub">Precision (TP/(TP+FP)): <strong>{prec["arm_a_precision"] * 100:.1f}% &rarr; {prec["arm_b_precision"] * 100:.1f}%</strong>'
+                f'{fbeta_part}</p>'
+            )
+        adv_cards.append(
+            '<div class="card" style="margin-bottom:0;">'
+            '<h2>4g. Item Difficulty, Jitter &amp; Weighted Score Diagnostics</h2>'
+            '<div class="howto"><strong>How to read this:</strong> Separates saturated ceiling items, zero-pass floor items, and high-jitter ties from discriminating items.</div>'
+            f'<p class="sub">Items: <strong>{diag.get("n_items", 0)}</strong> (mean jitter={diag.get("mean_jitter", 0.0):.3f}) &middot; '
+            f'Ceiling={dsum.get("ceiling_item", 0)}, Floor={dsum.get("floor_item", 0)}, '
+            f'Noisy tie={dsum.get("noisy_tie", 0)}, Discrim(+/-)={dsum.get("discriminating_improved", 0)}/{dsum.get("discriminating_regressed", 0)}</p>'
+            f'{prec_line}{item_tbl}'
+            '</div>'
+        )
+    adv_section_html = (
+        f'<div class="grid2" style="margin-top:16px;">{"".join(adv_cards)}</div>'
+        if len(adv_cards) == 2
+        else (f'<div style="margin-top:16px;">{adv_cards[0]}</div>' if adv_cards else "")
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1044,6 +1183,7 @@ def render_html_report(
 
   {seq_eff_html}
   {pcc_section_html}
+  {adv_section_html}
 
   <div class="card" style="margin-top:16px;">
     <h2>5. Interactive Power &amp; Intra-Case Correlation (ICC) Simulator &mdash; Try It Yourself</h2>
