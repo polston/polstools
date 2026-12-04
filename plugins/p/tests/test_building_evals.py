@@ -4,11 +4,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 SKILL_ROOT = PLUGIN_ROOT / "skills" / "building-evals"
@@ -2269,6 +2271,528 @@ class BuildingEvalsTests(unittest.TestCase):
             sg_out = json.loads(r_sg.stdout)
             self.assertFalse(sg_out["checks"]["no_impossible_floor_items"])
             self.assertEqual(["h_zero"], [x["id"] for x in sg_out["item_difficulty"]["impossible_floor_items"]])
+
+    def test_mine_history_szz_whitespace_ignore_revs_and_pure_addition_ast(self):
+        # 1. -w ignores whitespace formatting and .git-blame-ignore-revs skips cosmetic refactor commits; missing ignore SHA falls back cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+
+            (repo / "mod.py").write_text("def parse(x):\n    y = x + 1\n    return y\n", encoding="utf-8")
+            (repo / "pkg").mkdir()
+            (repo / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add parser")
+
+            (repo / "mod.py").write_text("def parse(x):\n    y   =   x   +   1\n    return y\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "style: reformat parser spacing")
+
+            (repo / "mod.py").write_text("def parse(x):\n    val = x + 1\n    return val\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "refactor: rename internal local")
+            refactor_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            (repo / ".git-blame-ignore-revs").write_text(f"# cosmetic refactor\n{refactor_sha}\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "chore: ignore cosmetic rename")
+
+            (repo / "mod.py").write_text("def parse(x):\n    val = max(0, x) + 1\n    return val\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: clamp negative parser input")
+
+            # Newer fix populating previously empty pkg/__init__.py + touching mod.py must NOT disable .git-blame-ignore-revs on unrelated exit 128
+            (repo / "pkg" / "__init__.py").write_text("PKG_READY = True\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: populate empty pkg init")
+
+            mined_clean = self.bench.mine_history(repo)
+            self.assertEqual(1, len(mined_clean["pairs"]))
+            pair = mined_clean["pairs"][0]
+            self.assertEqual("feat: add parser", pair["intro_subject"])
+            self.assertEqual(".git-blame-ignore-revs", mined_clean["ignore_revs_file"])
+            self.assertEqual([], mined_clean["warnings"])
+            self.assertGreater(pair["top_blame_share"], 0.0)
+
+            # Corrupt/shallow missing SHA inside .git-blame-ignore-revs falls back safely with warning
+            (repo / ".git-blame-ignore-revs").write_text(("f" * 40) + "\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "chore: add shallow missing ignore sha")
+
+            mined_fallback = self.bench.mine_history(repo)
+            self.assertIsNone(mined_fallback["ignore_revs_file"])
+            self.assertTrue(any(".git-blame-ignore-revs" in w for w in mined_fallback["warnings"]))
+            self.assertEqual(1, len(mined_fallback["pairs"]))
+
+        # 2. Pure-addition AST lookup, syntax-error fallback, JS diff -W fallback, and brand-new file skip
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+
+            (repo / "py_mod.py").write_text("def alpha(x):\n    res = x + 1\n    return res\n", encoding="utf-8")
+            (repo / "web.js").write_text("function calc(x) {\n  return x + 1;\n}\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add alpha and web calc")
+
+            (repo / "py_mod.py").write_text(
+                "def alpha(x):\n    res = x + 1\n    return res\n\n\ndef beta(x):\n    return x * 2\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: append beta")
+
+            # Pure addition inside alpha(x) (old_count=0) must resolve enclosing alpha -> "feat: add alpha and web calc"
+            (repo / "py_mod.py").write_text(
+                "def alpha(x):\n    if x == 0:\n        return 0\n    res = x + 1\n    return res\n\n\ndef beta(x):\n    return x * 2\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: add pure-addition guard in alpha")
+
+            # Historical syntax error in Python parent must not crash ast.parse
+            (repo / "broken.py").write_text("def broken(:\n    x = 1\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add broken historical python file")
+
+            (repo / "broken.py").write_text("# header note\ndef broken(:\n    x = 1\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: annotate syntax broken file via pure addition")
+
+            # Non-Python pure addition falls back via git diff -W / hunk line
+            (repo / "web.js").write_text("function calc(x) {\n  if (x == null) return 0;\n  return x + 1;\n}\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: guard null in web calc via pure addition")
+
+            # Brand-new file fix without trailer has no old_path and is skipped cleanly
+            (repo / "brand_new.py").write_text("def brand_new():\n    return 1\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: add brand new standalone helper")
+
+            mined_add = self.bench.mine_history(repo)
+            by_fix = {p["fix_subject"]: p["intro_subject"] for p in mined_add["pairs"]}
+            self.assertEqual("feat: add alpha and web calc", by_fix["fix: add pure-addition guard in alpha"])
+            self.assertEqual("feat: add broken historical python file", by_fix["fix: annotate syntax broken file via pure addition"])
+            self.assertEqual("feat: add alpha and web calc", by_fix["fix: guard null in web calc via pure addition"])
+            self.assertNotIn("fix: add brand new standalone helper", by_fix)
+
+        # 3. Pure-addition diff -W -M preserves rename pairing for non-Python files
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+
+            (repo / "old.js").write_text(
+                "function first() {\n  return 1;\n}\n\nfunction second(x) {\n  return x + 1;\n}\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add first and second js")
+
+            (repo / "old.js").write_text(
+                "function first() {\n  return 1;\n}\n\nfunction second(x) {\n  return x + 1;\n}\n\nfunction third() {\n  return 3;\n}\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add third js")
+            c2_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            (repo / "old.js").unlink()
+            (repo / "new.js").write_text(
+                "function first() {\n  return 1;\n}\n\nfunction second(x) {\n  if (x == null) return 0;\n  return x + 1;\n}\n\nfunction third() {\n  return 3;\n}\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: guard second while renaming to new.js")
+            c3_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            span = self.bench._resolve_pure_addition_range(repo, c2_sha, c3_sha, "old.js", 5, new_path="new.js")
+            self.assertIsNotNone(span)
+            self.assertLessEqual(span[0], 5)
+            self.assertGreaterEqual(span[1], 5)
+            self.assertLess(span[1], 11)
+            mined_ren = self.bench.mine_history(repo)
+            self.assertEqual(1, len(mined_ren["pairs"]))
+            self.assertEqual("feat: add first and second js", mined_ren["pairs"][0]["intro_subject"])
+
+            # Deleting a column-0 '-- comment' line (diff renders '--- -- comment') must not clobber cur_old before pure addition
+            (repo / "sql.js").write_text(
+                "-- header comment\nfunction first() {\n  return 1;\n}\n\nfunction second(x) {\n  return x + 1;\n}\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add sql js with leading dashes")
+            (repo / "sql.js").write_text(
+                "-- header comment\nfunction first() {\n  return 1;\n}\n\nfunction second(x) {\n  return x + 1;\n}\n\nfunction third() {\n  return 3;\n}\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add third sql js fn")
+            c_sql_p = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            (repo / "sql.js").write_text(
+                "function first() {\n  return 1;\n}\n\nfunction second(x) {\n  if (x == null) return 0;\n  return x + 1;\n}\n\nfunction third() {\n  return 3;\n}\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: guard sql js after removing dashed line")
+            c_sql_f = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            sql_span = self.bench._resolve_pure_addition_range(repo, c_sql_p, c_sql_f, "sql.js", 7)
+            self.assertIsNotNone(sql_span)
+            self.assertLessEqual(sql_span[0], 7)
+            self.assertGreaterEqual(sql_span[1], 7)
+            self.assertLess(sql_span[1], 12)
+
+    def test_mine_history_match_mode_trailers_and_triage_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+
+            (repo / "core.py").write_text("def score(items):\n    return sum(items)\n", encoding="utf-8")
+            (repo / "other.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add initial scorer")
+            sha1 = subprocess.check_output(["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, text=True).strip()
+
+            (repo / "other.py").write_text("def helper():\n    return 2\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: adjust helper")
+
+            # Noise commits that must stay excluded even in broad match_mode
+            (repo / "other.py").write_text("def helper():\n    return 3\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add crash handler")
+
+            (repo / "other.py").write_text("def helper():\n    return 4\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", 'Revert "feat: add crash handler"')
+
+            (repo / "core.py").write_text("def score(items):\n    return sum(items) + 0\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "chore(release): 1.0.0")
+
+            (repo / "other.py").write_text("def helper():\n    \"\"\"Doc.\"\"\"\n    return 4\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: fix typo in docstring")
+
+            # Non-conventional fix commit (captured ONLY in broad mode)
+            (repo / "core.py").write_text("def score(items):\n    return sum(items) if items else 0\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "Fix crash on empty list")
+
+            # Trailer-attributed new-file fix rejecting issue '#123' and '--option' before resolving real SHA
+            (repo / "new_only.py").write_text("def empty_guard():\n    return 0\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(
+                repo,
+                "commit",
+                "-m",
+                "fix: repair via trailer ref",
+                "-m",
+                f"Fixes: #123\nIntroduced-by: --bad-opt\nFixes: {sha1}",
+            )
+
+            conv = self.bench.mine_history(repo, match_mode="conventional")
+            self.assertEqual("conventional", conv["match_mode"])
+            self.assertEqual(["fix: repair via trailer ref"], [p["fix_subject"] for p in conv["pairs"]])
+            tr_pair = conv["pairs"][0]
+            self.assertEqual("trailer", tr_pair["attribution_source"])
+            self.assertEqual("feat: add initial scorer", tr_pair["intro_subject"])
+            self.assertEqual(0.0, tr_pair["top_blame_share"])
+            self.assertGreater(tr_pair["diff_lines"], 0)
+            self.assertEqual(1, tr_pair["files_touched"])
+
+            broad = self.bench.mine_history(repo, match_mode="broad")
+            self.assertEqual("broad", broad["match_mode"])
+            broad_subjs = [p["fix_subject"] for p in broad["pairs"]]
+            self.assertIn("Fix crash on empty list", broad_subjs)
+            self.assertIn("fix: repair via trailer ref", broad_subjs)
+            for noisy in ("feat: add crash handler", 'Revert "feat: add crash handler"', "chore(release): 1.0.0", "fix: fix typo in docstring"):
+                self.assertNotIn(noisy, broad_subjs)
+            broad_c = next(p for p in broad["pairs"] if p["fix_subject"] == "Fix crash on empty list")
+            self.assertEqual("blame", broad_c["attribution_source"])
+            self.assertGreaterEqual(broad_c["top_blame_share"], 0.0)
+            self.assertLessEqual(broad_c["top_blame_share"], 1.0)
+            self.assertGreater(broad_c["diff_lines"], 0)
+            self.assertEqual(1, broad_c["files_touched"])
+            self.assertFalse(broad_c["has_regression_test"])
+            self.assertTrue(self.bench._is_fix_subject("fix!: prevent crash", "conventional"))
+            self.assertTrue(self.bench._is_fix_subject("fix(core)!: prevent crash", "conventional"))
+            self.assertFalse(self.bench._is_fix_subject("feat!: fix startup", "broad"))
+            self.assertFalse(self.bench._is_fix_subject("chore!: fix config", "broad"))
+
+    def test_mine_history_verify_test_cmd_overlay_limits_tokenizer_and_cleanup(self):
+        # 1. Tokenizer and command resolver unit checks across NT/POSIX
+        with mock.patch.object(os, "name", "nt"):
+            argv_nt = self.bench._split_command_argv(r'"C:\Program Files\Python\python.exe" -B -m unittest discover -s .\tests')
+            self.assertEqual([r"C:\Program Files\Python\python.exe", "-B", "-m", "unittest", "discover", "-s", r".\tests"], argv_nt)
+            self.assertEqual(["pytest", "-k=foo or bar"], self.bench._split_command_argv('pytest -k="foo or bar"'))
+            self.assertEqual(["python", "-c", 'print("hi")'], self.bench._split_command_argv(r'python -c "print(\"hi\")"'))
+            self.assertEqual([r"C:\dir\\"[0:-1]], self.bench._split_command_argv(r'"C:\dir\\"'))
+            with self.assertRaises(ValueError):
+                self.bench._split_command_argv('python -c "unclosed')
+        with mock.patch.object(os, "name", "posix"):
+            self.assertEqual(["python3", "-c", "print(1)"], self.bench._split_command_argv("'python3' -c 'print(1)'"))
+        with self.assertRaises(ValueError):
+            self.bench._split_command_argv("   ")
+        with self.assertRaises(ValueError):
+            self.bench._resolve_command_argv(["nonexistent_binary_cmd_xyz_999"])
+
+        # 2. End-to-end isolated worktree verification with A/M/D/R test overlay, --verify-limit, cleanup, and CLI exit codes
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+
+            (repo / "app.py").write_text("def calc(x):\n    return 10 // x\n", encoding="utf-8")
+            (repo / "mod2.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+            tdir = repo / "tests"
+            tdir.mkdir()
+            (tdir / "test_app.py").write_text(
+                "import unittest\nfrom app import calc\n\nclass T(unittest.TestCase):\n    def test_nz(self):\n        self.assertEqual(5, calc(2))\n",
+                encoding="utf-8",
+            )
+            (tdir / "test_old.py").write_text(
+                "import unittest\nfrom app import calc\n\nclass TOld(unittest.TestCase):\n    def test_old(self):\n        self.assertEqual(10, calc(1))\n",
+                encoding="utf-8",
+            )
+            (tdir / "test_obsolete.py").write_text(
+                "import unittest\n\nclass TObs(unittest.TestCase):\n    def test_obs(self):\n        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            (tdir / "test_mod2.py").write_text(
+                "import unittest\nfrom mod2 import ok\n\nclass T2(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, ok())\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add app and initial tests")
+
+            # Fix 1 touches app.py plus A (test_new_reg.py), M (test_app.py), R (test_old.py -> test_renamed.py), D (test_obsolete.py)
+            (repo / "app.py").write_text("def calc(x):\n    return 0 if x == 0 else 10 // x\n", encoding="utf-8")
+            (tdir / "test_app.py").write_text(
+                "import unittest\nfrom pathlib import Path\nfrom app import calc\n\nclass T(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(0, calc(0))\n        self.assertFalse((Path(__file__).parent / 'test_old.py').exists())\n        self.assertFalse((Path(__file__).parent / 'test_obsolete.py').exists())\n",
+                encoding="utf-8",
+            )
+            (tdir / "test_new_reg.py").write_text(
+                "import unittest\nfrom app import calc\n\nclass TNew(unittest.TestCase):\n    def test_new_zero(self):\n        self.assertEqual(0, calc(0))\n",
+                encoding="utf-8",
+            )
+            (tdir / "test_old.py").unlink()
+            (tdir / "test_renamed.py").write_text(
+                "import unittest\nfrom app import calc\n\nclass TRen(unittest.TestCase):\n    def test_ren(self):\n        self.assertEqual(5, calc(2))\n",
+                encoding="utf-8",
+            )
+            (tdir / "test_obsolete.py").unlink()
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: handle zero division with A/M/D/R test overlay")
+
+            # Fix 2 modifies mod2.py without failing tests -> pass_on_both
+            (repo / "mod2.py").write_text("def ok():\n    return 2 - 1\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: simplify ok constant")
+
+            cmd = f'"{sys.executable}" -B -m unittest discover -s tests'
+            mined = self.bench.mine_history(repo, verify_test_cmd=cmd, verify_limit=10)
+            self.assertEqual(2, len(mined["pairs"]))
+            p_pass = next(p for p in mined["pairs"] if p["fix_subject"] == "fix: simplify ok constant")
+            p_fail2pass = next(p for p in mined["pairs"] if p["fix_subject"].startswith("fix: handle zero"))
+
+            self.assertEqual("pass_on_both", p_pass["verification"]["status"])
+            self.assertFalse(p_pass["verification"]["verified_fail_to_pass"])
+
+            v1 = p_fail2pass["verification"]
+            self.assertEqual("fail_to_pass", v1["status"])
+            self.assertTrue(v1["verified_fail_to_pass"])
+            self.assertNotEqual(0, v1["pre_fix_exit"])
+            self.assertEqual(0, v1["post_fix_exit"])
+            self.assertEqual(
+                ["tests/test_app.py", "tests/test_new_reg.py", "tests/test_renamed.py"],
+                v1["overlaid_test_files"],
+            )
+
+            # Verify --verify-limit 1 checks newest pair and marks second skipped_limit
+            mined_lim = self.bench.mine_history(repo, verify_test_cmd=cmd, verify_limit=1)
+            self.assertEqual("pass_on_both", mined_lim["pairs"][0]["verification"]["status"])
+            self.assertEqual("skipped_limit", mined_lim["pairs"][1]["verification"]["status"])
+            self.assertFalse(mined_lim["pairs"][1]["verification"]["verified_fail_to_pass"])
+
+            # Worktrees must be cleanly removed
+            wt_list = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=repo, text=True)
+            self.assertEqual(1, sum(1 for ln in wt_list.splitlines() if ln.startswith("worktree ")))
+
+            # CLI exits 0 when at least one verified fail-to-pass exists, and 1 when only pass_on_both exists
+            r_ok = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "mine-history", "--repo", str(repo), "--verify-test-cmd", cmd],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_ok.returncode, r_ok.stderr)
+            r_none = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "mine-history", "--repo", str(repo), "--limit", "1", "--verify-test-cmd", cmd],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(1, r_none.returncode, r_none.stderr)
+
+        # 3. Regression checks: relative untracked runner from outside --repo, same-length pyc clean (-fdxq), and swap-safe two-pass overlay
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other_cwd:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+
+            (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n.local_runner/\n", encoding="utf-8")
+            (repo / "cmp_mod.py").write_text("def check(x):\n    return 1 if x > 5 else 0\n", encoding="utf-8")
+            tdir = repo / "tests"
+            tdir.mkdir()
+            (tdir / "test_cmp.py").write_text(
+                "import unittest\nfrom cmp_mod import check\n\nclass TCmp(unittest.TestCase):\n    def test_cmp(self):\n        self.assertEqual(1, check(1))\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add cmp module")
+
+            # Same-byte-length fix ('>' -> '<')
+            (repo / "cmp_mod.py").write_text("def check(x):\n    return 1 if x < 5 else 0\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: invert comparison direction")
+
+            runner_dir = repo / ".local_runner"
+            runner_dir.mkdir()
+            if os.name == "nt":
+                runner_rel = ".local_runner/run_tests.cmd"
+                (runner_dir / "run_tests.cmd").write_text(f'@echo off\r\n"{sys.executable}" -m unittest discover -s tests\r\n', encoding="utf-8")
+            else:
+                runner_rel = "./.local_runner/run_tests.sh"
+                sh_p = runner_dir / "run_tests.sh"
+                sh_p.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m unittest discover -s tests\n', encoding="utf-8")
+                os.chmod(sh_p, 0o755)
+
+            resolved_rel = self.bench._resolve_command_argv([runner_rel], repo_root=repo)
+            self.assertEqual(os.path.abspath(str(repo / runner_rel)), resolved_rel[0])
+
+            # Conflicting runner in caller CWD must lose to target --repo's runner
+            conflict_dir = Path(other_cwd) / ".local_runner"
+            conflict_dir.mkdir(exist_ok=True)
+            if os.name == "nt":
+                (conflict_dir / "run_tests.cmd").write_text("@echo off\r\nexit /b 99\r\n", encoding="utf-8")
+            else:
+                csh = conflict_dir / "run_tests.sh"
+                csh.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+                os.chmod(csh, 0o755)
+
+            # Invoke from other_cwd with --repo <repo>; runs without -B, testing relative path resolution + git clean -fdxq against .pyc reuse
+            r_rel = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "mine-history", "--repo", str(repo), "--verify-test-cmd", runner_rel],
+                cwd=other_cwd,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, r_rel.returncode, r_rel.stderr)
+            rel_out = json.loads(r_rel.stdout)
+            self.assertEqual("fail_to_pass", rel_out["pairs"][0]["verification"]["status"])
+
+            # Swapped/replaced test files in a single fix commit (A test_swap.py + R test_cmp.py -> test_cmp_b.py) must BOTH remain present
+            (repo / "cmp_mod.py").write_text("def check(x):\n    return 1 if x < 5 else 0\n\ndef extra():\n    return 1\n", encoding="utf-8")
+            (tdir / "test_cmp.py").unlink()
+            (tdir / "test_cmp_b.py").write_text(
+                "import unittest\nfrom cmp_mod import check\n\nclass TCmpB(unittest.TestCase):\n    def test_b(self):\n        self.assertEqual(1, check(1))\n",
+                encoding="utf-8",
+            )
+            # Re-add new tests/test_cmp.py over the renamed-away path in the exact same commit
+            (tdir / "test_cmp.py").write_text(
+                "import unittest\nfrom cmp_mod import extra\n\nclass TCmpNew(unittest.TestCase):\n    def test_new(self):\n        self.assertEqual(1, extra())\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: refactor cmp with swapped test files")
+            swap_fix = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            swap_parent = subprocess.check_output(["git", "rev-parse", "HEAD~1"], cwd=repo, text=True).strip()
+
+            check_both_cmd = self.bench._resolve_command_argv([
+                sys.executable,
+                "-c",
+                "import pathlib, sys; sys.exit(0 if (pathlib.Path('tests/test_cmp.py').exists() and pathlib.Path('tests/test_cmp_b.py').exists()) else 3)",
+            ])
+            v_swap = self.bench._verify_pair_with_worktree(repo, swap_parent, swap_fix, check_both_cmd, timeout=30)
+            self.assertEqual(0, v_swap["pre_fix_exit"])
+            self.assertEqual(0, v_swap["post_fix_exit"])
+
+        # 4. Leaf symlink safety: _safe_worktree_leaf keeps unresolved leaf paths and overlay deletes symlink without touching target
+        with tempfile.TemporaryDirectory() as wt_tmp, tempfile.TemporaryDirectory() as outside_tmp:
+            wt = Path(wt_tmp)
+            wt_resolved = wt.resolve()
+            (wt / "tests").mkdir()
+            (wt / "tests" / "test_real.py").write_text("assert True\n", encoding="utf-8")
+            self.assertEqual(wt / "tests" / "test_real.py", self.bench._safe_worktree_leaf(wt, wt_resolved, "tests/test_real.py"))
+            with self.assertRaises(ValueError):
+                self.bench._safe_worktree_leaf(wt, wt_resolved, "../outside.py")
+
+            symlink_ok = True
+            try:
+                (wt / "tests" / "test_outside_alias.py").symlink_to(Path(outside_tmp) / "target.py")
+                (wt / "escaped_dir").symlink_to(Path(outside_tmp), target_is_directory=True)
+            except (OSError, NotImplementedError):
+                symlink_ok = False
+            if symlink_ok:
+                self.assertEqual(
+                    wt / "tests" / "test_outside_alias.py",
+                    self.bench._safe_worktree_leaf(wt, wt_resolved, "tests/test_outside_alias.py"),
+                )
+                with self.assertRaises(ValueError):
+                    self.bench._safe_worktree_leaf(wt, wt_resolved, "escaped_dir/test_x.py")
+
+                with tempfile.TemporaryDirectory() as sym_repo_tmp:
+                    srepo = Path(sym_repo_tmp)
+                    _git(srepo, "init")
+                    _git(srepo, "config", "user.email", "tester")
+                    _git(srepo, "config", "user.name", "Tester")
+                    _git(srepo, "config", "core.symlinks", "true")
+                    (srepo / "tests").mkdir()
+                    (srepo / "tests" / "test_real.py").write_text("import unittest\n", encoding="utf-8")
+                    (srepo / "tests" / "test_alias.py").symlink_to("test_real.py")
+                    _git(srepo, "add", "-A")
+                    _git(srepo, "commit", "-m", "feat: add test fixture and symlink")
+                    p_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=srepo, text=True).strip()
+
+                    (srepo / "tests" / "test_alias.py").unlink()
+                    _git(srepo, "add", "-A")
+                    _git(srepo, "commit", "-m", "fix: remove alias symlink without deleting target")
+                    f_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=srepo, text=True).strip()
+
+                    sym_cmd = self.bench._resolve_command_argv([
+                        sys.executable,
+                        "-c",
+                        "import pathlib, sys; p_r = pathlib.Path('tests/test_real.py'); p_a = pathlib.Path('tests/test_alias.py'); sys.exit(0 if (p_r.exists() and not p_a.is_symlink() and not p_a.exists()) else 4)",
+                    ])
+                    v_sym = self.bench._verify_pair_with_worktree(srepo, p_sha, f_sha, sym_cmd, timeout=30)
+                    self.assertEqual(0, v_sym["pre_fix_exit"])
+                    self.assertEqual(0, v_sym["post_fix_exit"])
+
+                    # Typechange T (regular file -> 120000 symlink) must unlink regular file before os.symlink
+                    (srepo / "tests" / "test_link_tc.py").write_text("assert True\n", encoding="utf-8")
+                    _git(srepo, "add", "-A")
+                    _git(srepo, "commit", "-m", "feat: add regular test file before typechange")
+                    tc_p = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=srepo, text=True).strip()
+
+                    (srepo / "tests" / "test_link_tc.py").unlink()
+                    (srepo / "tests" / "test_link_tc.py").symlink_to("test_real.py")
+                    _git(srepo, "add", "-A")
+                    _git(srepo, "commit", "-m", "fix: typechange test file into symlink")
+                    tc_f = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=srepo, text=True).strip()
+
+                    tc_cmd = self.bench._resolve_command_argv([
+                        sys.executable,
+                        "-c",
+                        "import pathlib, sys; sys.exit(0 if pathlib.Path('tests/test_link_tc.py').is_symlink() else 5)",
+                    ])
+                    v_tc = self.bench._verify_pair_with_worktree(srepo, tc_p, tc_f, tc_cmd, timeout=30)
+                    self.assertEqual(0, v_tc["pre_fix_exit"])
+                    self.assertEqual(0, v_tc["post_fix_exit"])
 
 
 if __name__ == "__main__":

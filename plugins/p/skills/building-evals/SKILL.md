@@ -36,8 +36,12 @@ before its scores can justify changing a prompt, skill, or workflow:
 1. **Real failure-mode corpus over contrived toys.**
    Prefer real historical `(intro -> later_fix)` pairs from repositories the
    operator owns, isolated at the `intro` snapshot so zero future commits leak.
-   Run `<python> <skill-root>/scripts/eval_bench.py mine-history --repo <path>`
-   read-only to extract candidate pairs and regression-test coverage. When a
+   Run `<python> <skill-root>/scripts/eval_bench.py mine-history --repo <path> [--match-mode conventional|broad] [--verify-test-cmd <cmd> --verify-limit 10 --verify-timeout 60]`
+   to extract candidate pairs (`-w -M -C`, resilient `.git-blame-ignore-revs`,
+   AST / `-W` pure-addition attribution, verified `Fixes:` / `Introduced-by:`
+   trailers, triage fields `top_blame_share`/`diff_lines`/`files_touched`,
+   regression-test coverage, and optional isolated worktree fail-to-pass
+   verification). When a
    single repository has too few pairs to cross the ICC case floor, aggregate
    pairs across multiple local repositories into a strictly user-local suite
    outside every Git repository (never commit harvested private data). Verify
