@@ -1156,6 +1156,549 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertTrue(case_xs and neg_xs)
         self.assertGreater(min(neg_xs), max(case_xs) + 100.0)
 
+    def test_e_process_svg_plots_first_stop_decision_after_reversal(self):
+        import importlib.util as _ilu
+        import re as _re
+
+        rep_spec = _ilu.spec_from_file_location(
+            "eval_report", SCRIPT_PATH.parent / "eval_report.py"
+        )
+        eval_report = _ilu.module_from_spec(rep_spec)
+        rep_spec.loader.exec_module(eval_report)
+
+        # Early strong positive lift crosses 40x threshold (E+), then late cases reverse -> stop_decision='continue'
+        diffs = [1.0] * 12 + [-1.0] * 10
+        e_proc = self.bench.anytime_e_process(diffs, alpha=0.05)
+        self.assertIsNotNone(e_proc["first_stop_step"])
+        self.assertEqual("stop_supported", e_proc["first_stop_decision"])
+        self.assertEqual("continue", e_proc["stop_decision"])
+
+        svg = eval_report._render_e_process_svg(e_proc)
+        # Stop marker circle must be colored green (#34d399), never red (#f43f5e)
+        stop_circles = _re.findall(r'<circle[^>]+r="5\.5"[^>]*>', svg)
+        self.assertEqual(1, len(stop_circles))
+        self.assertIn('fill="#34d399"', stop_circles[0])
+
+    def test_compute_paired_delta_icc_abstains_under_small_n_and_models_heterogeneity(self):
+        # 1. C < 2 abstains
+        ab_1 = self.bench.compute_paired_delta_icc({
+            "defects": [{"case": "c1", "defect": "d1", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 5, "arm_b_trials": 6}]
+        })
+        self.assertEqual("abstained", ab_1["status"])
+        self.assertIsNone(ab_1["icc"])
+
+        # 2. ANY defect row with n=1 abstains even if the same case has multiple defect rows summing to >= 2!
+        ab_n1 = self.bench.compute_paired_delta_icc({
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 1, "arm_b_hits": 1, "arm_b_trials": 1},
+                {"case": "c1", "defect": "d2", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 1, "arm_b_hits": 1, "arm_b_trials": 1},
+                {"case": "c2", "defect": "d3", "split": "heldout", "arm_a_hits": 2, "arm_a_trials": 6, "arm_b_hits": 5, "arm_b_trials": 6},
+            ]
+        })
+        self.assertEqual("abstained", ab_n1["status"])
+        self.assertIsNone(ab_n1["icc"])
+
+        # 3. Homogeneous identical cases -> tau_sq == 0 -> icc == 0.0
+        hom = self.bench.compute_paired_delta_icc({
+            "defects": [
+                {"case": f"h{i}", "defect": "d1", "split": "heldout", "arm_a_hits": 3, "arm_a_trials": 6, "arm_b_hits": 3, "arm_b_trials": 6}
+                for i in range(4)
+            ]
+        })
+        self.assertEqual("ok", hom["status"])
+        self.assertEqual(0.0, hom["icc"])
+
+        # 4. Deterministic 0/N vs N/N heterogeneity -> sigma_w_sq == 0, tau_sq > 0 -> icc == 1.0
+        het = self.bench.compute_paired_delta_icc({
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6},
+                {"case": "c2", "defect": "d1", "split": "heldout", "arm_a_hits": 6, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6},
+            ]
+        })
+        self.assertEqual("ok", het["status"])
+        self.assertEqual(1.0, het["icc"])
+
+    def test_cluster_robust_paired_inference_uses_jeffreys_floor_t_df_and_bootstrap(self):
+        # C < 2 abstains
+        ab = self.bench.cluster_robust_paired_inference([0.5], pooled_hits_a=1, pooled_trials_a=6, pooled_hits_b=4, pooled_trials_b=6)
+        self.assertEqual("abstained", ab["status"])
+        self.assertEqual(0, ab["df"])
+        self.assertIsNone(ab["p_two_sided"])
+
+        # Zero cluster variance on C=2 small-trial cases uses Jeffreys SE floor and Student-t df=1 -> p >= 0.05
+        floor_res = self.bench.cluster_robust_paired_inference(
+            [0.5, 0.5], pooled_hits_a=2, pooled_trials_a=4, pooled_hits_b=4, pooled_trials_b=4, seed=42
+        )
+        self.assertEqual("ok", floor_res["status"])
+        self.assertEqual(1, floor_res["df"])
+        self.assertEqual(0.0, floor_res["se_cluster"])
+        self.assertGreater(floor_res["se_jeffreys_floor"], 0.1)
+        self.assertEqual(floor_res["se_jeffreys_floor"], floor_res["se_used"])
+        self.assertGreater(floor_res["p_two_sided"], 0.05)
+
+        # Deterministic bootstrap seed reproducibility
+        res_a = self.bench.cluster_robust_paired_inference(
+            [0.1, 0.3, 0.25, 0.4, 0.15, 0.35], pooled_hits_a=20, pooled_trials_a=60, pooled_hits_b=36, pooled_trials_b=60, seed=7
+        )
+        res_b = self.bench.cluster_robust_paired_inference(
+            [0.1, 0.3, 0.25, 0.4, 0.15, 0.35], pooled_hits_a=20, pooled_trials_a=60, pooled_hits_b=36, pooled_trials_b=60, seed=7
+        )
+        self.assertEqual(res_a, res_b)
+        self.assertLess(res_a["p_two_sided"], 0.05)
+        self.assertGreater(res_a["t_ci_lower"], 0.0)
+        self.assertGreater(res_a["bootstrap_ci_lower"], 0.0)
+
+    def test_clean_cases_fp_completeness_and_heldout_precision_gating(self):
+        # 1. Deduplicated multi-defect FP auto-derivation across case_fps + clean_cases
+        multi_fp = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
+                {"case": "c1", "defect": "d2", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
+                {"case": "h1", "defect": "d3", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
+                {"case": "h2", "defect": "d4", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
+            ],
+            "clean_cases": [
+                {"case": "cn1", "split": "dev", "arm_a_ok": 2, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 4, "arm_b_fp": 0},
+                {"case": "cn2", "split": "heldout", "arm_a_ok": 1, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 5, "arm_b_fp": 0},
+                {"case": "cn3", "split": "heldout", "arm_a_ok": 1, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 5, "arm_b_fp": 0},
+            ],
+        }
+        sc_multi = self.bench.score_ab(multi_fp, min_replicates=6, suite_role="release_gate")
+        self.assertEqual("precision_supported", sc_multi["verdict"])
+        self.assertTrue(sc_multi["precision"]["fp_totals_known"])
+        # 2 (c1 deduped!) + 2 (h1) + 2 (h2) + 4 + 5 + 5 = 20 total FPs for Arm A
+        self.assertEqual(20, sc_multi["guardrails"]["arm_a_false_positives"])
+        self.assertEqual(0, sc_multi["guardrails"]["arm_b_false_positives"])
+        self.assertEqual(2, sc_multi["precision"]["heldout_clean_n_cases"])
+
+        # 2. Partial defect FPs OR legacy guardrails with clean_ok < clean_trials suppress FP auto-derivation
+        partial_fp = json.loads(json.dumps(multi_fp))
+        del partial_fp["defects"][3]["arm_a_fp"]
+        del partial_fp["defects"][3]["arm_b_fp"]
+        sc_partial = self.bench.score_ab(partial_fp, min_replicates=6)
+        self.assertFalse(sc_partial["precision"]["fp_totals_known"])
+        self.assertEqual(0, sc_partial["guardrails"]["arm_a_false_positives"])
+        self.assertTrue(any("Incomplete per-case false-positive" in w for w in sc_partial["presumption_warnings"]))
+
+        legacy_partial_clean = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 1, "arm_b_fp": 0},
+                {"case": "h1", "defect": "d2", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 1, "arm_b_fp": 0},
+            ],
+            "guardrails": {"arm_a_clean_ok": 4, "arm_a_clean_trials": 6, "arm_b_clean_ok": 6, "arm_b_clean_trials": 6},
+        }
+        sc_leg = self.bench.score_ab(legacy_partial_clean, min_replicates=6)
+        self.assertFalse(sc_leg["precision"]["fp_totals_known"])
+
+        # 3. Dev-only clean_cases specificity improvement cannot unlock precision_supported (even in dev_diagnostic)
+        dev_only_clean = json.loads(json.dumps(multi_fp))
+        for row in dev_only_clean["defects"]:
+            row.pop("arm_a_fp", None)
+            row.pop("arm_b_fp", None)
+        dev_only_clean["clean_cases"] = [
+            {"case": "cn1", "split": "dev", "arm_a_ok": 0, "arm_a_trials": 10, "arm_b_ok": 10, "arm_b_trials": 10, "arm_a_fp": 10, "arm_b_fp": 0},
+            {"case": "cn2", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 0, "arm_b_fp": 0},
+        ]
+        sc_dev_clean = self.bench.score_ab(dev_only_clean, min_replicates=6)
+        self.assertNotEqual("precision_supported", sc_dev_clean["verdict"])
+
+        # 4. Unsplit legacy guardrails clean win cannot pass precision_supported in release_gate
+        unsplit_clean = {
+            "defects": [
+                {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+                {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+                {"case": "h2", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+            ],
+            "guardrails": {
+                "arm_a_false_positives": 10, "arm_b_false_positives": 0,
+                "arm_a_clean_ok": 2, "arm_a_clean_trials": 12,
+                "arm_b_clean_ok": 12, "arm_b_clean_trials": 12,
+            },
+        }
+        self.assertEqual("precision_supported", self.bench.score_ab(unsplit_clean, min_replicates=6, suite_role="dev_diagnostic")["verdict"])
+        sc_rg_unsplit = self.bench.score_ab(unsplit_clean, min_replicates=6, suite_role="release_gate")
+        self.assertNotEqual("precision_supported", sc_rg_unsplit["verdict"])
+        self.assertIn("release_gate_failures", sc_rg_unsplit)
+
+        # 5. Clean-case per-trial FP rate increase triggers regression even if clean_ok ties or aggregate FP is omitted
+        cc_fp_reg = json.loads(json.dumps(dev_only_clean))
+        cc_fp_reg["clean_cases"] = [
+            {"case": "cn1", "split": "heldout", "arm_a_ok": 4, "arm_a_trials": 8, "arm_b_ok": 5, "arm_b_trials": 10, "arm_a_fp": 4, "arm_b_fp": 10},
+        ]
+        self.assertEqual("regression", self.bench.score_ab(cc_fp_reg, min_replicates=6)["verdict"])
+
+        # 6. Validation rejects duplicate clean_cases, defect overlap, invalid fp/trials, and guardrails mismatch
+        for bad in (
+            {"defects": multi_fp["defects"], "clean_cases": "not-list"},
+            {"defects": multi_fp["defects"], "clean_cases": [{"case": "c1", "split": "dev", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6}]},
+            {"defects": multi_fp["defects"], "clean_cases": [
+                {"case": "cn1", "split": "dev", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+                {"case": "cn1", "split": "dev", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+            ]},
+            {"defects": multi_fp["defects"], "clean_cases": [{"case": "cn1", "split": "heldout", "arm_a_ok": 4, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 1, "arm_b_fp": 0}]},
+            {"defects": multi_fp["defects"], "clean_cases": multi_fp["clean_cases"], "guardrails": {"arm_a_clean_ok": 99, "arm_a_clean_trials": 99, "arm_b_clean_ok": 1, "arm_b_clean_trials": 1}},
+        ):
+            with self.assertRaises(ValueError):
+                self.bench.score_ab(bad, min_replicates=6)
+
+    def test_suite_role_release_gate_and_single_case_supported_closure(self):
+        # 1. Only 1 improved case out of 2 cases (with high per-case trials making pooled Fisher < 0.05) cannot pass supported
+        single_imp = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 10, "arm_b_hits": 10, "arm_b_trials": 10},
+                {"case": "c2", "defect": "d2", "split": "dev", "arm_a_hits": 5, "arm_a_trials": 10, "arm_b_hits": 5, "arm_b_trials": 10},
+            ]
+        }
+        sc_single = self.bench.score_ab(single_imp, min_replicates=6)
+        self.assertLess(sc_single["splits"]["all"]["pooled_fisher_p"], 0.05)
+        self.assertEqual(1, sc_single["splits"]["all"]["improved_cases"])
+        self.assertEqual("directional_positive", sc_single["verdict"])
+
+        # 2. 3 improved cases with clean heldout (>=2) and missing clean trials passes dev_diagnostic, fails release_gate
+        no_clean_data = {
+            "suite_role": "dev_diagnostic",
+            "defects": [
+                {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
+                {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
+                {"case": "h2", "defect": "o", "split": "heldout", "arm_a_hits": 2, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
+            ],
+        }
+        self.assertEqual("supported", self.bench.score_ab(no_clean_data, min_replicates=6)["verdict"])
+        sc_rg = self.bench.score_ab(no_clean_data, min_replicates=6, suite_role="release_gate")
+        self.assertEqual("release_gate", sc_rg["suite_role"])
+        self.assertEqual("directional_positive", sc_rg["verdict"])
+        self.assertTrue(any("clean-negative" in f for f in sc_rg["release_gate_failures"]))
+
+        # Adding clean trials passes release_gate
+        no_clean_data["clean_cases"] = [
+            {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+            {"case": "cn2", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+        ]
+        sc_rg_ok = self.bench.score_ab(no_clean_data, min_replicates=6, suite_role="release_gate")
+        self.assertEqual("supported", sc_rg_ok["verdict"])
+
+        # 3. CLI --suite-role overrides results.suite_role; invalid suite_role raises ValueError
+        with self.assertRaises(ValueError):
+            self.bench.score_ab({"suite_role": "invalid", "defects": no_clean_data["defects"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "res.json"
+            del no_clean_data["clean_cases"]
+            p.write_text(json.dumps(no_clean_data), encoding="utf-8")
+            r = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "score-ab", "--results", str(p), "--suite-role", "release_gate"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(1, r.returncode)
+            self.assertEqual("release_gate", json.loads(r.stdout)["suite_role"])
+
+    def test_plan_replicates_paired_corr_and_from_pilot_inference(self):
+        # 1. paired_corr lowers required observations vs 0.0 and validates [0.0, 1.0)
+        uncorr = self.bench.plan_replicates(cases=10, baseline_rate=0.4, target_lift=0.2, paired_corr=0.0)
+        corr = self.bench.plan_replicates(cases=10, baseline_rate=0.4, target_lift=0.2, paired_corr=0.5)
+        self.assertLess(corr["total_observations_per_arm_for_power"], uncorr["total_observations_per_arm_for_power"])
+        for bad_pc in (-0.1, 1.0, True, float("nan")):
+            with self.assertRaises(ValueError):
+                self.bench.plan_replicates(cases=8, baseline_rate=0.4, target_lift=0.2, paired_corr=bad_pc)
+
+        # 2. --from-pilot infers baseline (Jeffreys-smoothed on 0/N) and paired-delta ICC, and rejects double-counting paired_corr
+        pilot_zero = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 4, "arm_b_hits": 4, "arm_b_trials": 4},
+                {"case": "c2", "defect": "d1", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 4, "arm_b_hits": 2, "arm_b_trials": 4},
+                {"case": "c3", "defect": "d1", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 4, "arm_b_hits": 0, "arm_b_trials": 4},
+            ]
+        }
+        pl_zero = self.bench.plan_replicates_from_pilot(pilot_zero, target_lift=0.25)
+        self.assertTrue(pl_zero["pilot"]["baseline_rate_jeffreys_smoothed"])
+        self.assertAlmostEqual(0.5 / 13.0, pl_zero["baseline_rate"], places=6)
+        self.assertEqual("pilot_paired_delta_icc", pl_zero["pilot"]["icc_source"])
+        with self.assertRaises(ValueError):
+            self.bench.plan_replicates_from_pilot(pilot_zero, target_lift=0.25, paired_corr=0.4)
+
+        # 3. Fail-closed on n=1 pilot unless --icc is explicitly supplied (including explicit --icc 0.0 CLI override!)
+        pilot_n1 = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 1, "arm_b_hits": 1, "arm_b_trials": 1},
+                {"case": "c2", "defect": "d1", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 1, "arm_b_hits": 1, "arm_b_trials": 1},
+            ]
+        }
+        with self.assertRaises(ValueError):
+            self.bench.plan_replicates_from_pilot(pilot_n1, target_lift=0.2)
+        pl_ov = self.bench.plan_replicates_from_pilot(pilot_n1, target_lift=0.2, icc=0.0)
+        self.assertEqual("explicit_override", pl_ov["pilot"]["icc_source"])
+        self.assertEqual(0.0, pl_ov["icc"])
+
+        # 4. Deterministic icc == 1.0 pilot clamps cleanly without ValueError
+        pilot_det = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 4, "arm_b_hits": 4, "arm_b_trials": 4},
+                {"case": "c2", "defect": "d1", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 4, "arm_b_hits": 4, "arm_b_trials": 4},
+            ]
+        }
+        pl_det = self.bench.plan_replicates_from_pilot(pilot_det, target_lift=0.2)
+        self.assertTrue(pl_det["pilot"]["pilot_icc_clamped"])
+        self.assertFalse(pl_det["replicates_reachable_at_icc"])
+
+        # 5. CLI --from-pilot + --icc 0.0 works via _parser() default=None
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "pilot.json"
+            p.write_text(json.dumps(pilot_det), encoding="utf-8")
+            r = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "plan-replicates", "--from-pilot", str(p), "--target-lift", "0.2", "--icc", "0.0"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r.returncode, r.stderr)
+            cli_pl = json.loads(r.stdout)
+            self.assertEqual(0.0, cli_pl["icc"])
+            self.assertEqual("explicit_override", cli_pl["pilot"]["icc_source"])
+
+    def test_release_gate_direction_fp_normalization_and_pilot_validation(self):
+        # 1. release_gate rejects significant negative cluster-robust Student-t even when multi-defect cases lift pooled recall
+        neg_cluster_defects = []
+        for idx in range(5):
+            neg_cluster_defects.append(
+                {"case": "mega_d", "defect": f"md{idx}", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 10, "arm_b_hits": 10, "arm_b_trials": 10}
+            )
+            neg_cluster_defects.append(
+                {"case": "mega_h", "defect": f"mh{idx}", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 10, "arm_b_hits": 10, "arm_b_trials": 10}
+            )
+        for i in range(12):
+            neg_cluster_defects.append(
+                {"case": f"reg_d{i}", "defect": "d1", "split": "dev", "arm_a_hits": 5, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6}
+            )
+        neg_cluster_defects.append(
+            {"case": "reg_h1", "defect": "d1", "split": "heldout", "arm_a_hits": 5, "arm_a_trials": 6, "arm_b_hits": 1, "arm_b_trials": 6}
+        )
+        sc_neg_t = self.bench.score_ab(
+            {
+                "defects": neg_cluster_defects,
+                "clean_cases": [
+                    {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+                    {"case": "cn2", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+                ],
+            },
+            min_replicates=6,
+            suite_role="release_gate",
+        )
+        cr_neg = sc_neg_t["splits"]["all"]["cluster_robust_paired_inference"]
+        self.assertLess(cr_neg["t_stat"], 0.0)
+        self.assertLess(cr_neg["p_two_sided"], 0.05)
+        self.assertGreater(sc_neg_t["splits"]["all"]["delta"], 0.0)
+        self.assertGreater(sc_neg_t["splits"]["heldout"]["delta"], 0.0)
+        self.assertNotEqual("supported", sc_neg_t["verdict"])
+        self.assertTrue(any("non-positive" in msg for msg in sc_neg_t["release_gate_failures"]))
+
+        # 2. Partial FP coverage (unannotated clean failure -> fp_totals_known=False) still catches defect FP rate regression,
+        #    and annotated defect-case FP regression is caught even when aggregate guardrails claim fewer total FPs
+        partial_defect_fp_reg = {
+            "defects": [
+                {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10, "arm_a_fp": 0, "arm_b_fp": 5},
+                {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10, "arm_a_fp": 0, "arm_b_fp": 5},
+                {"case": "h2", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10, "arm_a_fp": 0, "arm_b_fp": 5},
+            ],
+            "clean_cases": [
+                {"case": "cn1", "split": "dev", "arm_a_ok": 5, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+            ],
+        }
+        sc_def_fp = self.bench.score_ab(partial_defect_fp_reg, min_replicates=6)
+        self.assertFalse(sc_def_fp["precision"]["fp_totals_known"])
+        self.assertEqual("regression", sc_def_fp["verdict"])
+        self.assertTrue(any("defect-case false-positive" in msg for msg in sc_def_fp["guardrails"]["issues"]))
+
+        masked_defect_fp_reg = {
+            "defects": [
+                {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 2, "arm_a_trials": 10, "arm_b_hits": 8, "arm_b_trials": 10, "arm_a_fp": 0, "arm_b_fp": 5},
+                {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 2, "arm_a_trials": 10, "arm_b_hits": 8, "arm_b_trials": 10},
+            ],
+            "guardrails": {"arm_a_false_positives": 20, "arm_b_false_positives": 6},
+        }
+        sc_masked_fp = self.bench.score_ab(masked_defect_fp_reg, min_replicates=6)
+        self.assertEqual("regression", sc_masked_fp["verdict"])
+        self.assertTrue(any("defect-case false-positive" in msg for msg in sc_masked_fp["guardrails"]["issues"]))
+
+        # Contradictory explicit guardrails FPs (below partial/implied totals or conflicting with complete per-case totals) raise ValueError
+        with self.assertRaises(ValueError):
+            self.bench.score_ab(
+                {
+                    "defects": masked_defect_fp_reg["defects"],
+                    "guardrails": {"arm_a_false_positives": 5, "arm_b_false_positives": 1},
+                },
+                min_replicates=6,
+            )
+        with self.assertRaises(ValueError):
+            self.bench.score_ab(
+                {
+                    "defects": [
+                        {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+                        {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+                    ],
+                    "clean_cases": [
+                        {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 4, "arm_b_trials": 6},
+                    ],
+                    "guardrails": {"arm_a_false_positives": 0, "arm_b_false_positives": 0},
+                },
+                min_replicates=6,
+            )
+        with self.assertRaises(ValueError):
+            self.bench.score_ab(
+                {
+                    "defects": [
+                        {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 1},
+                        {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 1},
+                    ],
+                    "guardrails": {"arm_a_false_positives": 10, "arm_b_false_positives": 2},
+                },
+                min_replicates=6,
+            )
+
+        # 3. Partial held-out FP annotations cannot cherry-pick precision_supported
+        partial_ho_fp = {
+            "defects": [
+                {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0}
+                for i in range(6)
+            ] + [
+                {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6}
+                for i in range(6, 8)
+            ],
+            "guardrails": {"arm_a_false_positives": 12, "arm_b_false_positives": 0},
+        }
+        sc_partial_ho_diag = self.bench.score_ab(partial_ho_fp, min_replicates=6, suite_role="dev_diagnostic")
+        self.assertFalse(sc_partial_ho_diag["precision"]["fp_heldout_complete"])
+        self.assertLess(sc_partial_ho_diag["precision"]["fp_sign_flip_heldout"]["p_two_sided"], 0.05)
+        self.assertNotEqual("precision_supported", sc_partial_ho_diag["verdict"])
+
+        sc_partial_ho_rg = self.bench.score_ab(partial_ho_fp, min_replicates=6, suite_role="release_gate")
+        self.assertNotEqual("precision_supported", sc_partial_ho_rg["verdict"])
+        self.assertTrue(any("complete false-positive annotations" in m for m in sc_partial_ho_rg["release_gate_failures"]))
+
+        # 4. Single improved clean case & clustered clean skew are blocked from precision_supported
+        single_clean_win = {
+            "defects": [
+                {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+                {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+                {"case": "h2", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+            ],
+            "clean_cases": [
+                {"case": "cn_tied", "split": "dev", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+                {"case": "cn_ho", "split": "heldout", "arm_a_ok": 0, "arm_a_trials": 30, "arm_b_ok": 30, "arm_b_trials": 30},
+            ],
+        }
+        sc_single_clean = self.bench.score_ab(single_clean_win, min_replicates=6, suite_role="dev_diagnostic")
+        self.assertLess(sc_single_clean["precision"]["clean_fisher_p"], 0.001)
+        self.assertEqual(1, sc_single_clean["precision"]["improved_clean_cases"])
+        self.assertNotEqual("precision_supported", sc_single_clean["verdict"])
+
+        skewed_clean_rg = {
+            "defects": single_clean_win["defects"],
+            "clean_cases": [
+                {"case": "cn_h1", "split": "heldout", "arm_a_ok": 0, "arm_a_trials": 30, "arm_b_ok": 1, "arm_b_trials": 30},
+                {"case": "cn_h2", "split": "heldout", "arm_a_ok": 0, "arm_a_trials": 30, "arm_b_ok": 29, "arm_b_trials": 30},
+            ],
+        }
+        sc_skewed_clean = self.bench.score_ab(skewed_clean_rg, min_replicates=6, suite_role="release_gate")
+        self.assertLess(sc_skewed_clean["precision"]["clean_fisher_p"], 0.001)
+        self.assertGreater(sc_skewed_clean["precision"]["clean_cluster_robust"]["p_two_sided"], 0.05)
+        self.assertNotEqual("precision_supported", sc_skewed_clean["verdict"])
+        self.assertTrue(any("case-cluster t-test" in m for m in sc_skewed_clean["release_gate_failures"]))
+
+        # 5. Identical per-trial FP rates across unequal trials (4/8 vs 3/6) cannot pass precision_supported
+        asym_fp = {
+            "defects": [
+                {"case": f"d{i}", "defect": "o", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 8, "arm_b_hits": 3, "arm_b_trials": 6, "arm_a_fp": 0, "arm_b_fp": 0}
+                for i in range(2)
+            ] + [
+                {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 8, "arm_b_hits": 3, "arm_b_trials": 6, "arm_a_fp": 0, "arm_b_fp": 0}
+                for i in range(2)
+            ],
+            "clean_cases": [
+                {"case": f"cn{i}", "split": "heldout", "arm_a_ok": 4, "arm_a_trials": 8, "arm_b_ok": 3, "arm_b_trials": 6, "arm_a_fp": 4, "arm_b_fp": 3}
+                for i in range(6)
+            ],
+        }
+        sc_asym = self.bench.score_ab(asym_fp, min_replicates=6, suite_role="release_gate")
+        self.assertEqual("inconclusive", sc_asym["verdict"])
+        self.assertEqual(0.0, sc_asym["precision"]["fp_sign_flip_heldout"]["mean_diff"])
+        self.assertEqual(1.0, sc_asym["precision"]["fp_sign_flip_heldout"]["p_two_sided"])
+
+        # 6. Multi-defect Jeffreys SE floor is invariant to splitting one shared run into N identical defect rows
+        one_def = self.bench.score_ab(
+            {
+                "defects": [
+                    {"case": "c1", "defect": "d0", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6},
+                    {"case": "c2", "defect": "d0", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6},
+                ]
+            },
+            min_replicates=6,
+        )
+        ten_def = self.bench.score_ab(
+            {
+                "defects": [
+                    {"case": cid, "defect": f"d{k}", "split": sp, "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6}
+                    for cid, sp in (("c1", "dev"), ("c2", "heldout"))
+                    for k in range(10)
+                ]
+            },
+            min_replicates=6,
+        )
+        self.assertEqual(
+            one_def["splits"]["all"]["cluster_robust_paired_inference"],
+            ten_def["splits"]["all"]["cluster_robust_paired_inference"],
+        )
+
+        # 7. eval_report TL;DR Surfaces release_gate_failures on directional_positive & inconclusive instead of masking them
+        rep_spec = importlib.util.spec_from_file_location("eval_report", SCRIPT_PATH.parent / "eval_report.py")
+        eval_report = importlib.util.module_from_spec(rep_spec)
+        rep_spec.loader.exec_module(eval_report)
+        sc_dir_blocked = self.bench.score_ab(
+            {
+                "defects": [
+                    {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 20, "arm_b_hits": 20, "arm_b_trials": 20},
+                    {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 20, "arm_b_hits": 20, "arm_b_trials": 20},
+                ],
+                "guardrails": {"arm_a_clean_ok": 12, "arm_a_clean_trials": 12, "arm_b_clean_ok": 12, "arm_b_clean_trials": 12},
+            },
+            min_replicates=6,
+            suite_role="release_gate",
+        )
+        self.assertEqual("directional_positive", sc_dir_blocked["verdict"])
+        self.assertTrue(sc_dir_blocked["release_gate_failures"])
+        _, _, next_dir = eval_report._build_plain_tldr(sc_dir_blocked, None, None)
+        self.assertIn("Blocked by release_gate", next_dir)
+        self.assertNotIn("luck chance is still above 5%", next_dir)
+
+        _, _, next_inc = eval_report._build_plain_tldr(sc_partial_ho_rg, None, None)
+        self.assertIn("Blocked by release_gate", next_inc)
+        self.assertIn("complete false-positive annotations", next_inc)
+
+        fdist_blocked = self.bench.fisher_exact_distribution(0, 40, 40, 0)
+        html_blocked = eval_report.render_html_report(sc_dir_blocked, fisher_dist=fdist_blocked)
+        self.assertIn("Blocked by Release Gate", html_blocked)
+        self.assertIn("Release gate blocked:", html_blocked)
+        self.assertNotIn("Promising — Needs More Data", html_blocked)
+
+        # 8. plan_replicates_from_pilot rejects negative, NaN, and bool paired_corr even when icc is None
+        pilot = {
+            "defects": [
+                {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 4, "arm_b_hits": 3, "arm_b_trials": 4},
+                {"case": "c2", "defect": "d1", "split": "heldout", "arm_a_hits": 2, "arm_a_trials": 4, "arm_b_hits": 4, "arm_b_trials": 4},
+            ]
+        }
+        for bad_pc in (-0.1, float("nan"), False, 1.0):
+            with self.subTest(bad_paired_corr=bad_pc):
+                with self.assertRaises(ValueError):
+                    self.bench.plan_replicates_from_pilot(pilot, target_lift=0.2, paired_corr=bad_pc)
+
+        # 9. Unpaired guardrails FP keys raise ValueError
+        for bad_gr in ({"arm_a_false_positives": 5}, {"arm_b_false_positives": 5}):
+            with self.subTest(bad_guardrails=bad_gr):
+                with self.assertRaises(ValueError):
+                    self.bench.score_ab({"defects": asym_fp["defects"], "guardrails": bad_gr}, min_replicates=6)
+
+        # 10. anytime_e_process([]) includes consistent 'first_stop_decision': None key
+        empty_ep = self.bench.anytime_e_process([])
+        self.assertIn("first_stop_decision", empty_ep)
+        self.assertIsNone(empty_ep["first_stop_decision"])
+
 
 if __name__ == "__main__":
     unittest.main()

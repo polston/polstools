@@ -144,7 +144,7 @@ jobs:
             exit 0
           fi
           changed=$(git diff --name-only "$base" HEAD)
-          if printf '%s\n' "$changed" | grep -Eq '^(plugins/p/retro_eval/|plugins/p/rubrics/|plugins/p/requirements-eval\.txt$|plugins/p/tests/test_eval_|\.github/workflows/validate\.yml$)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(plugins/p/retro_eval/|plugins/p/rubrics/|plugins/p/requirements-eval\.txt$|plugins/p/skills/building-evals/scripts/|plugins/p/tests/test_eval_|\.github/workflows/validate\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

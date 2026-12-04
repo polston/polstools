@@ -71,7 +71,7 @@ before its scores can justify changing a prompt, skill, or workflow:
 5. **Do not skimp on replicates or statistical power.**
    Never declare a winner from a single trial or a single ensemble draw.
    - Plan sample size first with
-     `<python> <skill-root>/scripts/eval_bench.py plan-replicates --cases <N> --baseline-rate <P0> --target-lift <DELTA> [--icc <RHO>]`.
+     `<python> <skill-root>/scripts/eval_bench.py plan-replicates [--cases <N> --baseline-rate <P0>] --target-lift <DELTA> [--icc <RHO>] [--paired-corr <R>] [--from-pilot <results.json>]`.
      Pass `--icc` (e.g. `0.3`–`0.6`) to check Kish's design effect and see when
      adding more independent cases is required rather than more replicates of
      the same cases.
@@ -80,7 +80,7 @@ before its scores can justify changing a prompt, skill, or workflow:
      `>= 100` total independent agent evaluations for multi-case benchmarks)
      when fanning out parallel workers.
    - Score with
-     `<python> <skill-root>/scripts/eval_bench.py score-ab --results <results.json>`
+     `<python> <skill-root>/scripts/eval_bench.py score-ab --results <results.json> [--suite-role dev_diagnostic|release_gate]`
      to compute Wilson 95% confidence intervals, Newcombe-Wilson difference CIs,
      exact two-sided Fisher p-values, case-level exact paired sign-flip
      permutation p-values (valid under intra-case correlation), anytime-valid
@@ -97,7 +97,7 @@ before its scores can justify changing a prompt, skill, or workflow:
      after any batch of cases to decide `stop_supported`, `stop_regression`, or
      `continue` without inflating Type I error from peeking.
    - Generate a zero-dependency interactive HTML report with
-     `<python> <skill-root>/scripts/eval_bench.py report --results <results.json> [--suite <suite.json> --weak-recall <rate> --non-inferiority-margin <delta>] --out <report.html>`
+     `<python> <skill-root>/scripts/eval_bench.py report --results <results.json> [--suite <suite.json> --weak-recall <rate> --non-inferiority-margin <delta> --suite-role dev_diagnostic|release_gate] --out <report.html>`
      to visually inspect ceiling saturation, dev vs. held-out CIs, exact Fisher
      tail bars, case-level paired deltas, anytime-valid e-value curves,
      non-inferiority/cost panels, and interactive power/ICC curves.
@@ -135,5 +135,5 @@ before its scores can justify changing a prompt, skill, or workflow:
   `{"cases": [{"id": "c1", "split": "dev" | "heldout", "expected_verdict": "has-issues" | "good", "oracle_defects": ["key1"]}]}`
   (`good` cases must declare `oracle_defects: []`; `has-issues` cases must declare at least one key; `heldout` must include at least one positive case).
 - `results.json` (for `score-ab` / `sequential-check` / `report`):
-  `{"defects": [{"case": "c1", "defect": "key1", "split": "dev" | "heldout", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6, "lang": ".py", "context_sufficient": true, "arm_a_fp": 2, "arm_b_fp": 0, "arm_a_cost": 42000, "arm_b_cost": 15000}], "guardrails": {"arm_a_false_positives": 0, "arm_b_false_positives": 0, "arm_a_harmful_fixes": 0, "arm_b_harmful_fixes": 0, "arm_a_clean_ok": 15, "arm_a_clean_trials": 16, "arm_b_clean_ok": 12, "arm_b_clean_trials": 12}, "cost": {"metric": "context_read", "unit": "bytes/case"}, "paired_counts": {"n11": 50, "n10": 1, "n01": 1, "n00": 8}}`
-  (each `(case, defect)` pair must be unique, and each `case` must belong to a single split; `lang`, `category`, `context_sufficient`, paired `arm_a_fp`/`arm_b_fp`, per-row `arm_a_cost`/`arm_b_cost` sharing `cost.metric`/`cost.unit` (or aggregate `cost.arm_a_cost`/`cost.arm_b_cost` when per-row costs are omitted; if both are given they must agree), and `paired_counts` are optional and unlock the observable split, language breakdown, per-case FP and scale-invariant cost sign-flip tests, held-out & outlier-gated `efficiency_supported` / `precision_supported` verdicts, Tango paired non-inferiority, cost presumption warnings, and interactive report filters).
+  `{"suite_role": "dev_diagnostic" | "release_gate", "defects": [{"case": "c1", "defect": "key1", "split": "dev" | "heldout", "arm_a_hits": 2, "arm_a_trials": 8, "arm_b_hits": 5, "arm_b_trials": 6, "lang": ".py", "context_sufficient": true, "arm_a_fp": 2, "arm_b_fp": 0, "arm_a_cost": 42000, "arm_b_cost": 15000}], "clean_cases": [{"case": "clean1", "split": "dev" | "heldout", "arm_a_ok": 4, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0}], "guardrails": {"arm_a_false_positives": 4, "arm_b_false_positives": 0, "arm_a_harmful_fixes": 0, "arm_b_harmful_fixes": 0, "arm_a_clean_ok": 4, "arm_a_clean_trials": 6, "arm_b_clean_ok": 6, "arm_b_clean_trials": 6}, "cost": {"metric": "context_read", "unit": "bytes/case"}, "paired_counts": {"n11": 50, "n10": 1, "n01": 1, "n00": 8}}`
+  (each `(case, defect)` pair must be unique, each `case` must belong to a single split, and `clean_cases` IDs must not collide with `defects`; `suite_role`, `clean_cases`, `lang`, `category`, `context_sufficient`, paired `arm_a_fp`/`arm_b_fp`, per-row `arm_a_cost`/`arm_b_cost` sharing `cost.metric`/`cost.unit` (or aggregate `cost.arm_a_cost`/`cost.arm_b_cost` when per-row costs are omitted; if both are given they must agree), and `paired_counts` are optional and unlock `release_gate` cluster-robust / case-count promotion checks, split-verified `clean_cases` specificity checks, the observable split, language breakdown, per-case FP and scale-invariant cost sign-flip tests, held-out & outlier-gated `efficiency_supported` / `precision_supported` verdicts, Tango paired non-inferiority, cost presumption warnings, and interactive report filters).
