@@ -26,7 +26,10 @@ restate either in an adapter or improvise their behavior.
    requirements-only specification; zero or more `exclude:` values identify
    author-only context. Exclude author rationale, progress, prior reviews, and
    remediation history from the target itself and from repository grounding.
-   For a Git range, append matching pathspec exclusions before packet rendering.
+   For a Git range, `adequacy_review.py` idempotently appends matching
+   `:(exclude)` pathspecs when rendering prompts (force Git-range handling
+   on a range ending in a file-like suffix with trailing ` --`, or
+   disambiguate a file containing `..` with a leading `./`).
    Never rely only on keeping the sealed spec clean.
 2. Identify the active harness from session context. Read exactly one adapter:
    - Claude Code: `references/claude-code.md`

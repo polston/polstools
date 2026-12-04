@@ -40,6 +40,61 @@ SCHEMA_KEYWORDS = {
 }
 SCHEMA_TYPES = {"array", "integer", "object", "string"}
 LINE_BOUNDARIES = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_NON_REF_FILE_EXTENSIONS = frozenset(
+    {
+        ".bat",
+        ".c",
+        ".cfg",
+        ".cmd",
+        ".cpp",
+        ".cs",
+        ".css",
+        ".csv",
+        ".env",
+        ".gif",
+        ".go",
+        ".gz",
+        ".h",
+        ".hpp",
+        ".html",
+        ".ini",
+        ".java",
+        ".jpeg",
+        ".jpg",
+        ".js",
+        ".json",
+        ".jsx",
+        ".kt",
+        ".lock",
+        ".log",
+        ".md",
+        ".pdf",
+        ".php",
+        ".png",
+        ".ps1",
+        ".py",
+        ".rb",
+        ".rs",
+        ".rst",
+        ".scss",
+        ".sh",
+        ".sql",
+        ".svg",
+        ".tar",
+        ".toml",
+        ".ts",
+        ".tsx",
+        ".txt",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".zip",
+    }
+)
+_EXPLICIT_GIT_SEPARATOR_RE = re.compile(r"^(\S+)\s+--(?:\s+(.*))?$")
+_PATHSPEC_TOKEN_RE = re.compile(r'"(?:\\.|[^"])*"|\'(?:\\.|[^\'])*\'|\S+')
+_EXCLUDE_MAGIC_RE = re.compile(r"^:\(([^)]*)\)(.*)$")
+_REDUNDANT_DOT_SLASH_RE = re.compile(r"(?:^|(?<=[\s,;]))(?:\./)+")
 
 
 def _validate_schema_keywords(schema, label):
@@ -620,7 +675,126 @@ def _normalize_exclusions(exclusions):
         return []
     if not isinstance(exclusions, list):
         raise ContractError("exclusions must be an array of non-empty strings")
-    return [_required_text(item, "exclusion") for item in exclusions]
+    normalized = []
+    for item in exclusions:
+        value = _required_text(item, "exclusion")
+        if value.startswith("-"):
+            raise ContractError("exclusion must not start with '-'")
+        normalized.append(value)
+    return normalized
+
+
+def _is_git_rev_range(spec, *, allow_file_extension=False):
+    if not spec or any(ch.isspace() for ch in spec) or "\\" in spec:
+        return False
+    separator = "..." if "..." in spec else ".."
+    if separator not in spec:
+        return False
+    parts = spec.split(separator)
+    if len(parts) != 2:
+        return False
+    left, right = parts
+    if not left or not right or ".." in left or ".." in right:
+        return False
+    if left.endswith(".") or right.startswith("."):
+        return False
+    for side in (left, right):
+        if any(segment in ("", ".", "..") for segment in side.split("/")):
+            return False
+    if not allow_file_extension:
+        tail = right.rsplit("/", 1)[-1]
+        if "." in tail:
+            ext = "." + tail.rsplit(".", 1)[1].lower()
+            if ext in _NON_REF_FILE_EXTENSIONS:
+                return False
+    return True
+
+
+def _normalize_git_exclusion_path(entry):
+    text = entry.replace("\\", "/")
+    magic = _EXCLUDE_MAGIC_RE.match(text)
+    if magic and "exclude" in [part.strip() for part in magic.group(1).split(",")]:
+        stripped = magic.group(2)
+    elif text.startswith(":!"):
+        stripped = text[2:]
+    else:
+        stripped = text
+    while stripped.startswith("./") and len(stripped) > 2:
+        stripped = stripped[2:]
+    return stripped or text
+
+
+def _extract_existing_git_exclusions(tail):
+    existing = set()
+    for raw in _PATHSPEC_TOKEN_RE.findall(tail):
+        token = raw
+        if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+            token = token[1:-1].replace('\\"', '"')
+        elif len(token) >= 2 and token[0] == "'" and token[-1] == "'":
+            token = token[1:-1]
+        magic = _EXCLUDE_MAGIC_RE.match(token)
+        if magic and "exclude" in [part.strip() for part in magic.group(1).split(",")]:
+            existing.add(_normalize_git_exclusion_path(token))
+        elif token.startswith(":!"):
+            existing.add(_normalize_git_exclusion_path(token))
+    return existing
+
+
+def _format_git_exclude_pathspec(norm_path):
+    escaped = norm_path.replace('"', '\\"')
+    return f'":(exclude){escaped}"'
+
+
+def _render_target_for_prompt(target, exclusions):
+    if not exclusions:
+        return target
+    match = _EXPLICIT_GIT_SEPARATOR_RE.match(target)
+    if match:
+        head = match.group(1)
+        tail = (match.group(2) or "").strip()
+        if not _is_git_rev_range(head, allow_file_extension=True):
+            return target
+        seen = _extract_existing_git_exclusions(tail)
+        missing = []
+        for entry in exclusions:
+            norm_path = _normalize_git_exclusion_path(entry)
+            if norm_path not in seen:
+                seen.add(norm_path)
+                missing.append(_format_git_exclude_pathspec(norm_path))
+        if not missing:
+            return target
+        parts = [head, "--"]
+        if tail:
+            parts.append(tail)
+        parts.extend(missing)
+        return " ".join(parts)
+    if not _is_git_rev_range(target, allow_file_extension=False):
+        return target
+    seen = set()
+    missing = []
+    for entry in exclusions:
+        norm_path = _normalize_git_exclusion_path(entry)
+        if norm_path not in seen:
+            seen.add(norm_path)
+            missing.append(_format_git_exclude_pathspec(norm_path))
+    if not missing:
+        return target
+    return " ".join([target, "--", *missing])
+
+
+def _normalize_where(value):
+    text = _optional_text(value, "finding where")
+    if not text:
+        return ""
+    text = text.replace("`", "").strip()
+    if not text:
+        return ""
+    text = text.replace("\\", "/")
+    return _REDUNDANT_DOT_SLASH_RE.sub("", text)
+
+
+def _first_present(items, field):
+    return next((item[field] for item in items if item.get(field)), "")
 
 
 def _reviewer_prompt(
@@ -634,10 +808,11 @@ def _reviewer_prompt(
     use_secondary_lens=False,
 ):
     review = contract["review"]
+    rendered_target = _render_target_for_prompt(target, exclusions)
     lines = [
         review["preamble"],
         "",
-        review["target_line"].format(target=target),
+        review["target_line"].format(target=rendered_target),
         review["target_instruction"],
     ]
     lines.append(
@@ -693,6 +868,8 @@ def build_packet(harness, target, spec="", repo="", reviewers=None, exclusions=N
         raise ContractError("unsupported harness: " + str(harness))
     contract = load_contract()
     target = _required_text(target, "target")
+    if target.startswith("-"):
+        raise ContractError("target must not start with '-'")
     spec = _optional_text(spec, "spec")
     repo = _optional_text(repo, "repo")
     exclusions = _normalize_exclusions(exclusions)
@@ -706,10 +883,12 @@ def build_packet(harness, target, spec="", repo="", reviewers=None, exclusions=N
         "exclusions": exclusions,
         "reviewers": count,
     }
+    digest = contract_sha256()
     run_id = _json_sha256(
-        {"contract_sha256": contract_sha256(), "input": invocation}
+        {"contract_sha256": digest, "input": invocation}
     )
     secondary_min = contract["review"]["secondary_lens_min_reviewers"]
+    primary_count = (count + 1) // 2
     requests = []
     for index in range(count):
         request_id = _json_sha256(
@@ -717,7 +896,7 @@ def build_packet(harness, target, spec="", repo="", reviewers=None, exclusions=N
         )
         schema = copy.deepcopy(contract["reviewer_schema"])
         schema["properties"]["request_id"]["const"] = request_id
-        use_secondary = count >= secondary_min and index >= (count // 2)
+        use_secondary = count >= secondary_min and index >= primary_count
         prompt = _reviewer_prompt(
             contract,
             target,
@@ -737,7 +916,7 @@ def build_packet(harness, target, spec="", repo="", reviewers=None, exclusions=N
         )
     canonical = {
         "contract_version": contract["contract_version"],
-        "contract_sha256": contract_sha256(),
+        "contract_sha256": digest,
         "run_id": run_id,
         "input": invocation,
         "review_requests": requests,
@@ -759,7 +938,7 @@ def _validate_review(review, index, contract, request_id):
         title = _optional_text(finding.get("title", ""), "finding title")
         issue = _required_text(finding.get("issue"), "finding issue")
         severity = finding.get("severity")
-        where = _optional_text(finding.get("where", ""), "finding where")
+        where = _normalize_where(finding.get("where", ""))
         concrete_trigger = _optional_text(
             finding.get("concrete_trigger", ""), "finding concrete_trigger"
         )
@@ -878,8 +1057,11 @@ def build_distiller_request(reviews, packet):
     schema["properties"]["reviews_sha256"]["const"] = reviews_sha256
     review_cfg = contract["review"]
     invocation = packet["canonical"]["input"]
+    rendered_target = _render_target_for_prompt(
+        invocation["target"], invocation["exclusions"]
+    )
     context_lines = [
-        review_cfg["target_line"].format(target=invocation["target"]),
+        review_cfg["target_line"].format(target=rendered_target),
         review_cfg["spec_present"].format(spec=invocation["spec"])
         if invocation["spec"]
         else review_cfg["spec_absent"],
@@ -966,7 +1148,15 @@ def _clip_headline(text, max_chars):
     return trimmed.rstrip(" ,;:") + "..."
 
 
-def _dedupe_phrases(items, *, min_tokens=3, min_overlap=3, jaccard_min=0.35, containment_min=0.55):
+def _dedupe_phrases(
+    items,
+    *,
+    min_tokens=3,
+    min_overlap=3,
+    jaccard_min=0.35,
+    containment_min=0.55,
+    prefer_longer=False,
+):
     clusters = []
     for item in items:
         normalized = " ".join(item.lower().split()).rstrip(".")
@@ -986,6 +1176,9 @@ def _dedupe_phrases(items, *, min_tokens=3, min_overlap=3, jaccard_min=0.35, con
                         break
         if matched is None:
             clusters.append({"norm": normalized, "tokens": tokens, "rep": item})
+        elif prefer_longer:
+            if len(item) > len(matched["rep"]):
+                matched["rep"] = item
         elif len(item) < len(matched["rep"]):
             matched["rep"] = item
     return [cluster["rep"] for cluster in clusters]
@@ -1000,26 +1193,56 @@ def _display_finding(
     severity_override=None,
     verified_agreement_template=None,
 ):
-    representative = min(
-        group,
-        key=lambda item: (severity_rank[item["severity"]], item["reviewer"], item["order"]),
-    )
-    raw_title = representative.get("title") or next(
-        (item["title"] for item in group if item.get("title")), ""
-    )
+    if severity_override is not None:
+        target_rank = severity_rank[severity_override]
+        candidates = sorted(
+            [
+                item
+                for item in group
+                if severity_rank[item["severity"]] >= target_rank
+            ]
+            or group,
+            key=lambda item: (
+                abs(severity_rank[item["severity"]] - target_rank),
+                item["reviewer"],
+                item["order"],
+            ),
+        )
+        representative = candidates[0]
+    else:
+        candidates = sorted(
+            group,
+            key=lambda item: (
+                severity_rank[item["severity"]],
+                item["reviewer"],
+                item["order"],
+            ),
+        )
+        representative = candidates[0]
+    ordered_sources = []
+    for source in (representative, *candidates, *group):
+        if all(source is not seen for seen in ordered_sources):
+            ordered_sources.append(source)
+    raw_title = _first_present(ordered_sources, "title")
     if not raw_title:
         first_sentence = re.split(r"(?<=[.!?])\s+", representative["issue"], maxsplit=1)[0]
         raw_title = first_sentence.rstrip(".")
     title = _clip_headline(raw_title, title_max_chars)
-    trigger = representative.get("concrete_trigger") or next(
-        (item["concrete_trigger"] for item in group if item.get("concrete_trigger")), ""
-    )
+    where = _first_present(ordered_sources, "where")
+    trigger = _first_present(ordered_sources, "concrete_trigger")
     raw_fixes = [
         item["suggested_fix"]
         for item in sorted(group, key=lambda it: (it["reviewer"], it["order"]))
         if item.get("suggested_fix")
     ]
-    fixes = _dedupe_phrases(raw_fixes, min_tokens=3, min_overlap=3, jaccard_min=0.35, containment_min=0.60)
+    fixes = _dedupe_phrases(
+        raw_fixes,
+        min_tokens=3,
+        min_overlap=3,
+        jaccard_min=0.35,
+        containment_min=0.60,
+        prefer_longer=True,
+    )
     agreement = "%d/%d" % (len({item["reviewer"] for item in group}), total)
     if verified_agreement_template:
         agreement = verified_agreement_template.format(agreement=agreement)
@@ -1027,7 +1250,7 @@ def _display_finding(
         "title": title,
         "issue": representative["issue"],
         "severity": severity_override or representative["severity"],
-        "where": representative["where"],
+        "where": where,
         "agreement": agreement,
     }
     if trigger:
@@ -1040,6 +1263,7 @@ def _display_finding(
 _UNCHECKED_STOPWORDS = frozenset(
     {
         "a",
+        "against",
         "all",
         "also",
         "an",
@@ -1052,9 +1276,17 @@ _UNCHECKED_STOPWORDS = frozenset(
         "because",
         "been",
         "by",
+        "checked",
+        "could",
+        "did",
+        "executed",
+        "exercised",
         "for",
         "from",
         "full",
+        "had",
+        "has",
+        "have",
         "in",
         "into",
         "is",
@@ -1067,17 +1299,24 @@ _UNCHECKED_STOPWORDS = frozenset(
         "on",
         "only",
         "or",
+        "performed",
         "rather",
         "such",
+        "tested",
         "than",
         "that",
         "the",
         "this",
         "to",
+        "unchecked",
+        "untested",
+        "unverified",
+        "verified",
         "via",
         "was",
         "were",
         "with",
+        "without",
     }
 )
 
@@ -1208,10 +1447,20 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
         group = cluster["findings"]
         verification = cluster["verification"]
         verification_reason = cluster["verification_reason"]
-        reviewers = len({item["reviewer"] for item in group})
-        severity = min(severity_rank[item["severity"]] for item in group)
+        reviewer_sevs = {}
+        for item in group:
+            rank = severity_rank[item["severity"]]
+            reviewer = item["reviewer"]
+            if reviewer not in reviewer_sevs or rank < reviewer_sevs[reviewer]:
+                reviewer_sevs[reviewer] = rank
+        reviewers = len(reviewer_sevs)
+        sorted_ranks = sorted(reviewer_sevs.values())
+        max_severity = sorted_ranks[0]
         first_seen = min((item["reviewer"], item["order"]) for item in group)
-        is_blocking = severity_order[severity] in blocking_sevs
+        has_blocking = severity_order[max_severity] in blocking_sevs
+        blocking_reviewers = sum(
+            1 for rank in sorted_ranks if severity_order[rank] in blocking_sevs
+        )
         if verification == refuted_label:
             disp = _display_finding(group, len(checked), severity_rank, title_max_chars)
             filtered.append(
@@ -1223,10 +1472,19 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
                 }
             )
             continue
+        severity = max_severity
         severity_override = None
         verified_promoted = False
         if verification == downgrade_label:
-            disp = _display_finding(group, len(checked), severity_rank, title_max_chars)
+            severity = downgraded_rank
+            severity_override = downgraded_sev
+            disp = _display_finding(
+                group,
+                len(checked),
+                severity_rank,
+                title_max_chars,
+                severity_override=severity_override,
+            )
             filtered.append(
                 {
                     "title": disp["title"],
@@ -1235,13 +1493,19 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
                     "reason": verification_reason or distillation["filtered_default_reason"],
                 }
             )
-            severity = downgraded_rank
-            severity_override = downgraded_sev
             bucket = "contested"
-        elif verification == confirmed_label and is_blocking:
+        elif verification == confirmed_label and has_blocking:
             bucket = "stable"
-            verified_promoted = reviewers < threshold
+            if blocking_reviewers >= threshold:
+                severity = sorted_ranks[threshold - 1]
+                if severity != max_severity:
+                    severity_override = severity_order[severity]
+            else:
+                verified_promoted = True
         elif reviewers >= threshold:
+            severity = sorted_ranks[threshold - 1]
+            if severity != max_severity:
+                severity_override = severity_order[severity]
             bucket = "stable"
         else:
             bucket = "contested"
