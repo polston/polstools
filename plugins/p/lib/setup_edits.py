@@ -186,8 +186,10 @@ def restore_edit(data, item):
     if digest(data) == item["original"]:
         return data
     if data is None:
-        if "target" in item and not Path(item["target"]).parent.exists():
-            return None
+        if "target" in item:
+            target = Path(item["target"])
+            if not target.exists() and not target.is_symlink():
+                return None
         raise ValueError("owned settings disappeared")
     if digest(data) == item["applied"] and not item.get("legacy"):
         if item["original"] is None:

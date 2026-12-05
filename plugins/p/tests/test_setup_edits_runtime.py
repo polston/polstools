@@ -1,5 +1,7 @@
 """Byte preservation and bounded standalone dispatch regressions."""
 
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 import shutil
@@ -61,7 +63,8 @@ class SettingsTests(unittest.TestCase):
 
     def test_standalone_teardown_after_manual_removal(self):
         for harness, removed in (("claude", "hook"), ("codex", "hook"),
-                                 ("claude", "profile"), ("claude", "file")):
+                                 ("claude", "profile"), ("claude", "file"),
+                                 ("claude", "file-scoped")):
             with self.subTest(harness=harness, removed=removed):
                 fixture = test_setup.LauncherTests()
                 self.addCleanup(fixture.doCleanups)
@@ -81,22 +84,28 @@ class SettingsTests(unittest.TestCase):
                 edited = b'{ "theme" : "light", "hooks": {} }'
                 if removed == "profile":
                     shutil.rmtree(fixture.config)
-                elif removed == "file":
+                elif removed.startswith("file"):
                     target.unlink()
+                    import setup_cli
+                    output = StringIO()
+                    with redirect_stdout(output):
+                        self.assertEqual(1, setup_cli.main(["check", "--setup-root", str(fixture.root)]))
+                    self.assertIn("enabled installation could not be verified", output.getvalue())
+                    self.assertIn(target.name, output.getvalue())
                 else:
                     target.write_bytes(edited)
-                result = subprocess.run([fixture.pin, "-I", "-S", "-B", fixture.root / "setup.pyz",
-                                         "teardown"], capture_output=True, timeout=10)
+                args = [fixture.pin, "-I", "-S", "-B", fixture.root / "setup.pyz", "teardown"]
+                if removed == "file-scoped":
+                    args.append(fixture.key)
+                result = subprocess.run(args, capture_output=True, timeout=10)
                 installations = setup_state.load(fixture.root)[1]["installations"]
-                if removed == "file":
-                    self.assertNotEqual(0, result.returncode)
-                    self.assertIn(b"owned settings disappeared", result.stderr + result.stdout)
-                    self.assertIn(fixture.key, installations)
-                    continue
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertNotIn(fixture.key, installations)
                 if removed == "profile":
                     self.assertFalse(fixture.config.exists())
+                elif removed.startswith("file"):
+                    self.assertTrue(fixture.config.is_dir())
+                    self.assertFalse(target.exists())
                 else:
                     self.assertEqual(edited, target.read_bytes())
                 self.assertEqual(b'{"sibling": true}', sibling.read_bytes())
