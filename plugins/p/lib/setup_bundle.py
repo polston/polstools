@@ -7,6 +7,7 @@ import os
 import re
 from pathlib import Path
 import shlex
+import stat
 import subprocess
 import sys
 import zipfile
@@ -129,13 +130,23 @@ def asset_record(root):
     return raw, record
 
 
+POSIX_EXECUTABLES = {"session-start.sh", "p-setup-teardown"}
+
+
+def executable(path):
+    return bool(path.stat().st_mode & stat.S_IXUSR) and os.access(path, os.X_OK)
+
+
 def verify_files(root, names):
     _, record = asset_record(root)
     if record["pending"] or not record["applied"] or set(record["applied"]) != set(names):
         raise ValueError("recovery bundle publication is incomplete")
     for name, signature in record["applied"].items():
-        if asset_digest(read_bytes(external_path(root / name))) != signature:
+        target = external_path(root / name)
+        if asset_digest(read_bytes(target)) != signature:
             raise ValueError("recovery bundle content changed")
+        if os.name != "nt" and name in POSIX_EXECUTABLES and not executable(target):
+            raise ValueError("recovery bundle launcher is not executable: " + name)
 
 
 def verify_assets(root, include_hook=True):
@@ -161,6 +172,11 @@ def publish_assets(root, files):
         if asset_digest(contents) not in accepted:
             raise ValueError("existing recovery file has no matching ownership: " + name)
     if record["applied"] == desired and not record["pending"]:
+        if os.name != "nt":
+            for name in POSIX_EXECUTABLES.intersection(files):
+                target = external_path(root / name)
+                if not executable(target):
+                    target.chmod(0o700)
         verify_files(root, files)
         return
     baseline = {name: asset_digest(data) for name, data in observed.items() if data is not None}
@@ -169,7 +185,7 @@ def publish_assets(root, files):
     for name, content in files.items():
         target = root / name
         replace(target, observed[name], content)
-        if os.name != "nt" and name in ("session-start.sh", "p-setup-teardown"):
+        if os.name != "nt" and name in POSIX_EXECUTABLES:
             external_path(target).chmod(0o700)
     for name in names - files.keys():
         replace(root / name, observed[name], None)
@@ -286,7 +302,7 @@ exit $LASTEXITCODE
     subprocess.run([python, "-I", "-S", "-B", root / "setup.pyz", "verify"],
                    cwd=root, check=True, capture_output=True, timeout=5)
     shell = ([str(windows_shell()), *WINDOWS_FLAGS]
-             if windows else ["/bin/sh"])
+             if windows else [])
     teardown_path = root / ("p-setup-teardown.ps1" if windows else "p-setup-teardown")
     subprocess.run([*shell, teardown_path, "--verify"], cwd=root, check=True,
                    stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
