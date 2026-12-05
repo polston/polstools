@@ -22,8 +22,14 @@ def workflow_root(env=None, home=None):
     home = Path.home() if home is None else Path(home)
     current = home / ".local" / "share" / "retro"
     legacy = home / ".retro"
-    def contains_history(path):
-        return path.is_dir() and any(path.iterdir())
+
+    def contains_history(root):
+        store = root / "workflow"
+        return any((store / name).is_file() for name in (
+            "workflow.sqlite", "workflow.sqlite-journal", "workflow.sqlite-wal",
+            "workflow.sqlite-shm", "nudge-state.json", "nudge-state-v2.json",
+        ))
+
     if contains_history(legacy):
         if contains_history(current):
             raise ValueError("both workflow histories exist; select one with RETRO_HOME or --store")
@@ -32,6 +38,24 @@ def workflow_root(env=None, home=None):
 
 
 def retro_nudge_path(env=None):
+    env = os.environ if env is None else env
+    if not env.get("RETRO_HOME"):
+        binding = Path(__file__).resolve().with_name("workflow-store.txt")
+        try:
+            mode = binding.lstat().st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(mode):
+                raise ValueError("invalid workflow store binding")
+            store = Path(mirror_bytes(binding)[0].decode("utf-8").strip())
+            if not store.is_absolute():
+                raise ValueError("workflow store binding must be absolute")
+            if __package__:
+                from .external_state import fixed_external
+            else:
+                from external_state import fixed_external
+            return fixed_external(store) / "nudge-state.json"
     return workflow_root(env) / "workflow" / "nudge-state.json"
 
 
