@@ -72,6 +72,94 @@ class CodexMigrationTests(unittest.TestCase):
                     self.assertEqual(tomllib.loads(updated)["tui"]["status_line"], ["new"])
                     self.assertEqual(ctl.restore_codex_status(updated, prior), original)
 
+    def test_dotted_and_inline_status_round_trip(self):
+        ctl = load_ctl()
+        originals = [
+            'tui.status_line = VALUE # keep\nother = true\n',
+            '"tui" . "status_line" = VALUE # keep\n[tasks]\nx = 1\n',
+            'tui = { status_line = VALUE, notifications = true } # keep\n',
+            '''"tui" = { nested = { "a,b" = ["}", "#"] }, 'status_line' = VALUE }\n''',
+            r'"tu\u0069"."status\u005fline" = VALUE',
+        ]
+        for template in originals:
+            with self.subTest(template=template):
+                original = template.replace("VALUE", "['old']")
+                updated, prior = ctl.set_codex_status(original, ["new"])
+                self.assertEqual(updated, template.replace("VALUE", '["new"]'))
+                self.assertEqual(ctl.read_codex_status(updated), ("new",))
+                self.assertEqual(ctl.restore_codex_status(updated, prior), original)
+
+    def test_add_to_existing_dotted_and_inline_tables(self):
+        ctl = load_ctl()
+        for original in (
+            'tui.notifications = true\n[other]\nkey = 1\n',
+            "'tui'.notifications = true # keep",
+            'tui = { notifications = true } # keep\n',
+            '"tui" = { nested = { status_line = ["unrelated"] } }\n',
+            'tui = {} # user table\n',
+            'tui = {  }\n',
+        ):
+            with self.subTest(original=original):
+                updated, prior = ctl.set_codex_status(original, ["new"])
+                expected = tomllib.loads(original)
+                expected["tui"]["status_line"] = ["new"]
+                self.assertEqual(tomllib.loads(updated), expected)
+                self.assertEqual(ctl.restore_codex_status(updated, prior), original)
+
+    def test_multiline_examples_are_opaque(self):
+        ctl = load_ctl()
+        for quote in ('"""', "'''"):
+            for extra_quotes in ("", quote[0], quote[:2]):
+                for real_section in (True, False):
+                    with self.subTest(quote=quote, ending=extra_quotes, section=real_section):
+                        escaped = r'\"""' if quote == '"""' else "literal backslash \\"
+                        example = (f'developer_instructions = {quote}\n{escaped}\n[tui]\n'
+                                   'status_line = ["fake"]\ntui = { status_line = [] }\n'
+                                   f'{extra_quotes}{quote}\n')
+                        original = example + ('[tui]\nstatus_line = ["old"]\n' if real_section else '')
+                        updated, prior = ctl.set_codex_status(original, ["new"])
+                        self.assertTrue(updated.startswith(example))
+                        self.assertEqual(ctl.read_codex_status(updated), ("new",))
+                        self.assertEqual(ctl.restore_codex_status(updated, prior), original)
+
+    def test_dotted_and_inline_array_comments_conflict_only_when_lost(self):
+        ctl = load_ctl()
+        for template in ('tui.status_line = VALUE\n',
+                         'tui = { status_line = VALUE, notifications = true }\n'):
+            with self.subTest(template=template):
+                original = template.replace("VALUE", '[\n "old", # keep\n]')
+                self.assertEqual(ctl.set_codex_status(original, ["old"])[0], original)
+                with self.assertRaisesRegex(ValueError, "array comments"):
+                    ctl.set_codex_status(original, ["new"])
+                updated, prior = ctl.set_codex_status(template.replace("VALUE", "[]"), ["new"])
+                with self.assertRaisesRegex(ValueError, "array comments"):
+                    ctl.restore_codex_status(updated.replace('["new"]', '[\n "new", # keep\n]'), prior)
+
+    def test_inline_restore_preserves_later_edits(self):
+        ctl = load_ctl()
+        _, prior = ctl.set_codex_status("tui = {}", ["new"])
+        for fields in ('status_line = ["new"], x = true', 'x = true, status_line = ["new"]'):
+            with self.subTest(fields=fields):
+                edited = 'tui = { ' + fields + ' } # later\n'
+                restored = ctl.restore_codex_status(edited, prior)
+                self.assertEqual(tomllib.loads(restored), {"tui": {"x": True}})
+                self.assertIn("# later", restored)
+
+    def test_header_like_array_element_is_opaque(self):
+        ctl = load_ctl()
+        original = 'rows = [\n["tui"], # [tui]\n]\r\n[tui]\r\nstatus_line = ["old"]\r\n'
+        updated, prior = ctl.set_codex_status(original, ["new"])
+        self.assertEqual(updated, original.replace('["old"]', '["new"]'))
+        self.assertEqual(ctl.restore_codex_status(updated, prior), original)
+
+    def test_new_header_after_unterminated_line(self):
+        ctl = load_ctl()
+        original = 'model = "old"'
+        updated, prior = ctl.set_codex_status(original, ["new"])
+        self.assertEqual(ctl.restore_codex_status(updated, prior), original)
+        self.assertEqual(ctl.restore_codex_status(updated + "[other]\n", prior),
+                         original + "\n[other]\n")
+
     def test_comment_on_created_header_survives_restore(self):
         ctl = load_ctl()
         updated, prior = ctl.set_codex_status("", ["new"])
