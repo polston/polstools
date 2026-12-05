@@ -823,8 +823,12 @@ class SparringSkillsTests(unittest.TestCase):
         self.assertIn("wait_agent", codex_md)
         self.assertIn("60000", codex_md)
         self.assertIn("send_message", codex_md)
-        self.assertIn("close_agent", codex_md)
-        self.assertIn("zero lingering", codex_md.lower())
+        guidance = " ".join(codex_md.split())
+        self.assertIn("If the runtime exposes `close_agent`, call it on each worker and judge "
+                      "immediately after collecting its output", guidance)
+        self.assertIn("If `close_agent` is unavailable, proceed with dispatch and use "
+                      "`wait_agent` until every worker and judge reports completion", guidance)
+        self.assertIn("verify zero lingering active subagents", guidance)
 
         for sub_args, expected_tokens in (
             (["--help"], ("resolve-defaults", "judge-packet", "unblind-score", "--context-file")),
