@@ -8,18 +8,21 @@ try {
     if ($args.Length -ne 4 -or $args[0] -cne '--harness' -or $args[2] -cne '--installation-key' -or $args[1] -cnotmatch '^(claude|codex|antigravity)$' -or $args[3] -cnotmatch '^[0-9a-f]{32}$') { throw 'invalid registration' }
     $archive = Join-Path $PSScriptRoot 'setup.pyz'
     if ([IO.File]::GetAttributes($archive) -band [IO.FileAttributes]::ReparsePoint) { throw 'linked archive' }
-    $directory = [IO.DirectoryInfo]::new($PSScriptRoot)
-    while ($null -ne $directory) {
-        if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'linked directory' }
-        $path = $directory.FullName
-        if ($directory.Name -eq '.git' -or (Test-Path -LiteralPath (Join-Path $path '.git'))) { throw 'Git checkout' }
-        if ([IO.File]::Exists((Join-Path $path 'HEAD')) -and
-            ([IO.Directory]::Exists((Join-Path $path 'objects')) -or [IO.File]::Exists((Join-Path $path 'commondir')))) { throw 'Git metadata' }
-        $directory = $directory.Parent
-    }
     $pin = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'python.pin'))
     if ($pin -cne '__POLSTOOLS_PIN__') { throw 'pin changed' }
     if (-not [IO.Path]::IsPathRooted($pin) -or -not [IO.File]::Exists($pin) -or -not [IO.File]::Exists($archive)) { throw 'missing pin or archive' }
+    if ([IO.File]::GetAttributes($pin) -band [IO.FileAttributes]::ReparsePoint) { throw 'linked interpreter' }
+    foreach ($root in $PSScriptRoot, [IO.Path]::GetDirectoryName($pin)) {
+        $directory = [IO.DirectoryInfo]::new($root)
+        while ($null -ne $directory) {
+            if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'linked directory' }
+            $path = $directory.FullName
+            if ($directory.Name -eq '.git' -or (Test-Path -LiteralPath (Join-Path $path '.git'))) { throw 'Git checkout' }
+            if ([IO.File]::Exists((Join-Path $path 'HEAD')) -and
+                ([IO.Directory]::Exists((Join-Path $path 'objects')) -or [IO.File]::Exists((Join-Path $path 'commondir')))) { throw 'Git metadata' }
+            $directory = $directory.Parent
+        }
+    }
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $pin
     $info.Arguments = '-I -S -B "' + $archive + '" supervise --harness ' + $args[1] + ' --installation-key ' + $args[3]
