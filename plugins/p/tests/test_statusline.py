@@ -169,9 +169,7 @@ class StatuslineCliTests(unittest.TestCase):
             Path(env["STATUSLINE_CLAUDE_SETTINGS"]).write_text(
                 json.dumps(claude_original, indent=2) + "\n", encoding="utf-8"
             )
-            Path(env["STATUSLINE_CODEX_CONFIG"]).write_text(
-                codex_original, encoding="utf-8"
-            )
+            Path(env["STATUSLINE_CODEX_CONFIG"]).write_bytes(codex_original.encode("utf-8"))
 
             first = self.run_ctl("apply", env)
             self.assertEqual(first.returncode, 0, first.stderr)
@@ -282,6 +280,40 @@ class StatuslineCliTests(unittest.TestCase):
                 Path(env["STATUSLINE_CODEX_CONFIG"]).read_bytes(), first_codex
             )
 
+    def test_sync_restores_original_value_after_repairing_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self.make_env(Path(tmp))
+            config = Path(env["STATUSLINE_CODEX_CONFIG"])
+            original = b'[tui]\nstatus_line = ["model"]\n'
+            config.write_bytes(original)
+            applied = self.run_ctl("apply", env)
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            aligned = config.read_bytes()
+            config.write_bytes(original.replace(b"model", b"branch"))
+            synced = self.run_ctl("sync", env)
+            self.assertEqual(synced.returncode, 0, synced.stderr)
+            self.assertEqual(config.read_bytes(), aligned)
+            restored = self.run_ctl("restore", env)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            self.assertEqual(config.read_bytes(), original)
+
+    def test_codex_edits_preserve_bom_and_crlf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self.make_env(Path(tmp))
+            config = Path(env["STATUSLINE_CODEX_CONFIG"])
+            original = (b'\xef\xbb\xbf# settings\r\n[tui]\r\nstatus_line = ["original"] # keep\r\n'
+                        b'other = true\r\n')
+            config.write_bytes(original)
+            aligned = json.dumps(self.ctl.CODEX_STATUS_LINE).encode("utf-8")
+            for command in ("apply", "sync"):
+                with self.subTest(command=command):
+                    result = self.run_ctl(command, env)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(config.read_bytes(), original.replace(b'["original"]', aligned))
+                    restored = self.run_ctl("restore", env)
+                    self.assertEqual(restored.returncode, 0, restored.stderr)
+                    self.assertEqual(config.read_bytes(), original)
+
     def test_apply_preserves_ccstatusline_layout_and_adds_only_owned_widget(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -344,6 +376,53 @@ class StatuslineCliTests(unittest.TestCase):
             self.assertEqual(claude_path.read_bytes(), claude_bytes)
             self.assertEqual(codex_path.read_text("utf-8"), codex_original)
             self.assertEqual(json.loads(cc_path.read_text("utf-8")), cc_original)
+
+    def test_profile_sync_upgrades_only_the_recorded_v1_interpreter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env = self.make_env(root)
+            with mock.patch.dict(os.environ, env):
+                target = self.ctl.paths()
+                desired = self.ctl.desired_profile_widget(target)
+                old_python = str(root / "old install" / "python3.12")
+                target["claude"].write_text(json.dumps({"statusLine": {
+                    "type": "command", "command": "ccstatusline"}}), encoding="utf-8")
+                original = {"lines": [[dict(desired, color="cyan")]]}
+                cc = target["ccstatusline"]
+                cc.write_text(json.dumps(original), encoding="utf-8")
+                with mock.patch.object(sys, "executable", old_python):
+                    self.assertEqual(self.ctl.apply_config(), 0)
+                rollback = target["rollback"]
+                record = json.loads(rollback.read_bytes())
+                settings = json.loads(cc.read_bytes())
+                widget = settings["lines"][0][0]
+                old_command = widget["commandPath"]
+                unrelated = self.ctl.profile_command(root / "unrelated.py", old_python)
+                for command, recorded, bound in (
+                    (unrelated, unrelated, cc),
+                    (old_command, unrelated, cc),
+                    (old_command, old_command, root / "other.json"),
+                ):
+                    widget["commandPath"] = command
+                    record["applied"]["cc_widget"]["commandPath"] = recorded
+                    record["targets"]["ccstatusline"] = str(bound)
+                    rollback.write_text(json.dumps(record), encoding="utf-8")
+                    cc.write_text(json.dumps(settings), encoding="utf-8")
+                    before = cc.read_bytes(), rollback.read_bytes()
+                    result = self.run_ctl("profile-sync", env)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertEqual((cc.read_bytes(), rollback.read_bytes()), before)
+                record["targets"]["ccstatusline"] = str(cc)
+                rollback.write_text(json.dumps(record), encoding="utf-8")
+                result = self.run_ctl("profile-sync", env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(cc.read_bytes())["lines"][0], [desired])
+                updated = json.loads(rollback.read_bytes())
+                self.assertEqual(updated["previous"], record["previous"])
+                self.assertEqual(updated["applied"]["cc_widget"], desired)
+                restored = self.run_ctl("restore", env)
+                self.assertEqual(restored.returncode, 0, restored.stderr)
+                self.assertEqual(json.loads(cc.read_bytes()), original)
 
     def test_profile_sync_defers_owned_v2_widget(self):
         with tempfile.TemporaryDirectory() as tmp:
