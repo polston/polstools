@@ -1,6 +1,9 @@
 """Interrupted upgrades may resume with a different release inventory."""
 
+from contextlib import chdir
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +14,36 @@ import setup_bundle as bundle
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_project_python_is_never_probed(self):
+        with tempfile.TemporaryDirectory() as temp, chdir(temp):
+            fake = Path.cwd() / ("python.cmd" if os.name == "nt" else "python")
+            fake.write_text("@echo off\necho ran>marker\necho 1\n" if os.name == "nt"
+                            else "#!/bin/sh\ntouch marker\necho 1\n")
+            fake.chmod(0o700)
+            with patch.dict(os.environ, POLSTOOLS_PYTHON=str(fake)):
+                self.assertEqual(bundle.pin_python(), Path(sys.executable).resolve())
+                with patch.object(sys, "executable", str(fake)), patch.dict(os.environ, PATH=temp):
+                    with self.assertRaises(ValueError):
+                        bundle.pin_python()
+            self.assertFalse(Path("marker").exists())
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_restricted_process_policy(self):
+        plugin = Path(bundle.__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+                os.environ, PSExecutionPolicyPreference="Restricted"):
+            root = Path(temp).resolve()
+            launcher = bundle.install(root, plugin, bundle.pin_python())
+            standalone = root / "p-setup-teardown.cmd"
+            self.assertIn("-ExecutionPolicy Bypass -File", standalone.read_text(encoding="mbcs"))
+            subprocess.run([standalone, "--verify"], capture_output=True, check=True)
+            cmd = bundle.command(launcher, "codex", "0" * 32)
+            self.assertIn("-NonInteractive -ExecutionPolicy Bypass -File", cmd)
+            cmd = "& " + bundle.command(launcher, "antigravity", "0" * 32)
+            result = subprocess.run([bundle.windows_shell(), "-NoProfile", "-Command", cmd],
+                                    input=b"", capture_output=True, check=True)
+            self.assertEqual(result.stdout.strip(), b"{}")
+
     def interrupt(self, root, files, boundary):
         replace = bundle.replace
 

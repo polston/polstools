@@ -20,8 +20,12 @@ MODULES = ("external_state", "setup_state", "setup_edits", "setup_inventory",
            "codex_status", "workflow_badge", "status_widget")
 
 
+WINDOWS_FLAGS = ("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File")
+
+
 def pin_python():
-    candidates = [os.environ.get("POLSTOOLS_PYTHON"), sys.executable]
+    cwd = Path.cwd().resolve()
+    candidates = [sys.executable, os.environ.get("POLSTOOLS_PYTHON")]
     names = ("python.exe", "python3.exe") if os.name == "nt" else ("python3", "python")
     for entry in os.get_exec_path():
         if entry and Path(entry).is_absolute():
@@ -31,7 +35,7 @@ def pin_python():
             continue
         try:
             pin = external_path(candidate)
-            if not pin.is_file():
+            if pin.is_relative_to(cwd) or not pin.is_file():
                 continue
             result = subprocess.run([pin, "-I", "-S", "-B", "-c",
                                      "import sys; print(int(sys.version_info >= (3,12)))"],
@@ -63,7 +67,7 @@ def asset_digest(data):
 
 def asset_names():
     if os.name == "nt":
-        return {"python.pin", "setup.pyz", "session-start.ps1", "p-setup-teardown.ps1"}
+        return {"python.pin", "setup.pyz", "session-start.ps1", "p-setup-teardown.ps1", "p-setup-teardown.cmd"}
     return {"python.pin", "setup.pyz", "session-start.sh", "p-setup-teardown"}
 
 
@@ -158,6 +162,11 @@ def install(root, plugin, python):
              launcher: native.encode("utf-8-sig" if windows else "utf-8"),
              "p-setup-teardown" + (ext if windows else ""): teardown.replace("'__POLSTOOLS_PIN__'", literal).encode(
                  "utf-8-sig" if windows else "utf-8")}
+    if windows:
+        files["p-setup-teardown.cmd"] = (
+            f'@echo off\r\n"{windows_shell()}" {" ".join(WINDOWS_FLAGS)} '
+            '"%~dp0p-setup-teardown.ps1" %*\r\nexit /b %errorlevel%\r\n'
+        ).encode("mbcs")
     # An upgraded archive must already be able to serve existing hooks.
     if not (root / "dispatch.json").exists():
         _, journal = load(root)
@@ -165,7 +174,7 @@ def install(root, plugin, python):
     publish_assets(root, files)
     subprocess.run([python, "-I", "-S", "-B", root / "setup.pyz", "verify"],
                    cwd=root, check=True, capture_output=True, timeout=5)
-    shell = ([str(windows_shell()), "-NoProfile", "-NonInteractive", "-File"]
+    shell = ([str(windows_shell()), *WINDOWS_FLAGS]
              if windows else ["/bin/sh"])
     teardown_path = root / ("p-setup-teardown.ps1" if windows else "p-setup-teardown")
     subprocess.run([*shell, teardown_path, "--verify"], cwd=root, check=True,
@@ -198,7 +207,7 @@ def command(launcher, harness, key):
         if any(c in str(launcher) + str(shell) for c in '"$' + chr(96) + '\r\n'):
             raise ValueError("registration path cannot be quoted by this host")
         prefix = "& " if harness == "codex" else ""
-        return (f'{prefix}"{shell.as_posix()}" -NoProfile -NonInteractive -File "{launcher.as_posix()}"'
+        return (f'{prefix}"{shell.as_posix()}" {" ".join(WINDOWS_FLAGS)} "{launcher.as_posix()}"'
                 f' --harness {harness} --installation-key {key}')
     shell = Path("/bin/sh").resolve(strict=True)
     return shlex.join([str(shell), str(launcher), "--harness", harness, "--installation-key", key])
