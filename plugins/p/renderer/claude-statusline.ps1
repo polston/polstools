@@ -192,13 +192,8 @@ function Format-Line($segments, $steps, $columns) {
     return (@($segments | ForEach-Object { $_.painted })) -join (' ' + (Paint $Dim '|') + ' ')
 }
 
-function Test-ExternalInterpreter([string]$path) {
-    if (-not [IO.Path]::IsPathRooted($path) -or -not [IO.File]::Exists($path)) { return $false }
+function Test-ExternalFile([string]$path) {
     try {
-        if (-not $IsWin) {
-            $path = (& /usr/bin/realpath -e -- $path 2>$null | Out-String).Trim()
-            if (-not $path) { return $false }
-        }
         $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
         $dir = $item.Directory
         $cursor = $dir
@@ -213,9 +208,60 @@ function Test-ExternalInterpreter([string]$path) {
             }
             $cursor = $cursor.Parent
         }
+        return (-not $item.PSIsContainer)
+    } catch { return $false }
+}
+
+function Get-GitRoots {
+    foreach ($folder in 'ProgramFiles', 'ProgramFilesX86', 'LocalApplicationData') {
+        $base = [Environment]::GetFolderPath($folder)
+        if ($base) {
+            $suffix = if ($folder -eq 'LocalApplicationData') { 'Programs/Git' } else { 'Git' }
+            Join-Path $base $suffix
+        }
+    }
+    foreach ($view in 'Registry64', 'Registry32') {
+        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view)
+        try {
+            $key = $baseKey.OpenSubKey('SOFTWARE\GitForWindows')
+            if ($key) {
+                try {
+                    if ($key.GetValueKind('InstallPath') -eq 'String') { $key.GetValue('InstallPath') }
+                } finally { $key.Dispose() }
+            }
+        } catch {} finally { $baseKey.Dispose() }
+    }
+}
+
+function Find-WindowsGit {
+    foreach ($root in Get-GitRoots) {
+        if ($root -notmatch '^(?:[A-Za-z]:[\\/]|\\\\)') { continue }
+        foreach ($relative in 'cmd/git.exe', 'bin/git.exe') {
+            $candidate = Join-Path $root $relative
+            if (Test-ExternalFile $candidate) {
+                try {
+                    $stream = [IO.File]::OpenRead($candidate)
+                    try {
+                        if ($stream.ReadByte() -eq 77 -and $stream.ReadByte() -eq 90) { return $candidate }
+                    } finally { $stream.Dispose() }
+                } catch {}
+            }
+        }
+    }
+}
+
+function Test-ExternalInterpreter([string]$path) {
+    if (-not [IO.Path]::IsPathRooted($path) -or -not [IO.File]::Exists($path)) { return $false }
+    try {
+        if (-not $IsWin) {
+            $path = (& /usr/bin/realpath -e -- $path 2>$null | Out-String).Trim()
+            if (-not $path) { return $false }
+        }
+        if (-not (Test-ExternalFile $path)) { return $false }
+        $dir = (Get-Item -LiteralPath $path).Directory
         $info = New-Object Diagnostics.ProcessStartInfo
         $info.FileName = if ($IsWin) {
-            Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Git/cmd/git.exe'
+            Find-WindowsGit
         } else { '/usr/bin/git' }
         $info.Arguments = 'rev-parse --git-dir'
         $info.WorkingDirectory = $dir.FullName

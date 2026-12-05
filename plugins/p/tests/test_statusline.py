@@ -35,6 +35,43 @@ class StatuslineUnitTests(unittest.TestCase):
     def setUpClass(cls):
         cls.ctl = load_ctl()
 
+    @unittest.skipUnless(os.name == "nt", "requires Git for Windows")
+    def test_powershell_profile_with_only_per_user_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {**os.environ, **home_vars(root), "LOCALAPPDATA": tmp,
+                   "POLSTOOLS_PYTHON": sys.executable, "P_STATUSLINE_NO_REFRESH": "1",
+                   "P_SKILL_CONFIG_FILE": str(root / "profile.json"),
+                   "P_SKILL_STATE_DIR": str(root / "sessions"), "COLUMNS": "200"}
+            git_core = subprocess.check_output(["git", "--exec-path"], text=True).strip()
+            git_bin = Path(git_core).parents[1] / "bin"
+            candidate = root / "Programs/Git/cmd/git.exe"
+            candidate.parent.mkdir(parents=True)
+            shutil.copyfile(git_bin / "git.exe", candidate)
+            env["PATH"] = str(git_bin) + os.pathsep + env["PATH"]
+            # Substitute only the OS folder/registry sources in the fixture.
+            renderer = PLUGIN_ROOT / "renderer" / "claude-statusline.ps1"
+            script = renderer.read_text("utf-8").replace(
+                "[Environment]::GetFolderPath($folder)",
+                "if ($folder -eq 'LocalApplicationData') { $env:LOCALAPPDATA }",
+            ).replace("foreach ($view in 'Registry64', 'Registry32')", "foreach ($view in @())")
+            install = root / "renderer"
+            install.mkdir()
+            (install / renderer.name).write_text(script, encoding="utf-8-sig")
+            shutil.copy(renderer.with_name("skill-profile-label.py"), install)
+            shutil.copytree(PLUGIN_ROOT / "lib", root / "lib")
+            shutil.copy(PLUGIN_ROOT / "profiles/skill-activation-v1.json", install)
+            def render():
+                return subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                     str(install / renderer.name)], input="{}", text=True, encoding="utf-8",
+                    capture_output=True, cwd=root, env=env, check=True,
+                ).stdout
+
+            self.assertIn("p:h", render())
+            candidate.unlink()
+            self.assertIn("p:?", render())
+
     def test_claude_provider_recognizes_earlier_p_renderer_commands_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             installed = Path(tmp) / "installed-v1"
