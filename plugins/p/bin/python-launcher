@@ -39,25 +39,25 @@ launch() {
 }
 
 # Setup must not find utilities through the caller's PATH.
-system_utility() (
+system_utility() {
   for directory in /usr/bin /bin /usr/local/bin /run/current-system/sw/bin \
                    /nix/var/nix/profiles/default/bin /opt/homebrew/bin; do
     if [ -f "$directory/$1" ] && [ -x "$directory/$1" ]; then
-      printf '%s\n' "$directory/$1"
+      utility=$directory/$1
       return 0
     fi
   done
   return 1
-)
+}
 
 # Use the same read-only check for destinations and candidate executables.
 # Resolve the existing prefix strictly, even when several leaves are missing.
-external_location() (
+external_location() {
   path=$1
   case $path in
     [A-Za-z]:/*|[A-Za-z]:\\*|\\\\*)
-      [ -x /usr/bin/cygpath ] || return 1
-      path=$(/usr/bin/cygpath -u "$path") || return 1 ;;
+      [ -n "$system_cygpath" ] || return 1
+      path=$("$system_cygpath" -u "$path") || return 1 ;;
     /*) ;;
     [A-Za-z]:*) return 1 ;;
     *) [ "${2:-}" = relative ] || return 1
@@ -74,26 +74,29 @@ external_location() (
   done
   path=$("$realpath_tool" -e -- "$path") || return 1
   if "$missing"; then [ -d "$path" ] || return 1; fi
-  if [ -d "$path" ]; then dir=$path; else dir=${path%/*}; fi
-  dir=${dir:-/}
-  cursor=$dir
+  if [ -d "$path" ]; then external_dir=$path; else external_dir=${path%/*}; fi
+  external_dir=${external_dir:-/}
+  cursor=$external_dir
   while :; do
     case $cursor in */.[gG][iI][tT]) return 1 ;; esac
-    if [ -e "$cursor/.git" ] || [ -L "$cursor/.git" ] ||
-       { [ -f "$cursor/HEAD" ] && { [ -d "$cursor/objects" ] || [ -f "$cursor/commondir" ]; }; }; then
+    # At the root, //HEAD would trigger a network lookup under MSYS.
+    if [ -e "${cursor%/}/.git" ] || [ -L "${cursor%/}/.git" ] ||
+       { [ -f "${cursor%/}/HEAD" ] && { [ -d "${cursor%/}/objects" ] || [ -f "${cursor%/}/commondir" ]; }; }; then
       return 1
     fi
     [ "$cursor" != / ] || break
     cursor=${cursor%/*}
     cursor=${cursor:-/}
   done
+  # Reuse Git discovery only after resolving the leaf and checking its ancestors.
+  [ "$external_dir" != "${verified_dir:-}" ] || return 0
   status=0
   answer=$("$env_tool" -i PATH=/usr/bin:/bin LC_ALL=C SystemRoot="${SYSTEMROOT:-}" \
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 \
-    GIT_DISCOVERY_ACROSS_FILESYSTEM=1 "$system_git" -C "$dir" rev-parse --git-dir 2>&1) || status=$?
+    GIT_DISCOVERY_ACROSS_FILESYSTEM=1 "$system_git" -C "$external_dir" rev-parse --git-dir 2>&1) || status=$?
   [ "$status" -eq 128 ] || return 1
-  case $answer in 'fatal: not a git repository (or any'*) return 0 ;; *) return 1 ;; esac
-)
+  case $answer in 'fatal: not a git repository (or any'*) verified_dir=$external_dir ;; *) return 1 ;; esac
+}
 
 setup_destinations() (
   root=${POLSTOOLS_STATE_DIR:-}
@@ -123,8 +126,11 @@ setup_destinations() (
                          esac ;;
     esac
   done
-  if [ -x /usr/bin/cygpath ]; then
-    base=${LOCALAPPDATA:-$(/usr/bin/cygpath -F 28)} || return 1
+  if [ -n "$system_cygpath" ]; then
+    base=${LOCALAPPDATA:-$("$system_cygpath" -u -F 28)} || return 1
+    case $base in
+      [A-Za-z]:/*|[A-Za-z]:\\*|\\\\*) base=$("$system_cygpath" -u "$base") || return 1 ;;
+    esac
   else
     base=${XDG_STATE_HOME:-${HOME:?}/.local/state}
   fi
@@ -135,8 +141,8 @@ setup_destinations() (
   root=${root:-$registry/setup}
   external_location "$root" || return 1
   profile=${HOME:-}
-  if [ -x /usr/bin/cygpath ]; then
-    profile=$(/usr/bin/cygpath -u "${USERPROFILE:-$(/usr/bin/cygpath -F 40)}") || return 1
+  if [ -n "$system_cygpath" ]; then
+    profile=$("$system_cygpath" -u "${USERPROFILE:-$("$system_cygpath" -F 40)}") || return 1
   fi
   [ -n "$profile" ] || return 1
   case $harness in
@@ -166,9 +172,10 @@ setup_python() {
   candidate=$1
   trusted_root=$2
   shift 2
+  [ -z "$trusted_root" ] || [ -d "$trusted_root" ] || return 0
   case $candidate in
-    [A-Za-z]:/*|[A-Za-z]:\\*) [ -x /usr/bin/cygpath ] || return 0
-                 candidate=$(/usr/bin/cygpath -u "$candidate") || return 0 ;;
+    [A-Za-z]:/*|[A-Za-z]:\\*) [ -n "$system_cygpath" ] || return 0
+                 candidate=$("$system_cygpath" -u "$candidate") || return 0 ;;
     /*) ;;
     *) return 0 ;;
   esac
@@ -195,17 +202,17 @@ setup_python() {
 setup_installations() {
   override=$1
   shift
-  if [ -x /usr/bin/cygpath ]; then
-    local_apps=$(/usr/bin/cygpath -u -F 28)
-    programs=$(/usr/bin/cygpath -u -F 38)
+  if [ -n "$system_cygpath" ]; then
+    local_apps=$("$system_cygpath" -u -F 28)
+    programs=$("$system_cygpath" -u -F 38)
     for data in "${APPDATA:-}" "${LOCALAPPDATA:-}"; do
       [ -n "$data" ] || continue
-      data=$(/usr/bin/cygpath -u "$data") || continue
+      data=$("$system_cygpath" -u "$data") || continue
       for prefix in "$data"/uv/python/*; do
         setup_python "${override:-$prefix/python.exe}" "$prefix" "$@"
       done
     done
-    local_data=$(/usr/bin/cygpath -u "${LOCALAPPDATA:-$local_apps}")
+    local_data=$("$system_cygpath" -u "${LOCALAPPDATA:-$local_apps}")
     for prefix in "$local_data"/Programs/Python/Python3* "$local_apps"/Programs/Python/Python3* "$programs"/Python3* \
                   /c/hostedtoolcache/windows/Python/3.*/x64; do
       setup_python "${override:-$prefix/python.exe}" "$prefix" "$@"
@@ -230,12 +237,21 @@ for argument in "$@"; do
   case $argument in
     -B|-I|-S|-E) continue ;;
     */p-setup|*\\p-setup|p-setup)
-      realpath_tool=$(system_utility realpath) && env_tool=$(system_utility env) &&
-        ls_tool=$(system_utility ls) || exit 2
-      system_git=$(system_utility git) || {
-        [ -x /usr/bin/cygpath ] && [ -x /mingw64/bin/git.exe ] || exit 2
+      system_utility realpath || exit 2
+      realpath_tool=$utility
+      system_utility env || exit 2
+      env_tool=$utility
+      system_utility ls || exit 2
+      ls_tool=$utility
+      system_cygpath=
+      if [ -x /usr/bin/cygpath ]; then system_cygpath=/usr/bin/cygpath; fi
+      verified_dir=
+      if system_utility git; then
+        system_git=$utility
+      else
+        [ -n "$system_cygpath" ] && [ -x /mingw64/bin/git.exe ] || exit 2
         system_git=/mingw64/bin/git.exe
-      }
+      fi
       setup_destinations "$@" || {
         echo "p-setup requires external state and target paths" >&2
         exit 2

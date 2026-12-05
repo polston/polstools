@@ -29,40 +29,79 @@ class RecoveryTests(unittest.TestCase):
                 self.assertNotEqual(0, result.returncode)
                 self.assertFalse(marker.exists())
 
-    @unittest.skipUnless(os.name == "nt", "POSIX entry already covered on native hosts")
-    def test_git_bash_teardown_rejects_junctions(self):
+    @unittest.skipUnless(os.name == "nt" or sys.platform == "linux", "requires GNU realpath")
+    def test_posix_teardown_checks_relative_and_absolute_entry_points(self):
         git = Path(shutil.which("git")).resolve()
-        shell = next((parent / "bin/sh.exe" for parent in git.parents
-                      if (parent / "bin/sh.exe").is_file()))
+        shell = (next(parent / "bin/sh.exe" for parent in git.parents if (parent / "bin/sh.exe").is_file())
+                 if os.name == "nt" else "/bin/sh")
         for relocated in ("setup", "runtime"):
             with self.subTest(relocated=relocated), tempfile.TemporaryDirectory() as temp:
                 base = Path(temp).resolve()
                 setup, runtime = base / "setup", base / "runtime"
                 setup.mkdir()
                 runtime.mkdir()
-                prefix = subprocess.check_output([shell, "-c", 'cygpath -u "$1"', "sh", base],
-                                                 text=True).strip()
+                prefix = (subprocess.check_output([shell, "-c", 'cygpath -u "$1"', "sh", base],
+                                                  text=True).strip() if os.name == "nt" else str(base))
                 pin = prefix + "/runtime/python"
-                (runtime / "python").write_bytes(b"#!/bin/sh\ntouch called\n")
+                (runtime / "python").write_bytes(("#!/bin/sh\ntouch " + shlex.quote(prefix + "/called")).encode())
+                (runtime / "python").chmod(0o700)
                 (setup / "python.pin").write_bytes(pin.encode())
                 (setup / "setup.pyz").touch()
-                script = bundle.posix_teardown(lambda name: "/mingw64/bin/git" if name == "git"
-                                               else "/usr/bin/" + name)
-                (setup / "p-setup-teardown").write_bytes(script.replace("'__POLSTOOLS_PIN__'",
-                                                                       shlex.quote(pin)).encode())
-                command = [shell, prefix + "/setup/p-setup-teardown"]
-                subprocess.run(command, cwd=base, check=True)
+                script = bundle.posix_teardown(lambda name: "/mingw64/bin/git" if name == "git" and os.name == "nt"
+                                               else "/usr/bin/" + name, prefix + "/setup", pin)
+                (setup / "p-setup-teardown").write_bytes(script.encode())
+                (setup / "p-setup-teardown").chmod(0o700)
+                entries = [(prefix + "/setup/p-setup-teardown", base), ("./p-setup-teardown", setup),
+                           ("setup/p-setup-teardown", base)]
                 marker = base / "called"
-                self.assertTrue(marker.is_file())
-                marker.unlink()
+
+                def run(entry, cwd):
+                    return subprocess.run([shell, "-c", 'exec "$1"', "sh", entry], cwd=cwd).returncode
+
+                for entry, cwd in entries:
+                    self.assertEqual(0, run(entry, cwd))
+                    self.assertTrue(marker.is_file())
+                    marker.unlink()
                 repo = base / "checkout"
                 subprocess.run([git, "init", "-q", repo], check=True)
                 original = base / relocated
+                if relocated == "setup":
+                    elsewhere = original.rename(base / "elsewhere")
+                    self.assertNotEqual(0, run("./p-setup-teardown", elsewhere))
+                    self.assertFalse(marker.exists())
+                    elsewhere.rename(original)
                 moved = original.rename(repo / relocated)
-                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", original, moved],
-                               capture_output=True, check=True)
-                self.assertNotEqual(0, subprocess.run(command, cwd=base).returncode)
-                self.assertFalse(marker.exists())
+                if os.name == "nt":
+                    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", original, moved],
+                                   capture_output=True, check=True)
+                else:
+                    original.symlink_to(moved, target_is_directory=True)
+                for entry, cwd in entries:
+                    self.assertNotEqual(0, run(entry, cwd))
+                    self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_hook_bounds_stalled_pin_validation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            launcher = bundle.install(root, setup_cli.PLUGIN, Path(sys.executable).resolve())
+            source = launcher.read_text(encoding="utf-8-sig")
+            read = "$pin = [IO.File]::ReadAllText($pinFile)"
+            self.assertIn(read, source)
+            launcher.write_text(source.replace(read, "[IO.File]::WriteAllText((Join-Path $root 'entered'), [string]$PID)\n"
+                                                "    [Threading.Thread]::Sleep(10000)\n    " + read),
+                                encoding="utf-8-sig")
+            (root / "setup.pyz").write_text("from pathlib import Path\nPath('called').touch()")
+            result = subprocess.run([bundle.windows_shell(), *bundle.WINDOWS_FLAGS, launcher, "--harness",
+                                     "antigravity", "--installation-key", "0" * 32],
+                                    input=b"", capture_output=True, timeout=4, check=True)
+            self.assertEqual(b"{}", result.stdout)
+            pid = int((root / "entered").read_text())
+            subprocess.run([bundle.windows_shell(), "-NoProfile", "-Command",
+                            f"$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue\n"
+                            "if ($p -and -not $p.WaitForExit(1500)) { exit 1 }\nexit 0"],
+                           capture_output=True, timeout=4, check=True)
+            self.assertFalse((root / "called").exists())
 
     @unittest.skipUnless((sys.platform, "claude") in setup_cli.HOOKS, "native hook unsupported")
     def test_dormant_hook_still_verified(self):
