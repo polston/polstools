@@ -90,13 +90,13 @@ setup_destinations() (
   root=${POLSTOOLS_STATE_DIR:-}
   store=
   harness=claude
-  apply=false
+  check_workflow=true
   while [ "$#" -gt 0 ]; do
     arg=$1
     shift
     case $arg in
-      apply|reconcile) apply=true ;;
-      --setup-root|--store|--legacy-target|--harness)
+      check|teardown) check_workflow=false ;;
+      --setup-root|--store|--legacy-target|--harness|--scope|--installation-key|--terminal)
         [ "$#" -gt 0 ] || return 1
         arg=$arg=$1
         shift ;;
@@ -129,13 +129,16 @@ setup_destinations() (
   fi
   [ -n "$profile" ] || return 1
   case $harness in
-    claude) config=${CLAUDE_CONFIG_DIR:-$profile/.claude} ;;
-    codex) config=${CODEX_HOME:-$profile/.codex} ;;
-    antigravity) config=$profile/.gemini/config ;;
+    claude) config=${CLAUDE_CONFIG_DIR:-$profile/.claude}; host_files=settings.json ;;
+    codex) config=${CODEX_HOME:-$profile/.codex}; host_files='hooks.json config.toml' ;;
+    antigravity) config=$profile/.gemini/config; host_files=hooks.json ;;
     *) return 1 ;;
   esac
   external_location "$config" || return 1
-  if "$apply" && [ -z "$store" ]; then
+  for file in $host_files; do
+    external_location "$config/$file" || return 1
+  done
+  if "$check_workflow" && [ -z "$store" ]; then
     if [ -n "${RETRO_HOME:-}" ]; then
       base=$RETRO_HOME
     else
@@ -187,12 +190,20 @@ for argument in "$@"; do
       if [ -x /usr/bin/cygpath ]; then
         local_apps=$(/usr/bin/cygpath -u -F 28)
         programs=$(/usr/bin/cygpath -u -F 38)
+        for data in "${APPDATA:-}" "${LOCALAPPDATA:-}"; do
+          [ -n "$data" ] || continue
+          data=$(/usr/bin/cygpath -u "$data") || continue
+          for prefix in "$data"/uv/python/*; do
+            setup_python "$prefix/python.exe" "$prefix" "$@"
+          done
+        done
         for prefix in "$local_apps"/Programs/Python/Python3* "$programs"/Python3* \
                       /c/hostedtoolcache/windows/Python/3.*/x64; do
           setup_python "$prefix/python.exe" "$prefix" "$@"
         done
       else
-        for prefix in /opt/hostedtoolcache/Python/3.*/x64 /opt/hostedtoolcache/Python/3.*/arm64 \
+        for prefix in "${HOME:?}"/.local/share/uv/python/* \
+                      /opt/hostedtoolcache/Python/3.*/x64 /opt/hostedtoolcache/Python/3.*/arm64 \
                       /Library/Frameworks/Python.framework/Versions/3.* \
                       "${HOME:?}"/.pyenv/versions/3.* /opt/homebrew /usr/local /usr; do
           setup_python "$prefix/bin/python3" "$prefix" "$@"
