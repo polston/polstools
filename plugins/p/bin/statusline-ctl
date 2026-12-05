@@ -262,7 +262,7 @@ def renderer_command(renderer_path):
     normalized = renderer_path.resolve().as_posix()
     if IS_WINDOWS:
         return 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + normalized + '"'
-    return 'python3 "' + normalized + '"'
+    return "python3 " + shlex.quote(normalized)
 
 
 def desired_claude(renderer_path):

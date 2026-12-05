@@ -19,7 +19,7 @@ import setup_bundle
 from setup_edits import digest, restore_edit
 from setup_inventory import config_root, document, enabled_install, recorded_install
 import setup_journal
-from setup_state import dispatch_records, load, read_bytes, save, setup_lock, setup_root as default_setup_root, windows_local_appdata
+from setup_state import file_lock, replace, dispatch_records, load, read_bytes, save, setup_lock, setup_root as default_setup_root, windows_local_appdata
 from workflow_badge import workflow_root
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -90,6 +90,44 @@ def setup_root(override=None):
     if explicit_root and not Path(explicit_root).is_absolute():
         raise ValueError("setup state root must be absolute")
     return external_path(explicit_root) if explicit_root else default_setup_root()
+
+
+def registry_path():
+    return default_setup_root().parent / "known-setup-roots.json"
+
+
+def registry_lock():
+    return file_lock(registry_path().with_suffix(".lock"), 15)
+
+
+def registered_roots():
+    path = registry_path()
+    if external_path(path) != path:
+        raise ValueError("setup registry moved")
+    raw = read_bytes(path)
+    values = json.loads(raw) if raw is not None else []
+    if not isinstance(values, list):
+        raise ValueError("invalid setup registry")
+    roots = set()
+    for value in values:
+        if not isinstance(value, str) or not Path(value).is_absolute() or external_path(value) != Path(value):
+            raise ValueError("invalid registered setup directory")
+        roots.add(Path(value))
+    return raw, roots
+
+
+def update_registry(root, include):
+    raw, roots = registered_roots()
+    if include:
+        roots.add(root)
+    else:
+        roots.discard(root)
+    data = json.dumps(sorted(map(str, roots))).encode() if roots else None
+    replace(registry_path(), raw, data)
+
+
+def known_roots(selected):
+    return sorted(registered_roots()[1] | {default_setup_root(), selected})
 
 
 def diagnostics(root, journal):
@@ -403,6 +441,17 @@ def main(argv=None):
         for message, detail in issues:
             print(f"{message}: {detail}")
         return int(bool(issues))
+    with registry_lock():
+        if root != default_setup_root():
+            update_registry(root, True)
+            result = mutate(args, root)
+            if args.operation == "teardown" and not result and not load(root)[1]["installations"]:
+                update_registry(root, False)
+            return result
+        return mutate(args, root)
+
+
+def mutate(args, root):
     if args.operation == "apply":
         return apply_selected(args, root)
     if args.operation == "reconcile":

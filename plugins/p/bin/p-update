@@ -27,7 +27,8 @@ sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
 
 from setup_state import load as load_setup, setup_lock
 from setup_inventory import config_root
-from setup_cli import diagnostics, setup_root
+from contextlib import ExitStack
+from setup_cli import diagnostics, setup_root, known_roots, registry_lock
 from p_harness import base, common, registry  # noqa: E402
 from p_harness import source as SOURCE  # noqa: E402  (tests substitute a fixture)
 
@@ -209,13 +210,21 @@ def scoped_reconcile(source, passed):
             scope.append({"harness": harness, "config_root": str(config_root(harness)),
                           "root": str(Path(copy.root).resolve()), "version": copy.version})
     try:
-        completed = RUN([sys.executable, "-I", "-S", "-B", str(script), "reconcile",
-                         "--scope", json.dumps(scope)], text=True, encoding="utf-8",
-                        capture_output=True, check=False, timeout=120)
-    except (OSError, subprocess.SubprocessError, UnicodeError):
+        failed = False
+        for directory in known_roots(setup_root()):
+            if directory != setup_root():
+                try:
+                    directory.stat()
+                except FileNotFoundError:
+                    continue
+            completed = RUN([sys.executable, "-I", "-S", "-B", str(script), "reconcile",
+                             "--setup-root", str(directory), "--scope", json.dumps(scope)],
+                            text=True, encoding="utf-8", capture_output=True, check=False, timeout=120)
+            failed |= bool(completed.returncode)
+    except (OSError, subprocess.SubprocessError, ValueError):
         print("FAIL scoped setup reconciliation could not run")
         return True
-    if completed.returncode:
+    if failed:
         print("FAIL scoped setup reconciliation flagged unresolved configuration")
         return True
     return False
@@ -223,12 +232,17 @@ def scoped_reconcile(source, passed):
 
 def locked_prune(root, source, held, observed):
     try:
-        directory = setup_root()
-        with setup_lock(directory):
-            _, state = load_setup(directory)
-            if diagnostics(directory, state):
-                raise ValueError("incomplete setup inventory")
-            held.update(record["pointer"] for record in state["installations"].values())
+        with registry_lock(), ExitStack() as locks:
+            for directory in known_roots(setup_root()):
+                try:
+                    directory.stat()
+                except FileNotFoundError:
+                    continue
+                locks.enter_context(setup_lock(directory))
+                _, state = load_setup(directory)
+                if diagnostics(directory, state):
+                    raise ValueError("incomplete setup inventory")
+                held.update(record["pointer"] for record in state["installations"].values())
             inventories = []
             for adapter, ctx, previous in observed:
                 exe = adapter.locate(ctx)
