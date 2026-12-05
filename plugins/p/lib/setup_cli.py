@@ -1,0 +1,372 @@
+"""Explicit host setup using external, uninstall-independent ownership records."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+from external_state import external_path
+import setup_bundle
+from setup_edits import digest, restore_edit
+from setup_inventory import config_root, enabled_install, recorded_install
+import setup_journal
+from setup_state import load, read_bytes, save, setup_lock, setup_root, windows_local_appdata
+from workflow_badge import workflow_root
+
+PLUGIN = Path(__file__).resolve().parents[1]
+HARNESSES = ("claude", "codex", "antigravity")
+# A bare LF must be observed in an isolated native Terminal tab before registration.
+TERMINAL_VERIFIED = False
+HOOKS = frozenset({("win32", "claude"), ("win32", "codex"), ("win32", "antigravity"), ("linux", "claude"), ("linux", "codex"), ("linux", "antigravity")})
+
+
+def statusline():
+    loader = importlib.machinery.SourceFileLoader("p_setup_statusline", str(PLUGIN / "bin/statusline-ctl"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def terminal_targets():
+    if os.name != "nt":
+        return {}
+    base = windows_local_appdata()
+    packages = base / "Packages"
+    paths = {"store": packages / "Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState/settings.json",
+             "preview": packages / "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe/LocalState/settings.json",
+             "unpackaged": base / "Microsoft/Windows Terminal/settings.json"}
+    return {k: external_path(p) for k, p in paths.items() if p.is_file()}
+
+
+def agy_status():
+    result = subprocess.run([sys.executable, "-I", "-S", "-B", str(PLUGIN / "bin/statusline-ctl"), "antigravity"],
+                            capture_output=True, timeout=8)
+    return result.returncode
+
+
+def registration_issues(root, journal):
+    from setup_inventory import document
+    issues = []
+    launcher = root / ("session-start.ps1" if os.name == "nt" else "session-start.sh")
+    roots = {(harness, config_root(harness)) for harness in HARNESSES}
+    roots.update((record["harness"], Path(record["config_root"]))
+                 for record in journal["installations"].values())
+    for harness, config in sorted(roots):
+        path = config / ("settings.json" if harness == "claude" else "hooks.json")
+        if not path.exists():
+            continue
+        try:
+            settings = document(path)
+            if harness == "antigravity":
+                entries = settings.get("polstools-session-start", {}).get("SessionStart", [])
+            else:
+                events = settings.get("hooks", {}).get("SessionStart", [])
+                entries = [entry for group in events for entry in group.get("hooks", [])]
+            for entry in entries:
+                command = entry.get("command", "")
+                match = re.search(r" --installation-key ([a-f0-9]{32})$", command)
+                if not match or command != setup_bundle.command(launcher, harness, match[1]):
+                    continue
+                record = journal["installations"].get(match[1], {})
+                if (record.get("harness") != harness or record.get("config_root") != str(config)
+                        or "session-hook" not in record.get("items", {})):
+                    issues.append(("unowned SessionStart registration", str(path)))
+        except (AttributeError, ValueError, TypeError, OSError):
+            issues.append(("could not verify SessionStart registrations", str(path)))
+    return issues
+
+
+def diagnostics(root, journal):
+    issues = registration_issues(root, journal)
+    if journal["installations"]:
+        try:
+            setup_bundle.verify_assets(root)
+        except (OSError, TypeError, ValueError) as error:
+            issues.append(("recovery files or interpreter pin could not be verified", str(error)))
+    for key, record in journal["installations"].items():
+        stage = "enabled installation could not be verified"
+        try:
+            if record.get("pending_selection") or record.get("teardown_requested"):
+                issues.append(("unfinished setup selection or teardown", key))
+            identity = recorded_install(record)
+            if identity != record["identity"]:
+                issues.append(("enabled installation changed", key))
+            stage = "dispatch pointer or installed content could not be verified"
+            pointer = Path(record["pointer"])
+            if (not pointer.is_absolute() or pointer.resolve(strict=True) != pointer
+                    or handler_digest(pointer) != record["handler_digest"]):
+                issues.append(("dispatch content changed", key))
+            if owns_status_bundle(record):
+                status_bundle(root, key, statusline(), verify_only=True)
+            installed = Path(identity["root"])
+            if pointer != installed:
+                from p_harness.common import tree_digest
+                if tree_digest(pointer) != tree_digest(installed):
+                    issues.append(("installed files differ from the dispatch source", key))
+            stage = "host setting ownership could not be verified"
+            for item in record["items"].values():
+                path = setup_journal.canonical_target(item)
+                if item.get("operation"):
+                    issues.append(("unfinished setup operation", key))
+                data = read_bytes(path)
+                if digest(data) == item["original"] and item["original"] != item["applied"]:
+                    issues.append(("owned setting reverted", key))
+                elif digest(data) != item["applied"] and restore_edit(data, item) == data:
+                    issues.append(("owned entry was independently removed", key))
+        except (AttributeError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+            issues.append((stage, f"{key}: {error}"))
+    return issues
+
+
+def handler_digest(pointer):
+    return hashlib.sha256((pointer / "lib/session_start.py").read_bytes()).hexdigest()
+
+
+def record_for(journal, harness, config):
+    matches = [(key, record) for key, record in journal["installations"].items()
+               if record["harness"] == harness and Path(record["config_root"]) == config]
+    if len(matches) > 1:
+        raise ValueError("multiple setup identities match this harness root")
+    return matches[0] if matches else (uuid.uuid4().hex, None)
+
+
+def owns_status_bundle(record):
+    return any(name in ("claude-status", "cc-widget") and not item.get("legacy")
+               for name, item in record["items"].items())
+
+
+def status_bundle(root, key, ctl, verify_only=False):
+    directory = root / key / "statusline"
+    target = {k: directory / Path(v).name for k, v in ctl.paths().items()
+              if k in ("renderer", "renderer_py", "renderer_ps1", "profile_label",
+                       "profile_lib", "badge_lib", "guard_lib", "profile_policy")}
+    files = {path.name: data for path, data in ctl.profile_bundle_changes(target, include_renderer=True)}
+    if verify_only:
+        setup_bundle.verify_files(directory, files)
+    else:
+        setup_bundle.publish_assets(directory, files)
+    return target
+
+
+def schedule(args, root, record, key, launcher):
+    config = Path(record["config_root"])
+    surfaces = []
+    if args.hook:
+        command = setup_bundle.command(launcher, args.harness, key)
+        entry = {"type": "command", "command": command, "timeout": 4}
+        if args.harness == "antigravity":
+            surfaces.append(("session-hook", "antigravity-hook", config / "hooks.json", entry))
+        else:
+            filename = "settings.json" if args.harness == "claude" else "hooks.json"
+            surfaces.append(("session-hook", "session-hook", config / filename, {"hooks": [entry]}))
+    if args.statusline:
+        ctl = statusline()
+        if args.harness == "codex":
+            surfaces.append(("codex-status", "codex-status", config / "config.toml", list(ctl.CODEX_STATUS_LINE)))
+        elif args.harness == "claude":
+            target = status_bundle(root, key, ctl)
+            settings = config / "settings.json"
+            current = ctl.load_claude(settings).get("statusLine")
+            desired = ctl.desired_claude(target["renderer"])
+            provider = ctl.claude_provider(current, desired, ctl.owned_renderers(target))
+            if provider == "ccstatusline":
+                path = ctl.ccstatusline_config_path(current, ctl.paths())
+                ctl.load_ccstatusline(path)
+                surfaces.append(("cc-widget", "cc-widget", path, ctl.desired_profile_widget(target)))
+            elif provider in ("bundled", "missing"):
+                surfaces.append(("claude-status", "claude-status", settings, desired))
+            else:
+                raise ValueError("existing Claude status line is externally managed")
+    if args.terminal:
+        surfaces.append(("terminal-" + args.terminal, "terminal", terminal_targets()[args.terminal], None))
+    return surfaces
+
+
+def apply_selected(args, root):
+    if not any((args.statusline, args.hook, args.terminal)):
+        return import_legacy(root, args.legacy_target)
+    if args.hook and (sys.platform, args.harness) not in HOOKS:
+        raise ValueError("native SessionStart registration is unavailable on this host")
+    if args.statusline and args.harness == "antigravity":
+        raise ValueError("Antigravity manages its own status line")
+    if args.terminal:
+        if args.terminal not in terminal_targets():
+            raise ValueError("selected Windows Terminal installation is unavailable")
+        if not TERMINAL_VERIFIED:
+            raise ValueError("Terminal registration is disabled pending an isolated native Shift+Enter check")
+    config = external_path(config_root(args.harness))
+    if args.hook:
+        external_path(config / ("settings.json" if args.harness == "claude" else "hooks.json"))
+    if args.statusline:
+        if args.harness == "claude":
+            ctl = statusline()
+            settings = external_path(config / "settings.json")
+            current = ctl.load_claude(settings).get("statusLine")
+            if ctl.claude_provider(current, {}) == "ccstatusline":
+                external_path(ctl.ccstatusline_config_path(current, ctl.paths()))
+        else:
+            external_path(config / "config.toml")
+    identity = enabled_install(args.harness, config)
+    pin = setup_bundle.pin_python()
+    with setup_lock(root):
+        raw, journal = load(root)
+        key, record = record_for(journal, args.harness, config)
+        pointer = Path(identity["root"])
+        signature = handler_digest(pointer)
+        if record is None:
+            record = {"harness": args.harness, "config_root": str(config), "items": {},
+                      "identity": identity, "pointer": str(pointer), "handler_digest": signature,
+                      "store": str(external_path(workflow_root() / "workflow")), "desired": []}
+            journal["installations"][key] = record
+        elif record.get("teardown_requested"):
+            raise ValueError("finish the pending teardown before applying new selections")
+        elif record["identity"] != identity:
+            raise ValueError("installed copy changed; reconcile this installation first")
+        launcher = setup_bundle.install(root, PLUGIN, pin)
+        surfaces = schedule(args, root, record, key, launcher)
+        if enabled_install(args.harness, config) != identity:
+            raise ValueError("installation changed during setup")
+        setup_journal.prepare(root, raw, journal, record, surfaces)
+    print("Setup verified for", args.harness, key)
+    print("Standalone teardown:", root / ("p-setup-teardown.ps1" if os.name == "nt" else "p-setup-teardown"))
+    return 0
+
+
+def import_legacy(root, identified=(), scope=None):
+    from setup_migration import import_owned
+    return import_owned(root, statusline(), dict(entry.split("=", 1) for entry in identified), scope=scope)
+
+
+def reconcile(root, scope):
+    if scope == []:
+        return 0
+    if scope is not None and (not isinstance(scope, list) or any(
+        not isinstance(entry, dict) or any(not isinstance(entry.get(field), str)
+            for field in ("harness", "config_root", "root", "version")) for entry in scope
+    )):
+        raise ValueError("invalid verified update scope")
+    try:
+        result = import_legacy(root, scope=scope)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print("Legacy ownership:", error, file=sys.stderr)
+        result = 1
+    if not (root / "ownership.json").exists():
+        return result
+    with setup_lock(root):
+        raw, journal = load(root)
+        for key in list(journal["installations"]):
+            record = journal["installations"][key]
+            try:
+                if scope is not None:
+                    eligible = [entry for entry in scope if entry["harness"] == record["harness"]
+                                and Path(entry["config_root"]) == Path(record["config_root"])]
+                    if not eligible:
+                        continue
+                if record.get("teardown_requested"):
+                    issues = setup_journal.restore_all(root, raw, journal, key)
+                    if issues:
+                        raise ValueError("; ".join(issues))
+                    raw, journal = load(root)
+                    continue
+                config = Path(record["config_root"])
+                identity = enabled_install(record["harness"], config)
+                if scope is not None and not any(
+                    entry["root"] == identity["root"] and entry["version"] == identity["version"]
+                    for entry in eligible
+                ):
+                    raise ValueError("verified update and active installation disagree")
+                setup_bundle.install(root, PLUGIN, setup_bundle.pin_python())
+                for name in list(record["items"]):
+                    raw = setup_journal.settle(root, raw, journal, record, name)
+                raw = setup_journal.finish_selection(root, raw, journal, record)
+                pointer = PLUGIN if scope is not None else Path(identity["root"])
+                signature = handler_digest(pointer)
+                if handler_digest(Path(identity["root"])) != signature:
+                    raise ValueError("verified installation and pointer disagree")
+                if owns_status_bundle(record):
+                    status_bundle(root, key, statusline())
+                if enabled_install(record["harness"], config) != identity or handler_digest(pointer) != signature:
+                    raise ValueError("installation changed before pointer publication")
+                record.update(identity=identity, pointer=str(pointer), handler_digest=signature)
+                raw = save(root, raw, journal)
+            except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
+                print(f"{key}: {error}", file=sys.stderr)
+                result = 1
+                raw, journal = load(root)
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", nargs="?", choices=("check", "apply", "teardown", "reconcile"))
+    parser.add_argument("--harness", choices=HARNESSES, default="claude")
+    parser.add_argument("--hook", action="store_true")
+    parser.add_argument("--statusline", action="store_true")
+    parser.add_argument("--terminal", choices=("store", "preview", "unpackaged"))
+    parser.add_argument("--installation-key")
+    parser.add_argument("--legacy-target", action="append", default=[], metavar="NAME=PATH",
+                        help="identify the original settings file for an ambiguous v1 rollback")
+    parser.add_argument("--scope", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    root = setup_root()
+    if not args.operation:
+        if not sys.stdin.isatty():
+            parser.error("choose check, apply, reconcile or teardown")
+        print("Setup preview for", args.harness, config_root(args.harness))
+        print("Supported choices:", "statusline" if args.harness != "antigravity" else "",
+              "hook" if (sys.platform, args.harness) in HOOKS else "", *(terminal_targets() if TERMINAL_VERIFIED else []))
+        selections = input("Enter choices separated by spaces, or press Enter to exit: ").split()
+        if not selections:
+            return 0
+        options = ["apply", "--harness", args.harness]
+        for choice in selections:
+            if choice in ("hook", "statusline"):
+                options.append("--" + choice)
+            elif TERMINAL_VERIFIED and choice in terminal_targets():
+                options.extend(("--terminal", choice))
+            else:
+                raise ValueError("unknown setup selection")
+        return main(options)
+    if args.operation == "check":
+        _, journal = load(root)
+        issues = diagnostics(root, journal)
+        print("Owned installations:", len(journal["installations"]))
+        for key, record in journal["installations"].items():
+            print(key, record["harness"], record["config_root"])
+        print("Setup directory:", root)
+        for harness in HARNESSES:
+            support = "available" if (sys.platform, harness) in HOOKS else "unavailable"
+            print(f"{harness}: {config_root(harness)} (SessionStart {support})")
+        for name, target in terminal_targets().items():
+            print(f"Windows Terminal {name}: {target} (registration " +
+                  ("available)" if TERMINAL_VERIFIED else "awaiting native verification)"))
+        code = agy_status()
+        status = {0: "p renderer active", 1: "native settings"}.get(code, "unreadable")
+        print(f"Antigravity status line: {status} (statusline-ctl exit {code})")
+        if code not in (0, 1):
+            issues.append(("Antigravity status line could not be read", "native settings"))
+        for message, detail in issues:
+            print(f"{message}: {detail}")
+        return int(bool(issues))
+    if args.operation == "apply":
+        return apply_selected(args, root)
+    if args.operation == "reconcile":
+        return reconcile(root, json.loads(args.scope) if args.scope is not None else None)
+    if not (root / "ownership.json").exists():
+        return 0
+    with setup_lock(root):
+        raw, journal = load(root)
+        issues = setup_journal.restore_all(root, raw, journal, args.installation_key)
+        for issue in issues:
+            print(issue)
+        return int(bool(issues))

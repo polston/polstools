@@ -1,0 +1,187 @@
+"""Install a deterministic recovery archive and native entry points before host edits."""
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import zipfile
+
+from external_state import external_path
+from setup_state import read_bytes, replace
+
+
+MODULES = ("external_state", "setup_state", "setup_edits", "setup_inventory",
+           "setup_journal", "setup_runtime", "setup_supervisor", "terminal_settings",
+           "codex_status", "workflow_badge", "status_widget")
+
+
+def pin_python():
+    candidates = [os.environ.get("POLSTOOLS_PYTHON"), sys.executable]
+    names = ("python.exe", "python3.exe") if os.name == "nt" else ("python3", "python")
+    for entry in os.get_exec_path():
+        if entry and Path(entry).is_absolute():
+            candidates.extend(Path(entry) / name for name in names)
+    for candidate in candidates:
+        if not candidate or not Path(candidate).is_absolute():
+            continue
+        try:
+            pin = external_path(candidate)
+            if not pin.is_file():
+                continue
+            result = subprocess.run([pin, "-I", "-S", "-B", "-c",
+                                     "import sys; print(int(sys.version_info >= (3,12)))"],
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=2)
+            if result.returncode == 0 and result.stdout.strip() == b"1":
+                return pin
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+    raise ValueError("an absolute external Python 3.12 or newer is required")
+
+
+def archive(plugin):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as bundle:
+        for name in MODULES:
+            info = zipfile.ZipInfo(name + ".py")
+            bundle.writestr(info, (plugin / "lib" / info.filename).read_bytes())
+        bundle.writestr(zipfile.ZipInfo("__main__.py"),
+                        "import sys\nfrom setup_runtime import entry\n"
+                        "from setup_supervisor import supervise\n"
+                        "if sys.argv[1:2] == ['supervise']:\n"
+                        "    sys.exit(supervise(sys.argv[2:]))\nsys.exit(entry())\n")
+    return buffer.getvalue()
+
+
+def asset_digest(data):
+    return hashlib.sha256(data).hexdigest() if data is not None else None
+
+
+def asset_names():
+    if os.name == "nt":
+        return {"python.pin", "setup.pyz", "session-start.ps1", "p-setup-teardown.ps1"}
+    return {"python.pin", "setup.pyz", "session-start.sh", "p-setup-teardown"}
+
+
+def asset_record(root, names):
+    raw = read_bytes(root / "setup-assets.json")
+    record = json.loads(raw) if raw is not None else {"applied": {}, "pending": {}}
+    if not isinstance(record, dict) or set(record) != {"applied", "pending"}:
+        raise ValueError("unrecognized recovery bundle ownership")
+    for hashes in record.values():
+        if not isinstance(hashes, dict) or (hashes and set(hashes) != set(names)):
+            raise ValueError("invalid recovery bundle inventory")
+    return raw, record
+
+
+def verify_files(root, names):
+    _, record = asset_record(root, names)
+    if record["pending"] or not record["applied"]:
+        raise ValueError("recovery bundle publication is incomplete")
+    for name, signature in record["applied"].items():
+        if asset_digest(read_bytes(external_path(root / name))) != signature:
+            raise ValueError("recovery bundle content changed")
+
+
+def verify_assets(root):
+    verify_files(root, asset_names())
+    pin = Path((root / "python.pin").read_text(encoding="utf-8"))
+    if not pin.is_absolute() or external_path(pin) != pin or not pin.is_file():
+        raise ValueError("pinned interpreter is unavailable")
+
+
+def publish_assets(root, files):
+    path = external_path(root / "setup-assets.json")
+    raw, record = asset_record(root, files)
+    desired = {name: asset_digest(content) for name, content in files.items()}
+    observed = {name: read_bytes(external_path(root / name)) for name in files}
+    for name, contents in observed.items():
+        accepted = {record["applied"].get(name)}
+        if record["pending"]:
+            accepted.add(record["pending"][name])
+        if asset_digest(contents) not in accepted:
+            raise ValueError("existing recovery file has no matching ownership: " + name)
+    if record["pending"] and record["pending"] != desired:
+        raise ValueError("resume the unfinished recovery bundle update first")
+    if record["applied"] == desired and not record["pending"]:
+        verify_files(root, files)
+        return
+    pending = json.dumps({"applied": record["applied"], "pending": desired}, sort_keys=True).encode()
+    replace(path, raw, pending)
+    for name, content in files.items():
+        target = root / name
+        replace(target, observed[name], content)
+        if os.name != "nt" and name in ("session-start.sh", "p-setup-teardown"):
+            external_path(target).chmod(0o700)
+    if any(asset_digest(read_bytes(root / name)) != signature for name, signature in desired.items()):
+        raise ValueError("recovery bundle readback failed")
+    replace(path, pending, json.dumps({"applied": desired, "pending": {}}, sort_keys=True).encode())
+
+
+def install(root, plugin, python):
+    windows = os.name == "nt"
+    if not windows and not os.access("/usr/bin/timeout", os.X_OK):
+        raise ValueError("the native hook launcher requires /usr/bin/timeout")
+    ext = ".ps1" if windows else ".sh"
+    launcher = "session-start" + ext
+    if windows:
+        teardown = ("$ErrorActionPreference = 'Stop'\n"
+                    "$pin = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'python.pin'))\n"
+                    "if ($pin -cne '__POLSTOOLS_PIN__') { exit 2 }\n"
+                    "& $pin -I -S -B (Join-Path $PSScriptRoot 'setup.pyz') teardown @args\n"
+                    "exit $LASTEXITCODE\n")
+    else:
+        teardown = ("#!/bin/sh\nset -eu\ndir=${0%/*}\npin=''\n"
+                    "IFS= read -r pin < \"$dir/python.pin\" || :\n"
+                    "[ \"$pin\" = '__POLSTOOLS_PIN__' ] || exit 2\n"
+                    "exec \"$pin\" -I -S -B \"$dir/setup.pyz\" teardown \"$@\"\n")
+    literal = ("'" + str(python).replace("'", "''") + "'") if windows else shlex.quote(str(python))
+    template = (plugin / "renderer" / launcher).read_text(encoding="utf-8")
+    native = template.replace("'__POLSTOOLS_PIN__'", literal)
+    files = {"setup.pyz": archive(plugin), "python.pin": str(python).encode(),
+             launcher: native.encode("utf-8-sig" if windows else "utf-8"),
+             "p-setup-teardown" + (ext if windows else ""): teardown.replace("'__POLSTOOLS_PIN__'", literal).encode(
+                 "utf-8-sig" if windows else "utf-8")}
+    publish_assets(root, files)
+    subprocess.run([python, "-I", "-S", "-B", root / "setup.pyz", "verify"],
+                   cwd=root, check=True, capture_output=True, timeout=5)
+    shell = ([str(windows_shell()), "-NoProfile", "-NonInteractive", "-File"]
+             if windows else ["/bin/sh"])
+    teardown_path = root / ("p-setup-teardown.ps1" if windows else "p-setup-teardown")
+    subprocess.run([*shell, teardown_path, "--verify"], cwd=root, check=True,
+                   stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    probe = subprocess.run([*shell, root / launcher, "--harness", "antigravity",
+                            "--installation-key", "0" * 32], cwd=root, input=b"",
+                           check=True, capture_output=True, timeout=4)
+    if probe.stdout != b"{}":
+        raise ValueError("native neutral launcher failed validation")
+    return root / launcher
+
+
+def windows_shell():
+    import ctypes
+    directory = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory))
+    if not 0 < length < len(directory):
+        raise ValueError("native system directory unavailable")
+    shell = Path(directory.value) / "WindowsPowerShell/v1.0/powershell.exe"
+    if not shell.is_file():
+        raise ValueError("native PowerShell missing")
+    return shell
+
+
+def command(launcher, harness, key):
+    if os.name == "nt":
+        shell = windows_shell()
+        # The observed Claude parser invokes its shell. In double quotes,
+        # shell interpolation would alter these Windows filename characters.
+        if any(c in str(launcher) + str(shell) for c in '"$' + chr(96) + '\r\n'):
+            raise ValueError("registration path cannot be quoted by this host")
+        prefix = "& " if harness == "codex" else ""
+        return (f'{prefix}"{shell.as_posix()}" -NoProfile -NonInteractive -File "{launcher.as_posix()}"'
+                f' --harness {harness} --installation-key {key}')
+    shell = Path("/bin/sh").resolve(strict=True)
+    return shlex.join([str(shell), str(launcher), "--harness", harness, "--installation-key", key])

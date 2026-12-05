@@ -18,8 +18,8 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+from subprocess import Popen
 import sys
-import tempfile
 import time
 import unicodedata
 
@@ -300,7 +300,8 @@ def cache_dir():
     # The shared temp directory gets a per-user name on POSIX, as the format
     # toggle directory does; the PowerShell renderer resolves the same path.
     suffix = "-" + str(os.getuid()) if hasattr(os, "getuid") else ""
-    return Path(tempfile.gettempdir()) / ("claude-statusline" + suffix)
+    from external_state import temp_directory
+    return temp_directory() / ("claude-statusline" + suffix)
 
 
 def private_cache_dir(create=False):
@@ -313,6 +314,10 @@ def private_cache_dir(create=False):
     """
     directory = cache_dir()
     try:
+        from external_state import external_path
+        if directory.is_symlink():
+            return None
+        directory = external_path(directory)
         if create:
             directory.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -320,7 +325,7 @@ def private_cache_dir(create=False):
             except FileExistsError:
                 pass
         info = os.lstat(str(directory))
-    except OSError:
+    except (ImportError, OSError, ValueError):
         return None
     if not stat.S_ISDIR(info.st_mode):
         return None
@@ -343,6 +348,8 @@ def _read_cache_file(path):
 
 def _write_private(path, text, exclusive=False):
     """Create or truncate path 0600 without following a link at path."""
+    from external_state import fixed_external
+    fixed_external(path)
     flags = os.O_WRONLY | os.O_CREAT | NOFOLLOW | (os.O_EXCL if exclusive else os.O_TRUNC)
     with os.fdopen(os.open(str(path), flags, 0o600), "w", encoding="utf-8") as handle:
         handle.write(text)
@@ -399,7 +406,7 @@ def _schedule_refresh(directory, now_ms):
         return False
     try:
         _write_private(attempt, str(now_ms))
-        subprocess.Popen(
+        Popen(
             [sys.executable, str(Path(__file__).resolve()), "--update-cache"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -436,7 +443,11 @@ def profile_label(session_id):
         resolved = skill_activation.resolve(policy, session_id=session_id)
         return skill_activation.label_with_nudge(resolved)
     except Exception:
-        return "p:?"
+        try:
+            from workflow_badge import legacy_badge
+            return "p:?" + legacy_badge()
+        except ImportError:
+            return "p:?"
 
 
 def _columns():
@@ -505,19 +516,20 @@ def read_credential(platform=None):
 
 
 def _acquire_lock(directory):
+    from external_state import fixed_external
     lock = directory / "refresh.lock"
     for _ in range(2):
         try:
-            os.close(os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY | NOFOLLOW, 0o600))
+            os.close(os.open(str(fixed_external(lock)), os.O_CREAT | os.O_EXCL | os.O_WRONLY | NOFOLLOW, 0o600))
             return lock
         except FileExistsError:
             try:
                 if time.time() - os.lstat(str(lock)).st_mtime <= LOCK_STALE_S:
                     return None
-                lock.unlink()
-            except OSError:
+                fixed_external(lock).unlink()
+            except (OSError, ValueError):
                 return None
-        except OSError:
+        except (OSError, ValueError):
             return None
     return None
 
@@ -557,20 +569,22 @@ def update_cache(now_ms=None, opener=None):
                 model = as_object(as_object(item.get("scope")).get("model"))
                 fresh = {"at": now_ms, "label": as_text(model.get("display_name")).lower(), "percent": percent}
                 break
-        temporary = directory / "usage-cache.json.tmp"
+        from external_state import fixed_external
+        temporary = fixed_external(directory / "usage-cache.json.tmp")
         try:
             temporary.unlink()
         except FileNotFoundError:
             pass
         _write_private(temporary, json.dumps(fresh), exclusive=True)
-        os.replace(temporary, directory / "usage-cache.json")
+        os.replace(temporary, fixed_external(directory / "usage-cache.json"))
         return 0
     except Exception:
         return 1
     finally:
         try:
-            lock.unlink()
-        except OSError:
+            from external_state import fixed_external
+            fixed_external(lock).unlink()
+        except (OSError, ValueError):
             pass
 
 

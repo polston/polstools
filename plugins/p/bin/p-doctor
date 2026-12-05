@@ -289,6 +289,25 @@ def _run_plugin_tool(argv, runner):
     return int(getattr(completed, "returncode", 2))
 
 
+def setup_checks():
+    from setup_cli import agy_status, diagnostics
+    from setup_state import load, setup_root
+    try:
+        root = setup_root()
+        _, journal = load(root)
+        issues = diagnostics(root, journal)
+        rows = [Check("setup.ownership", "FAIL", message) for message, _ in issues]
+        if not rows:
+            rows.append(Check("setup.ownership", "PASS", "setup ownership and dispatch pointers agree"))
+        code = agy_status()
+        rows.append(Check("setup.antigravity-statusline", {0: "PASS", 1: "SKIP"}.get(code, "ERROR"),
+                          {0: "p statusline is active", 1: "Antigravity manages its own status line"}.get(
+                              code, "Antigravity status line is unreadable")))
+        return rows
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        return [Check("setup.ownership", "ERROR", "setup state could not be verified")]
+
+
 def statusline_checks(plugin_root=PLUGIN_ROOT, runner=run_utf8):
     code = _run_plugin_tool(
         [sys.executable, "-B", str(Path(plugin_root) / "bin" / "statusline-ctl"), "check"], runner
@@ -481,6 +500,7 @@ def collect(repo_root=None):
         checks.extend(python_checks(roots, labels=labels))
     checks.extend(activation_checks())
     checks.extend(statusline_checks())
+    checks.extend(setup_checks())
     return override_version or self_version, checks
 
 

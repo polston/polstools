@@ -168,7 +168,7 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
             self.assertEqual(1, after_json["due_count"])
             self.assertEqual("[1 due, 1 noisy]", after_json["badge"])
 
-            # 4. Verify statusline badge respects home/work profiles, component overrides & P_STATUSLINE_NUDGE=0
+            # 4. Verify statusline badge is independent of the activation profile and respects P_STATUSLINE_NUDGE=0
             policy = skill_activation.load_manifest(
                 PLUGIN_ROOT / "profiles" / "skill-activation-v1.json"
             )
@@ -190,7 +190,7 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
                 skill_activation.label_with_nudge(work_res, env=env, now="2026-12-09T00:00:00Z"),
             )
             self.assertEqual(
-                "p:w",
+                "p:w [1 due, 1 noisy]",
                 skill_activation.label_with_nudge(work_disabled_res, env=env, now="2026-12-09T00:00:00Z"),
             )
             self.assertEqual(
@@ -199,6 +199,60 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
                     home_res, env={**env, "P_STATUSLINE_NUDGE": "0"}, now="2026-12-09T00:00:00Z"
                 ),
             )
+
+    def test_workflow_history_choice_is_explicit_when_both_exist(self):
+        from workflow_badge import workflow_root
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            active = home / ".local/share/retro"
+            old = home / ".retro"
+            self.assertEqual(active, workflow_root({}, home))
+            old.mkdir()
+            (old / "history").touch()
+            self.assertEqual(old, workflow_root({}, home))
+            active.mkdir(parents=True)
+            (active / "history").touch()
+            with self.assertRaisesRegex(ValueError, "select one"):
+                workflow_root({}, home)
+            self.assertEqual(active, workflow_root({"RETRO_HOME": str(active)}, home))
+            explicit = home / "explicit"
+            env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), RETRO_HOME="")
+            result = subprocess.run([sys.executable, "-B", str(PLUGIN_ROOT / "bin/retro-eval-workflow"),
+                                     "--store", str(explicit), "nudge"], env=env, capture_output=True, timeout=20)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertFalse(explicit.exists())
+
+    def test_torn_refresh_retries_and_preserves_completed_retro(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from retro_eval.workflow import self_audit
+        from workflow_badge import read_nudge
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _ = self._seed_store_with_candidates(Path(tmp))
+            store = Registry(root)
+            try:
+                disposition(store, "recurring-fixture", "snoozed", reason="fixture follow-up",
+                            due_at="2026-12-08T00:00:00Z")
+                first = write_nudge_cache(store, now="2026-12-01T12:00:00Z")
+                now = datetime(2026, 12, 10, tzinfo=timezone.utc)
+                original = read_nudge(root, now)
+                self.assertEqual(1, original["due_count"])
+                publish = self_audit._publish
+                observations = []
+                def interrupt(path, data, expected):
+                    result = publish(path, data, expected)
+                    if path.name == "nudge-state-v2.json" and not observations:
+                        staged = root / "independent-replacement"
+                        staged.write_bytes(first.read_bytes())
+                        os.replace(staged, first)
+                        observations.append(read_nudge(root, now))
+                    return result
+                with patch.object(self_audit, "_publish", interrupt):
+                    self.assertEqual(first, write_nudge_cache(store, now="2026-12-10T12:00:00Z"))
+                self.assertEqual([dict(original, due_count=0, pilot_count=0)], observations)
+                self.assertEqual(original, read_nudge(root, now))
+            finally:
+                store.close()
 
     def test_nudge_cli_on_uninitialized_store_exits_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:

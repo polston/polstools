@@ -112,6 +112,7 @@ class StatuslineCliTests(unittest.TestCase):
                 "STATUSLINE_CCSTATUSLINE_CONFIG": str(root / "ccstatusline.json"),
                 "USERPROFILE": str(root / "profile-marker"),
                 **home_vars(str(root / "profile-marker")),
+                "LOCALAPPDATA": str(root / "local"), "XDG_STATE_HOME": str(root / "state"),
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
         )
@@ -322,7 +323,7 @@ class StatuslineCliTests(unittest.TestCase):
             self.assertEqual(codex_path.read_text("utf-8"), codex_original)
             self.assertEqual(json.loads(cc_path.read_text("utf-8")), cc_original)
 
-    def test_profile_sync_is_idempotent_and_changes_no_codex_or_claude_setting(self):
+    def test_profile_sync_leaves_unowned_widget_layout_byte_identical(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = self.make_env(root)
@@ -339,11 +340,11 @@ class StatuslineCliTests(unittest.TestCase):
                 "utf-8",
             )
             before = (claude_path.read_bytes(), codex_path.read_bytes())
-            first = self.run_ctl("profile-sync", env)
-            self.assertEqual(first.returncode, 0, first.stderr)
             first_cc = cc_path.read_bytes()
+            first = self.run_ctl("profile-sync", env)
+            self.assertEqual(first.returncode, 1, first.stderr)
             second = self.run_ctl("profile-sync", env)
-            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(second.returncode, 1, second.stderr)
             self.assertEqual(cc_path.read_bytes(), first_cc)
             self.assertEqual(before, (claude_path.read_bytes(), codex_path.read_bytes()))
 
@@ -411,6 +412,8 @@ class StatuslineCliTests(unittest.TestCase):
                     env=env,
                 )
 
+            opted_in = self.run_ctl("apply", env)
+            self.assertEqual(opted_in.returncode, 0, opted_in.stderr)
             work = toggle("work")
             self.assertEqual(work.returncode, 0, work.stderr)
             self.assertEqual(installed_label().stdout.strip(), "p:w")

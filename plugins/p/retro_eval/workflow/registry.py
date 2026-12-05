@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 
+from lib.external_state import UnsafePath, external_path as resolve_external_path
+
 from .errors import EvidenceError, PolicyDenied, RevisionConflict, StoreBusy, StoreRecoveryRequired, UnsupportedVersion, WorkflowError
 from .records import CONTENT_CLASSES, Record, RecordRef, canonical, digest, strict_loads, integer
 
@@ -20,10 +22,10 @@ CLASS_ORDER = {name: i for i, name in enumerate((
 
 
 def external_path(path: Path) -> Path:
-    path = Path(path).resolve()
-    if any((parent / ".git").exists() for parent in (path, *path.parents)):
-        raise PolicyDenied("workflow evidence must be outside repositories")
-    return path
+    try:
+        return resolve_external_path(path)
+    except UnsafePath as error:
+        raise PolicyDenied(str(error)) from error
 
 
 def _sha(value):
@@ -90,7 +92,7 @@ class Registry:
             path = path / part
             if path.is_symlink():
                 raise PolicyDenied('store output directory cannot be a symlink')
-            path.mkdir(exist_ok=True, mode=0o700)
+            external_path(path).mkdir(exist_ok=True, mode=0o700)
         return path
 
     def __init__(self, root: Path, *, timeout=1.0, readonly=False):
@@ -158,7 +160,7 @@ class Registry:
                                     'retry after the active transaction releases its lock') from exc
                 raise
             return
-        self.objects.mkdir(exist_ok=True, mode=0o700)
+        external_path(self.objects).mkdir(exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(self.root / "workflow.sqlite", timeout=timeout)
         try:
             self._initialize()
@@ -277,6 +279,7 @@ class Registry:
             raise EvidenceError('artifact data must be bytes')
         sha = digest(data)
         target = self.artifact_path(sha)
+        external_path(target)
         descriptor, temp_name = tempfile.mkstemp(dir=self.objects, prefix='.stage-')
         try:
             with os.fdopen(descriptor, 'wb') as handle:
@@ -284,7 +287,7 @@ class Registry:
                 handle.flush()
                 os.fsync(handle.fileno())
             try:
-                os.link(temp_name, target)
+                os.link(temp_name, external_path(target))
             except FileExistsError:
                 if target.read_bytes() != data:
                     raise EvidenceError('existing immutable artifact is corrupted')

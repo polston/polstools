@@ -192,10 +192,66 @@ function Format-Line($segments, $steps, $columns) {
     return (@($segments | ForEach-Object { $_.painted })) -join (' ' + (Paint $Dim '|') + ' ')
 }
 
+function Test-ExternalInterpreter([string]$path) {
+    if (-not [IO.Path]::IsPathRooted($path) -or -not [IO.File]::Exists($path)) { return $false }
+    try {
+        if (-not $IsWin) {
+            $path = (& /usr/bin/realpath -e -- $path 2>$null | Out-String).Trim()
+            if (-not $path) { return $false }
+        }
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        $dir = $item.Directory
+        $cursor = $dir
+        if (Test-Reparse $item) { return $false }
+        while ($cursor) {
+            if ((Test-Reparse $cursor) -or $cursor.Name -ieq '.git' -or
+                (Test-Path -LiteralPath (Join-Path $cursor.FullName '.git')) -or
+                ((Test-Path -LiteralPath (Join-Path $cursor.FullName 'HEAD') -PathType Leaf) -and
+                 ((Test-Path -LiteralPath (Join-Path $cursor.FullName 'objects') -PathType Container) -or
+                  (Test-Path -LiteralPath (Join-Path $cursor.FullName 'commondir') -PathType Leaf)))) {
+                return $false
+            }
+            $cursor = $cursor.Parent
+        }
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = if ($IsWin) {
+            Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Git/cmd/git.exe'
+        } else { '/usr/bin/git' }
+        $info.Arguments = 'rev-parse --git-dir'
+        $info.WorkingDirectory = $dir.FullName
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        foreach ($key in @($info.EnvironmentVariables.Keys)) {
+            if ($key -like 'GIT_*') { $info.EnvironmentVariables.Remove($key) }
+        }
+        $info.EnvironmentVariables['LC_ALL'] = 'C'
+        $info.EnvironmentVariables['GIT_CONFIG_NOSYSTEM'] = '1'
+        $info.EnvironmentVariables['GIT_CONFIG_GLOBAL'] = if ($IsWin) { 'NUL' } else { '/dev/null' }
+        $info.EnvironmentVariables['GIT_DISCOVERY_ACROSS_FILESYSTEM'] = '1'
+        $proc = [Diagnostics.Process]::Start($info)
+        try {
+            if (-not $proc.WaitForExit(2000)) { $proc.Kill(); return $false }
+            return ($proc.ExitCode -eq 128 -and $proc.StandardError.ReadToEnd().StartsWith('fatal: not a git repository'))
+        } finally { $proc.Dispose() }
+    } catch { return $false }
+}
+
 function Find-Python {
-    foreach ($candidate in @(@('python3'), @('python'), @('py', '-3'))) {
-        $command = Get-Command $candidate[0] -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($command) { return ,(@($command.Source) + @($candidate | Select-Object -Skip 1)) }
+    if ($env:POLSTOOLS_PYTHON -and (Test-ExternalInterpreter $env:POLSTOOLS_PYTHON)) {
+        return ,@($env:POLSTOOLS_PYTHON)
+    }
+    $paths = @()
+    foreach ($directory in $env:PATH.Split([IO.Path]::PathSeparator)) {
+        $directory = $directory.Trim().Trim('"')
+        try { if (-not $directory -or -not [IO.Path]::IsPathRooted($directory)) { continue } } catch { continue }
+        foreach ($name in $(if ($IsWin) { 'python.exe', 'python3.exe' } else { 'python3', 'python' })) {
+            $paths += Join-Path $directory $name
+        }
+    }
+    foreach ($path in $paths) {
+        if ($path -and (Test-ExternalInterpreter $path)) { return ,@($path) }
     }
     return $null
 }
@@ -205,7 +261,7 @@ function Start-Refresh($python) {
     if (-not $python -or -not (Test-Path -LiteralPath $helper)) { return }
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $python[0]
-    $info.Arguments = ((@($python | Select-Object -Skip 1) + @('"' + $helper + '"', '--update-cache')) -join ' ')
+    $info.Arguments = ((@($python | Select-Object -Skip 1) + @('-I', '-S', '-B', '"' + $helper + '"', '--update-cache')) -join ' ')
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
@@ -217,9 +273,9 @@ function Start-Refresh($python) {
 function Get-ProfileLabel($python, [string]$inputJson) {
     $helper = Join-Path $PSScriptRoot 'skill-profile-label.py'
     if (-not $python -or -not (Test-Path -LiteralPath $helper)) { return 'p:?' }
-    $arguments = @($python | Select-Object -Skip 1) + @($helper)
+    $arguments = @($python | Select-Object -Skip 1) + @('-I', '-S', '-B', $helper)
     $result = ($inputJson | & $python[0] @arguments 2>$null | Out-String).Trim()
-    if ($result -eq 'p:?' -or $result -match '^p:[hw]( \[\d+ (?:due|noisy)(?:, \d+ noisy)?\])?$') { return $result }
+    if ($result -match '^p:[hw?]( \[\d+ (?:due|noisy)(?:, \d+ noisy)?\])?$') { return $result }
     return 'p:?'
 }
 
@@ -270,9 +326,21 @@ function Test-PrivateDirectory([string]$dir) {
 # The cache directory, or $null when it cannot be trusted. It must be a real
 # directory, not a link. On POSIX it must also be owned by this user and
 # closed to group and world; one that fails is left untouched.
-function Get-TrustedCacheDir([bool]$create) {
+function Test-ExternalCachePath($python, [string]$path) {
+    if (-not $python) { return $false }
+    $guard = Join-Path $PSScriptRoot 'external_state.py'
+    if (-not (Test-Path -LiteralPath $guard -PathType Leaf)) {
+        $guard = Join-Path (Split-Path $PSScriptRoot -Parent) 'lib/external_state.py'
+    }
+    if (-not (Test-Path -LiteralPath $guard -PathType Leaf)) { return $false }
+    $arguments = @($python | Select-Object -Skip 1) + @('-I', '-S', '-B', $guard, $path)
+    & $python[0] @arguments 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Get-TrustedCacheDir([bool]$create, $python) {
     $dir = Get-CacheDir
-    if (-not $dir) { return $null }
+    if (-not $dir -or -not (Test-ExternalCachePath $python $dir)) { return $null }
     try {
         if ($create -and -not (Get-LinkItem $dir)) {
             if ($IsWin) {
@@ -297,7 +365,7 @@ function Test-PlainFileOrAbsent([string]$path) {
 }
 
 function Get-ScopedState($python) {
-    $dir = Get-TrustedCacheDir $true
+    $dir = Get-TrustedCacheDir $true $python
     if (-not $dir) { return $null }
     $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $pinned = 0L
@@ -322,6 +390,8 @@ function Get-ScopedState($python) {
             try { $last = [long]((Get-Content -LiteralPath $attemptPath -Raw).Trim()) } catch {}
             if (($nowMs - $last) -gt 30000 -or ($nowMs - $last) -lt 0) {
                 try {
+                    if (-not (Test-ExternalCachePath $python $attemptPath)) { return ,$state }
+                    if (-not (Test-ExternalCachePath $python $attemptPath)) { return $null }
                     [System.IO.File]::WriteAllText($attemptPath, [string]$nowMs)
                     Start-Refresh $python
                 } catch {}

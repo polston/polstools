@@ -4,6 +4,8 @@ Copied from bin/p-update and bin/p-doctor so both can later use one definition.
 """
 from __future__ import annotations
 
+from external_state import external_path
+
 import hashlib
 import json
 import os
@@ -91,12 +93,23 @@ def tree_digest(root):
 
 def atomic_copytree(source, target):
     """Copy source to target so target is either absent or complete."""
-    source, target = Path(source), Path(target)
+    source, target = Path(source), external_path(target)
     staging = target.with_name(target.name + PARTIAL_SUFFIX)
+    external_path(staging)
     if staging.exists():
         shutil.rmtree(staging)
     shutil.copytree(source, staging, symlinks=True)
-    os.replace(staging, target)
+    os.replace(staging, external_path(target))
+
+
+def snapshot_child(root, name):
+    directory = external_path(root)
+    child = directory / name
+    if not name or Path(name).name != name or child.resolve().parent != directory or child.is_symlink():
+        raise ValueError("snapshot path escaped its owned directory")
+    if child.exists() and getattr(child.lstat(), "st_file_attributes", 0) & 0x400:
+        raise ValueError("snapshot cannot be a reparse point")
+    return child
 
 
 def _snapshots(root):
@@ -105,7 +118,7 @@ def _snapshots(root):
     if not root.is_dir():
         return []
     for stale in root.glob("*" + PARTIAL_SUFFIX):
-        shutil.rmtree(stale, ignore_errors=True)
+        shutil.rmtree(snapshot_child(root, stale.name), ignore_errors=True)
     return sorted(path for path in root.iterdir() if path.is_dir())
 
 
@@ -118,14 +131,13 @@ def prune_superseded(roots, keep, ledger, now=None):
     the pruned version names, sorted.
     """
     now = time.time() if now is None else now
-    roots = [Path(root) for root in roots]
-    ledger_path = Path(ledger)
-    try:
-        recorded = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        recorded = {}
-    if not isinstance(recorded, dict):
-        recorded = {}
+    roots = [external_path(root) for root in roots]
+    ledger_path = external_path(ledger)
+    from setup_state import read_bytes, replace
+    previous = read_bytes(ledger_path)
+    recorded = json.loads(previous) if previous is not None else {}
+    if not isinstance(recorded, dict) or any(type(value) not in (int, float) for value in recorded.values()):
+        raise ValueError("unrecognized snapshot retention ledger")
     present = {path.name for root in roots for path in _snapshots(root)}
     recorded = {name: when for name, when in recorded.items() if name in present and name not in keep}
     pruned = []
@@ -133,9 +145,9 @@ def prune_superseded(roots, keep, ledger, now=None):
         first_seen = recorded.setdefault(name, now)
         if now - first_seen >= SNAPSHOT_RETENTION_SECONDS:
             for root in roots:
-                shutil.rmtree(root / name, ignore_errors=True)
+                shutil.rmtree(snapshot_child(root, name), ignore_errors=True)
             recorded.pop(name)
             pruned.append(name)
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    ledger_path.write_text(json.dumps(recorded, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    payload = (json.dumps(recorded, indent=2, sort_keys=True) + "\n").encode()
+    replace(ledger_path, previous, payload)
     return pruned

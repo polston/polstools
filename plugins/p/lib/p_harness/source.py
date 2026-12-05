@@ -21,7 +21,10 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import tempfile
 import sys
+
+from external_state import UnsafePath, external_path
 
 from . import common
 from .base import Source
@@ -140,11 +143,28 @@ def _read_version(plugin_json):
         raise SourceError("the obtained copy of p has no readable version")
 
 
+def _external(path):
+    try:
+        return external_path(path)
+    except UnsafePath as error:
+        raise SourceError(str(error)) from error
+
+
 def _write_atomic(path, text):
+    path = _external(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".p-update-tmp")
-    temp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(str(temp), str(path))
+    fd, name = tempfile.mkstemp(prefix=".p-update-", dir=path.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if _external(path) != path:
+            raise SourceError("source store destination moved during publication")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _rewritten_catalog(snapshot, relative, commit):
@@ -171,7 +191,7 @@ def _complete_snapshot(snapshots, remote, ref, commit, run):
     snapshot = snapshots / commit
     if (snapshot / COMPLETE_MARKER).is_file():
         return snapshot
-    snapshots.mkdir(parents=True, exist_ok=True)
+    _external(snapshots).mkdir(parents=True, exist_ok=True)
     staging = snapshots / (commit + common.PARTIAL_SUFFIX)
     for leftover in (staging, snapshot):
         if leftover.exists():
@@ -187,7 +207,7 @@ def _complete_snapshot(snapshots, remote, ref, commit, run):
         if head.returncode != 0 or (head.stdout or "").strip() != commit:
             raise SourceError("the remote %s changed while it was being copied; run again" % shown_remote(remote))
         (staging / COMPLETE_MARKER).write_text(commit + "\n", encoding="utf-8")
-        os.replace(str(staging), str(snapshot))
+        os.replace(str(staging), str(_external(snapshot)))
     except BaseException:
         if staging.exists():
             _rmtree(staging)
@@ -197,7 +217,7 @@ def _complete_snapshot(snapshots, remote, ref, commit, run):
 
 def obtain(root, remote, ref, run=common.run_utf8):
     """Obtain the remote's ref into the owned root and point the catalog at it."""
-    root = Path(root)
+    root = _external(root)
     commit = resolve_commit(remote, ref, run)
     marketplace = root / "marketplace"
     snapshot = _complete_snapshot(marketplace / "snapshots", remote, ref, commit, run)
@@ -220,22 +240,43 @@ def obtain(root, remote, ref, run=common.run_utf8):
 
 @contextlib.contextmanager
 def lock(root):
-    """Hold <root>/update.lock; a second holder gets LockHeld."""
-    root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    path = root / LOCK_NAME
+    """Serialize new updaters and retain the exclusive sentinel understood by v1."""
+    from setup_state import LockBusy, file_lock
+    root = _external(root)
+    path = _external(root / LOCK_NAME)
+    if path != root / LOCK_NAME:
+        raise SourceError("source lock path moved")
+    marker = b"polstools source update lock v2\n"
     try:
-        descriptor = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        raise LockHeld("another p update is running")
-    os.close(descriptor)
-    try:
-        yield
-    finally:
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        with file_lock(root / "update.guard", timeout=0):
+            if path.exists():
+                if path.read_bytes() != marker:
+                    raise LockHeld("another p update is running")
+                # All writers of this marker hold the kernel lock. Acquiring
+                # it proves the prior v2 owner exited; an empty v1 lock is
+                # deliberately never reclaimed.
+                _external(path).unlink()
+            fd, name = tempfile.mkstemp(prefix=".update-intent-", dir=root)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(marker)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    os.link(name, _external(path))
+                except FileExistsError as error:
+                    raise LockHeld("another p update is running") from error
+                except OSError as error:
+                    raise SourceError("source store cannot publish its exclusive lock") from error
+            finally:
+                Path(name).unlink(missing_ok=True)
+            try:
+                yield
+            finally:
+                if _external(path).read_bytes() == marker:
+                    path.unlink()
+    except LockBusy as error:
+        raise LockHeld("another p update is running") from error
 
 
 def _current_commit(root):
@@ -267,7 +308,7 @@ def prune(root, keep, now=None):
     """Remove snapshots superseded for 30 days. A snapshot is kept when it is
     the catalog's current one, when it is named in keep (by commit id or by its
     path), or when any path in keep lies inside it."""
-    root = Path(root)
+    root = _external(root)
     snapshots = root / "marketplace" / "snapshots"
     keep = [str(item) for item in keep]
     protected = set(keep)
@@ -285,5 +326,5 @@ def prune(root, keep, now=None):
         # git object files are read-only on Windows, which the shared helper
         # cannot delete; finish the removal here.
         if (snapshots / name).exists():
-            _rmtree(snapshots / name)
+            _rmtree(common.snapshot_child(snapshots, name))
     return pruned

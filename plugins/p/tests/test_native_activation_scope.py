@@ -21,6 +21,7 @@ class NativeActivationScopeTests(unittest.TestCase):
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                    **home_vars(str(userdir)), "TMPDIR": str(root)}
             env.update({
+                "LOCALAPPDATA": str(userdir / "AppData" / "Local"),
                 "P_SKILL_CONFIG_FILE": str(root / "global.json"),
                 "P_SKILL_STATE_DIR": str(root / "sessions"),
                 "P_CODEX_CONFIG_FILE": str(root / "config.toml"),

@@ -202,7 +202,7 @@ class RendererProcessTests(unittest.TestCase):
 
     def render_in_process(self, fake, stdin):
         with mock.patch.dict(os.environ, fake.env(), clear=True), mock.patch.object(
-            self.renderer.subprocess, "Popen"
+            self.renderer, "Popen"
         ) as popen, mock.patch.object(
             self.renderer, "read_credential", side_effect=AssertionError("credential read")
         ), mock.patch("urllib.request.urlopen", side_effect=AssertionError("network")):
@@ -251,7 +251,7 @@ class RendererProcessTests(unittest.TestCase):
             (fake.cache / "usage-attempt.txt").write_text("yesterday", "utf-8")
             env = dict(fake.env(), HOME="")
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
-                self.renderer.subprocess, "Popen"
+                self.renderer, "Popen"
             ) as popen:
                 lines = self.renderer.render(sample)
             self.assertEqual(

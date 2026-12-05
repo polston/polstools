@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,6 +30,33 @@ def load_doctor():
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
+
+
+class SetupDiagnosticTests(unittest.TestCase):
+    def test_orphan_registration_is_reported_without_its_private_path_or_key(self):
+        from unittest.mock import patch
+        import setup_bundle
+        import setup_cli
+        import setup_state
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env = {"LOCALAPPDATA": str(root / "local"), "XDG_STATE_HOME": str(root / "state"),
+                   "CLAUDE_CONFIG_DIR": str(root / "claude"), "CODEX_HOME": str(root / "codex"),
+                   **home_vars(root / "home")}
+            with patch.dict(os.environ, env), patch.object(setup_cli, "agy_status", return_value=1):
+                state = setup_state.setup_root()
+                target = root / "claude/settings.json"
+                target.parent.mkdir()
+                key = "a" * 32
+                launcher = state / ("session-start.ps1" if os.name == "nt" else "session-start.sh")
+                cmd = setup_bundle.command(launcher, "claude", key)
+                target.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [{"command": cmd}]}]}}))
+                checks = load_doctor().setup_checks()
+                report = json.dumps([check._asdict() for check in checks])
+                self.assertIn("unowned SessionStart registration", report)
+                self.assertNotIn(key, report)
+                self.assertNotIn(target.name, report)
+                self.assertFalse(state.exists())
 
 
 class HarnessEvaluationTests(unittest.TestCase):

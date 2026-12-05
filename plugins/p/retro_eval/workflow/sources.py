@@ -17,7 +17,7 @@ from ..adapters.registry import default_registry
 from ..claude_usage import ClaudeMessageUsage
 from ..schema import LocalIdFactory
 from ..text_rules import redact
-from lib.skill_activation import SESSION_ENV_VARS
+from lib.workflow_badge import SESSION_ENV_VARS
 from .errors import BudgetExhausted, PolicyDenied, WorkflowError
 from .records import canonical, digest, integer, strict_loads, timestamp
 from .tool_results import observe_results, VERSION as RESULT_MAPPING_VERSION

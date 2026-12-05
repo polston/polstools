@@ -21,7 +21,8 @@ MANIFEST_PATH = PLUGIN_ROOT / "profiles" / "skill-activation-v1.json"
 def load_activation():
     spec = importlib.util.spec_from_file_location("skill_activation_test", LIB_PATH)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with mock.patch.object(sys, "path", [str(LIB_PATH.parent), *sys.path]):
+        spec.loader.exec_module(module)
     return module
 
 
@@ -288,7 +289,8 @@ class NativeAdapterTests(unittest.TestCase):
         stale = (
             'theme = "ansi"\n\n'
             + self.activation.NATIVE_BEGIN
-            + '\n[[skills.config]]\npath = "/stale/SKILL.md"\nenabled = false\n'
+            + '\n# component: auditing-a-repo-for-private-data\n[[skills.config]]\n'
+            + 'path = "/stale/skills/auditing-a-repo-for-private-data/SKILL.md"\nenabled = false\n'
             + self.activation.NATIVE_END
             + "\n"
         )
@@ -296,6 +298,16 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertNotIn("/stale/", work)
         home = self.activation.update_native_text(work, PLUGIN_ROOT, self.resolution("home"))
         self.assertEqual(home, 'theme = "ansi"\n\n')
+
+    def test_adapter_preserves_native_tables_and_refuses_an_unclaimed_skill(self):
+        update = self.activation.update_native_text
+        work = update("", PLUGIN_ROOT, self.resolution("work"))
+        native = '[plugins."p@polstools"]\nenabled = true\n'
+        end = self.activation.NATIVE_END
+        self.assertEqual(native, update(work.replace(end, native + end), PLUGIN_ROOT, self.resolution("home")))
+        extra = '[[skills.config]]\npath = "/elsewhere/SKILL.md"\nenabled = false\n'
+        with self.assertRaises(self.activation.PolicyError):
+            update(work.replace(end, extra + end), PLUGIN_ROOT, self.resolution("home"))
 
     def test_adapter_refuses_malformed_owned_markers(self):
         with self.assertRaises(self.activation.PolicyError):
@@ -314,6 +326,11 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertTrue(updated.startswith(original))
         self.assertEqual(updated.count(self.activation.NATIVE_BEGIN), 2)
         self.assertEqual(updated.count(self.activation.NATIVE_END), 2)
+
+    def test_marker_lines_in_a_multiline_string_do_not_become_an_owned_region(self):
+        text = 'sample = """\n' + self.activation.NATIVE_BEGIN + "\n" + self.activation.NATIVE_END + '\n"""\n'
+        with self.assertRaises(self.activation.PolicyError):
+            self.activation.update_native_text(text, PLUGIN_ROOT, self.resolution("work"))
 
     def test_adapter_preserves_crlf_newlines(self):
         original = '[tui]\r\nstatus_line = ["model"]\r\n'
@@ -386,6 +403,7 @@ class ActivationCliTests(unittest.TestCase):
                 "P_SKILL_STATE_DIR": str(root / "sessions"),
                 "P_CODEX_CONFIG_FILE": str(root / "config.toml"),
                 "P_SKILL_SKIP_STATUS_SYNC": "1",
+                "LOCALAPPDATA": str(root / "local"), "XDG_STATE_HOME": str(root / "state"),
                 "CODEX_THREAD_ID": session,
             }
         )
@@ -499,7 +517,8 @@ class ControllerExitContractTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.plugin = self.root / "plugin"
-        for relative in ("bin/skill-profile-ctl", "lib/skill_activation.py",
+        for relative in ("bin/skill-profile-ctl", "lib/skill_activation.py", "lib/workflow_badge.py",
+                         "lib/external_state.py", "lib/setup_state.py",
                          "profiles/skill-activation-v1.json"):
             target = self.plugin / relative
             target.parent.mkdir(parents=True, exist_ok=True)

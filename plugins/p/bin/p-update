@@ -15,6 +15,8 @@ running, or no harness has p).
 from __future__ import annotations
 
 import argparse
+import json
+import subprocess
 from contextlib import nullcontext
 import os
 from pathlib import Path
@@ -23,6 +25,9 @@ import sys
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
 
+from setup_state import load as load_setup, setup_lock, setup_root
+from setup_inventory import config_root
+from setup_cli import diagnostics
 from p_harness import base, common, registry  # noqa: E402
 from p_harness import source as SOURCE  # noqa: E402  (tests substitute a fixture)
 
@@ -72,7 +77,7 @@ def read_copies(adapter, ctx, exe):
         return None, str(error)
 
 
-def survey(adapters, make_context):
+def survey(adapters, make_context, observed):
     """Locate and read every adapter. Returns (with_p, failed_read).
 
     with_p holds (adapter, ctx, exe, copies) tuples. Prints a line for every
@@ -82,6 +87,7 @@ def survey(adapters, make_context):
     for adapter in adapters:
         ctx = make_context()
         exe = adapter.locate(ctx)
+        observed.append((adapter, ctx, exe))
         if exe is None:
             print("SKIP %s is not installed" % adapter.label)
             continue
@@ -189,6 +195,63 @@ def prune_source(root, source, held):
     return False
 
 
+def scoped_reconcile(source, passed):
+    script = Path(source.plugin_dir) / "bin" / "p-setup"
+    if not script.is_file():
+        # Older obtained releases have no setup contract. Their update remains usable.
+        return False
+    scope = []
+    for adapter, ctx, exe, copies in passed:
+        harness = getattr(adapter, "setup_harness", None)
+        if harness is None:
+            continue
+        for copy in copies:
+            scope.append({"harness": harness, "config_root": str(config_root(harness)),
+                          "root": str(Path(copy.root).resolve()), "version": copy.version})
+    try:
+        completed = RUN([sys.executable, "-I", "-S", "-B", str(script), "reconcile",
+                         "--scope", json.dumps(scope)], text=True, encoding="utf-8",
+                        capture_output=True, check=False, timeout=120)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        print("FAIL scoped setup reconciliation could not run")
+        return True
+    if completed.returncode:
+        print("FAIL scoped setup reconciliation flagged unresolved configuration")
+        return True
+    return False
+
+
+def locked_prune(root, source, held, observed):
+    try:
+        directory = setup_root()
+        with setup_lock(directory):
+            _, state = load_setup(directory)
+            if state["installations"] and diagnostics(directory, state):
+                raise ValueError("incomplete setup inventory")
+            held.update(record["pointer"] for record in state["installations"].values())
+            inventories = []
+            for adapter, ctx, previous in observed:
+                exe = adapter.locate(ctx)
+                if exe != previous:
+                    raise ValueError("available harnesses changed during update")
+                if exe is None:
+                    continue
+                current, reason = read_copies(adapter, ctx, exe)
+                if current is None:
+                    raise ValueError("harness inventory changed")
+                held.update(str(copy.root) for copy in current)
+                inventories.append((adapter, ctx, current))
+            for adapter, ctx, current in inventories:
+                prune = getattr(adapter, "prune", None)
+                if prune:
+                    for line in prune(ctx, current, held):
+                        print(line)
+            return prune_source(root, source, held)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+        print("SKIP p source store not pruned: setup or installation inventory is uncertain")
+        return True
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -215,7 +278,8 @@ def run_update(args, root, remote, ref):
     def make_context():
         return base.Context(RUN, args.dry_run, os.environ, sys.stdout, "P_UPDATE_")
 
-    with_p, failed_read = survey(DISCOVER(), make_context)
+    observed = []
+    with_p, failed_read = survey(DISCOVER(), make_context, observed)
     if not with_p:
         if failed_read:
             return 1
@@ -227,10 +291,12 @@ def run_update(args, root, remote, ref):
         return 1 if failed_read or failed else 0
     flagged = failed_read or failed
     flagged = finish_all(passed, source) or flagged
-    if failed_read or not complete:
-        print("SKIP p source store not pruned: a harness could not be read")
+    setup_failed = scoped_reconcile(source, passed)
+    flagged = setup_failed or flagged
+    if flagged or not complete:
+        print("SKIP p source store not pruned: install, inventory or reconciliation is incomplete")
     else:
-        flagged = prune_source(root, source, held) or flagged
+        flagged = locked_prune(root, source, held, observed) or flagged
     flagged = (run_doctor(source) != 0) or flagged
     if flagged:
         return 1

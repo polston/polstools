@@ -174,6 +174,7 @@ class CoreTestCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
         self.update = load_update()
+        self.update.setup_root = lambda: self.tmp / "setup"
         self.source = FixtureSource(self.tmp)
         self.update.SOURCE = self.source
         self.runs = []
@@ -419,6 +420,37 @@ class FinishAndDoctorTests(CoreTestCase):
         adapter.listings = [[adapter.make_copy("1.0.0")], "after"]
         return adapter
 
+    def test_scoped_child_timeout_leaves_all_snapshots_and_runs_doctor(self):
+        self.passing()
+        (Path(self.source.plugin_dir) / "bin/p-setup").write_text("# fixture\n", encoding="utf-8")
+        ordinary = self.update.RUN
+        seen = []
+        def timeout(argv, **kwargs):
+            if "reconcile" in argv:
+                self.assertIn("lock", self.source.events)
+                self.assertNotIn("unlock", self.source.events)
+                self.assertGreater(kwargs["timeout"], 0)
+                seen.append(json.loads(argv[-1]))
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return ordinary(argv, **kwargs)
+        self.update.RUN = timeout
+        code, out, _ = self.main()
+        self.assertEqual((1, [[]]), (code, seen))
+        self.assertNotIn("prune", self.source.events)
+        self.assertEqual(self.doctor_calls, [self.source.obtained])
+        self.assertIn("scoped setup reconciliation", out)
+
+    def test_unreadable_setup_record_prevents_pruning(self):
+        self.passing()
+        root = self.update.setup_root()
+        root.mkdir()
+        journal = root / "ownership.json"
+        journal.write_bytes(b"unfinished")
+        code, _, _ = self.main()
+        self.assertEqual(1, code)
+        self.assertNotIn("prune", self.source.events)
+        self.assertEqual(b"unfinished", journal.read_bytes())
+
     def test_doctor_runs_from_the_obtained_copy_after_prune(self):
         self.passing()
         code, out, err = self.main()
@@ -491,9 +523,8 @@ class FinishAndDoctorTests(CoreTestCase):
         good = self.passing_beta()
         code, out, _ = self.main()
         self.assertEqual(1, code)
-        self.assertIn("prune", self.source.events)
-        for root in (before.root, left.root, str(self.source.obtained.repo_root)):
-            self.assertIn(root, self.source.pruned_keep)
+        self.assertNotIn("prune", self.source.events)
+        self.assertIsNone(self.source.pruned_keep)
 
     def passing_beta(self):
         good = self.adapter("b", "Beta")
@@ -845,6 +876,7 @@ class IntegrationTests(unittest.TestCase):
         self.codex_home = self.machine.home / ".codex"
         self.state = self.tmp / "state"
         env = self.machine.env("P_UPDATE_")
+        env.update(LOCALAPPDATA=str(self.tmp / "local"), XDG_STATE_HOME=str(self.tmp / "setup-state"))
         env["P_UPDATE_STATE_DIR"] = str(self.state)
         patch = patched_env(env)
         patch.__enter__()
@@ -1004,7 +1036,7 @@ class JoinedProcessTests(unittest.TestCase):
         env = dict(os.environ)
         home = tmp / "home"
         home.mkdir(exist_ok=True)
-        env.update(home_vars(str(home)))
+        env.update(home_vars(str(home)), LOCALAPPDATA=str(home / "local"), XDG_STATE_HOME=str(home / "state"))
         env["P_UPDATE_STATE_DIR"] = str(tmp / "state")
         env["CODEX_HOME"] = str(home / ".codex")
         env["P_CODEX_CONFIG_FILE"] = str(home / ".codex" / "config.toml")
