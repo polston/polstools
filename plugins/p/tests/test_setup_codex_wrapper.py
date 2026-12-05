@@ -1,0 +1,53 @@
+"""Linux wrapper discovery pins an external executable without running a launcher."""
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import setup_inventory
+
+
+class WrapperTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.package = self.root / "node_modules/@openai/codex"
+        self.wrapper = self.package / "bin/codex"
+        self.wrapper.parent.mkdir(parents=True)
+        for setting in (patch.dict(os.environ, PATH=str(self.wrapper.parent), P_UPDATE_CODEX=""),
+                        patch.object(setup_inventory, "sys", platform="linux"),
+                        patch.object(setup_inventory.platform, "machine", return_value="x86_64")):
+            setting.start()
+            self.addCleanup(setting.stop)
+
+    def write_wrapper(self, contents):
+        self.wrapper.write_text(contents)
+        self.wrapper.chmod(0o755)
+
+    def native(self, target):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"\x7fELF")
+        target.chmod(0o755)
+        return target
+
+    def test_node_layouts(self):
+        self.write_wrapper("#!/usr/bin/env node\nthrow Error('wrapper executed');\n")
+        for target in (self.package / "vendor/x86_64-unknown-linux-musl/codex/codex",
+                       self.package.parent / "codex-linux-x64/bin/codex"):
+            with self.subTest(target=target.name):
+                self.native(target)
+                self.assertEqual(setup_inventory.codex_inventory_reader(), str(target))
+                target.unlink()
+
+    def test_literal_shell_exec(self):
+        target = self.native(self.root / "tools with spaces/codex-elf")
+        self.write_wrapper(f'#!/bin/sh\nexec "{target.as_posix()}" "$@"\n')
+        self.assertEqual(setup_inventory.codex_inventory_reader(), str(target))
+        (target.parent / ".git").mkdir()
+        with self.assertRaises(ValueError):
+            setup_inventory.codex_inventory_reader()
