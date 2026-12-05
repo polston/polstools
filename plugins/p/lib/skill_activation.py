@@ -25,6 +25,12 @@ else:
 
 
 def retro_nudge_badge(resolution, *, env=None, now=None):
+    skill = "finding-friction-in-recent-sessions"
+    try:
+        if skill in resolution["manifest"]["components"] and component_state(resolution, skill) == "disabled":
+            return ""
+    except (KeyError, TypeError, AttributeError):
+        return ""
     return legacy_badge(env=env, now=now)
 
 
