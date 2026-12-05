@@ -15,11 +15,11 @@ class WrapperTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
+        self.root = Path(temp.name).resolve() / ".npm-global"
         self.package = self.root / "node_modules/@openai/codex"
         self.wrapper = self.package / "bin/codex"
         self.wrapper.parent.mkdir(parents=True)
-        for setting in (patch.dict(os.environ, PATH=str(self.wrapper.parent), P_UPDATE_CODEX=""),
+        for setting in (patch.dict(os.environ, HOME=temp.name, USERPROFILE=temp.name, PATH=str(self.wrapper.parent), P_UPDATE_CODEX=""),
                         patch.object(setup_inventory, "sys", platform="linux"),
                         patch.object(setup_inventory.platform, "machine", return_value="x86_64")):
             setting.start()
@@ -34,6 +34,19 @@ class WrapperTests(unittest.TestCase):
         target.write_bytes(b"\x7fELF")
         target.chmod(0o755)
         return target
+
+    def test_project_binary_and_wrapper_target_are_skipped(self):
+        import contextlib
+
+        project = self.root / "project"
+        local = self.native(project / "tools/codex")
+        trusted = self.native(self.root / "bin/codex")
+        self.write_wrapper(f'#!/bin/sh\nexec "{local.as_posix()}" "$@"\n')
+        unrelated = self.native(self.root.parent / "unpacked/tools/codex")
+        search = os.pathsep.join(map(str, (local.parent, unrelated.parent,
+                                           self.wrapper.parent, trusted.parent)))
+        with contextlib.chdir(project), patch.dict(os.environ, PATH=search):
+            self.assertEqual(setup_inventory.codex_inventory_reader(), str(trusted))
 
     def test_node_layouts(self):
         self.write_wrapper("#!/usr/bin/env node\nthrow Error('wrapper executed');\n")

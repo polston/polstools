@@ -78,6 +78,27 @@ def linux_wrapper_targets(wrapper):
             yield root / "bin/codex"
 
 
+def _codex_install_roots():
+    home = Path.home()
+    roots = [home / name for name in (
+        ".npm-global", ".local/bin", ".local/lib/node_modules", ".cargo/bin",
+        ".nvm", ".volta", ".fnm", ".asdf", ".mise", ".local/share/mise",
+        ".local/share/fnm", ".nix-profile",
+    )]
+    if os.name == "nt":
+        for variable, suffix in (("ProgramFiles", ""), ("ProgramFiles(x86)", ""),
+                                 ("LOCALAPPDATA", "Programs"), ("APPDATA", "npm")):
+            value = os.environ.get(variable)
+            if value and Path(value).is_absolute():
+                roots.append(Path(value) / suffix)
+    else:
+        roots.extend(map(Path, ("/bin", "/usr/bin", "/usr/lib/node_modules",
+                                "/usr/local/bin", "/usr/local/lib/node_modules",
+                                "/opt/homebrew", "/usr/local/Cellar",
+                                "/run/current-system/sw/bin", "/nix/store")))
+    return roots
+
+
 def codex_inventory_reader():
     from external_state import external_path
     linux = sys.platform.startswith("linux")
@@ -88,11 +109,24 @@ def codex_inventory_reader():
     if os.name == "nt" and not linux:
         from p_harness.adapters.codex import windows_candidates
         candidates.extend(windows_candidates())
-    for path in candidates:
+    cwd = Path.cwd().resolve()
+    roots = _codex_install_roots()
+
+    def checked(path, explicit):
+        spelling = Path(path)
+        resolved = external_path(spelling)
+        for location in (spelling, resolved):
+            if location.is_relative_to(cwd) or ".." in location.parts:
+                raise ValueError("project-local reader")
+            if not explicit and not any(location.is_relative_to(root) for root in roots):
+                raise ValueError("reader outside installation roots")
+        return resolved
+
+    for index, path in enumerate(candidates):
         if not path or not Path(path).is_absolute():
             continue
         try:
-            candidate = external_path(path)
+            candidate = checked(path, index == 0)
             if not candidate.is_file() or (linux and not os.access(candidate, os.X_OK)):
                 continue
             with candidate.open("rb") as file:
@@ -104,7 +138,7 @@ def codex_inventory_reader():
                     try:
                         if not target.is_file():
                             continue
-                        native = external_path(target)
+                        native = checked(target, False)
                         if os.access(native, os.X_OK):
                             with native.open("rb") as handle:
                                 if handle.read(4) == b"\x7fELF":

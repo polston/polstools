@@ -309,6 +309,17 @@ class NativeAdapterTests(unittest.TestCase):
         with self.assertRaises(self.activation.PolicyError):
             update(work.replace(end, extra + end), PLUGIN_ROOT, self.resolution("home"))
 
+    def test_adapter_refuses_inline_comments_on_owned_settings(self):
+        update = self.activation.update_native_text
+        work = self.resolution("work")
+        lines = update("", PLUGIN_ROOT, work).splitlines(keepends=True)
+        for prefix in ("[[skills.config]]", "path =", "enabled = false"):
+            index = next(i for i, line in enumerate(lines) if line.startswith(prefix))
+            edited = list(lines)
+            edited[index] = lines[index].rstrip() + "  # keep my note\n"
+            with self.subTest(prefix=prefix), self.assertRaises(self.activation.PolicyError):
+                update("".join(edited), PLUGIN_ROOT, work)
+
     def test_adapter_refuses_malformed_owned_markers(self):
         with self.assertRaises(self.activation.PolicyError):
             self.activation.update_native_text(
