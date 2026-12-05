@@ -267,23 +267,6 @@ class UpdateFlowTests(CoreTestCase):
         self.assertIn("FAIL Gamma could not be read: list exited 1", lines)
         self.assertIn("PASS Epsilon on p %s (%s)" % (VERSION, COMMIT[:7]), lines)
 
-    def test_git_local_setup_root_leaves_default_registry_absent(self):
-        from setup_cli import setup_root
-
-        self.update.setup_root = setup_root
-        checkout = self.tmp / "checkout"
-        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
-        default = self.tmp / "default-state"
-        adapter = self.adapter("a", "Alpha")
-        (self.source.plugin_dir / "bin" / "p-setup").touch()
-        adapter.listings = [[adapter.make_copy("1.0.0")], "after"]
-        with patched_env(dict(os.environ, POLSTOOLS_STATE_DIR=str(checkout / "setup"),
-                              LOCALAPPDATA=str(default), XDG_STATE_HOME=str(default))):
-            code, out, err = self.main()
-        self.assertEqual(1, code, out + err)
-        self.assertIn("FAIL scoped setup reconciliation could not run", out)
-        self.assertFalse(default.exists())
-
     def test_source_line_and_final_line(self):
         good = self.adapter("e", "Epsilon")
         good.listings = [[good.make_copy("1.0.0")], "after"]
@@ -1115,6 +1098,32 @@ class JoinedProcessTests(unittest.TestCase):
         self.assertNotIn(str(tmp), output)
         self.assertNotIn(str(tmp).replace("\\", "/"), output)
         self.assertFalse((tmp / "state").exists())
+
+    def test_git_local_setup_root_fails_before_update(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(force_rmtree, tmp)
+        repo = tmp / "checkout"
+        repo.mkdir()
+        build_fixture_repo(repo)
+        bins = tmp / "bins"
+        bins.mkdir()
+        state = tmp / "fake" / "state.json"
+        seed_machine(state.parent, state, tmp / "home" / ".codex")
+        env = self._env(tmp, {n: self._fake_cli(bins, n, state)
+                              for n in ("claude", "codex", "agy")})
+        env["POLSTOOLS_STATE_DIR"] = str(repo / "setup")
+
+        def installed_files():
+            return {p: p.read_bytes() for root in (state.parent, tmp / "home")
+                    for p in root.rglob("*") if p.is_file()}
+
+        before = installed_files()
+        result = self._launch(env, "--source", str(repo))
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("invalid setup directory or registry", result.stderr)
+        self.assertEqual(before, installed_files())
+        for key in ("P_UPDATE_STATE_DIR", "LOCALAPPDATA", "XDG_STATE_HOME"):
+            self.assertFalse(Path(env[key]).exists(), key)
 
     def test_a_real_update_through_the_launcher(self):
         tmp = Path(tempfile.mkdtemp())

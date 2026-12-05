@@ -30,6 +30,7 @@ from external_state import external_path
 from setup_runtime import registry_path
 from setup_inventory import config_root
 from contextlib import ExitStack
+from setup_cli import external_path, registered_roots, registry_path
 from setup_cli import diagnostics, setup_root, known_roots, registry_lock
 from p_harness import base, common, registry  # noqa: E402
 from p_harness import source as SOURCE  # noqa: E402  (tests substitute a fixture)
@@ -287,6 +288,23 @@ def parse_args(argv):
 
 
 def run_update(args, root, remote, ref):
+    if not args.dry_run:
+        try:
+            selected = setup_root()
+            registry = registry_path()
+            for path in (registry, registry.with_suffix(".lock"), selected / "setup.lock"):
+                if external_path(path) != path or (path.exists() and not path.is_file()):
+                    raise ValueError("invalid setup destination")
+            if registry.exists():
+                registered_roots()
+        except (OSError, ValueError, RuntimeError):
+            print("p update: invalid setup directory or registry", file=sys.stderr)
+            return 2
+    with nullcontext() if args.dry_run else SOURCE.lock(root):
+        return update_installations(args, root, remote, ref)
+
+
+def update_installations(args, root, remote, ref):
     if args.dry_run:
         commit = SOURCE.resolve_commit(remote, ref, RUN)
         print("SOURCE p (not obtained) at %s from %s %s" % (commit[:7], SOURCE.shown_remote(remote), ref))
@@ -337,8 +355,7 @@ def main(argv=None):
         remote = args.source or default_remote
         ref = args.ref or default_ref
         root = SOURCE.state_root()
-        with nullcontext() if args.dry_run else SOURCE.lock(root):
-            return run_update(args, root, remote, ref)
+        return run_update(args, root, remote, ref)
     except SOURCE.LockHeld:
         print("p update: another p update is running", file=sys.stderr)
         return 2
