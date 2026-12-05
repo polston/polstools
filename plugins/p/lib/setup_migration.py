@@ -141,7 +141,8 @@ def import_owned(root, ctl, identified=None, scope=None):
                           "handler_digest": handler_digest(pointer), "desired": [],
                           "store": str(external_path(workflow_root() / "workflow"))}
                 journal["installations"][key] = record
-            setup_bundle.install(root, Path(ctl.PLUGIN_ROOT), setup_bundle.pin_python())
+            setup_bundle.install(root, Path(ctl.PLUGIN_ROOT), setup_bundle.pin_python(),
+                                 include_hook=setup_bundle.journal_has_hook(journal))
             if read_bytes(backup) != original or read_bytes(path) != data:
                 raise ValueError("legacy settings changed during import")
             record["items"][kind] = {"kind": kind, "target": str(path), "prior": prior,

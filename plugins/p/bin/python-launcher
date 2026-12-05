@@ -1,4 +1,4 @@
-#!/usr/bin/env sh
+#!/bin/sh
 # Find a usable Python 3 without assuming one harness's PATH. The optional
 # override is a single executable path, not a shell fragment.
 set -eu
@@ -38,6 +38,18 @@ launch() {
   exec "$@"
 }
 
+# Setup must not find utilities through the caller's PATH.
+system_utility() (
+  for directory in /usr/bin /bin /usr/local/bin /run/current-system/sw/bin \
+                   /nix/var/nix/profiles/default/bin /opt/homebrew/bin; do
+    if [ -f "$directory/$1" ] && [ -x "$directory/$1" ]; then
+      printf '%s\n' "$directory/$1"
+      return 0
+    fi
+  done
+  return 1
+)
+
 # Use the same read-only check for destinations and candidate executables.
 # Resolve the existing prefix strictly, even when several leaves are missing.
 external_location() (
@@ -60,7 +72,7 @@ external_location() (
     path=${path%/*}
     path=${path:-/}
   done
-  path=$(/usr/bin/realpath -e -- "$path") || return 1
+  path=$("$realpath_tool" -e -- "$path") || return 1
   if "$missing"; then [ -d "$path" ] || return 1; fi
   if [ -d "$path" ]; then dir=$path; else dir=${path%/*}; fi
   dir=${dir:-/}
@@ -75,11 +87,8 @@ external_location() (
     cursor=${cursor%/*}
     cursor=${cursor:-/}
   done
-  system_git=/usr/bin/git
-  [ -x "$system_git" ] || system_git=/mingw64/bin/git.exe
-  [ -x "$system_git" ] || return 1
   status=0
-  answer=$(/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C SystemRoot="${SYSTEMROOT:-}" \
+  answer=$("$env_tool" -i PATH=/usr/bin:/bin LC_ALL=C SystemRoot="${SYSTEMROOT:-}" \
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 \
     GIT_DISCOVERY_ACROSS_FILESYSTEM=1 "$system_git" -C "$dir" rev-parse --git-dir 2>&1) || status=$?
   [ "$status" -eq 128 ] || return 1
@@ -145,7 +154,7 @@ setup_destinations() (
       base=$RETRO_HOME
     else
       base=$profile/.local/share/retro
-      if [ -d "$profile/.retro" ] && [ -n "$(/usr/bin/ls -A -- "$profile/.retro")" ]; then
+      if [ -d "$profile/.retro" ] && [ -n "$("$ls_tool" -A -- "$profile/.retro")" ]; then
         base=$profile/.retro
       fi
     fi
@@ -164,7 +173,7 @@ setup_python() {
     *) return 0 ;;
   esac
   [ -f "$candidate" ] && [ -x "$candidate" ] || return 0
-  candidate=$(/usr/bin/realpath -e -- "$candidate") || return 0
+  candidate=$("$realpath_tool" -e -- "$candidate") || return 0
   if [ -n "$trusted_root" ]; then
     # Follow interpreter links only within the selected installation.
     case /$trusted_root/ in */../*) return 0 ;; esac
@@ -208,6 +217,11 @@ setup_installations() {
                   "${HOME:?}"/.pyenv/versions/3.* /opt/homebrew /usr/local /usr; do
       setup_python "${override:-$prefix/bin/python3}" "$prefix" "$@"
     done
+    if [ -z "$override" ]; then
+      for prefix in /run/current-system/sw /nix/var/nix/profiles/default; do
+        setup_python "$prefix/bin/python3" '' "$@"
+      done
+    fi
     setup_python "${override:-/bin/python3}" /bin "$@"
   fi
 }
@@ -216,6 +230,12 @@ for argument in "$@"; do
   case $argument in
     -B|-I|-S|-E) continue ;;
     */p-setup|*\\p-setup|p-setup)
+      realpath_tool=$(system_utility realpath) && env_tool=$(system_utility env) &&
+        ls_tool=$(system_utility ls) || exit 2
+      system_git=$(system_utility git) || {
+        [ -x /usr/bin/cygpath ] && [ -x /mingw64/bin/git.exe ] || exit 2
+        system_git=/mingw64/bin/git.exe
+      }
       setup_destinations "$@" || {
         echo "p-setup requires external state and target paths" >&2
         exit 2

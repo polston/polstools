@@ -91,6 +91,18 @@ class RegistryOwnershipTests(unittest.TestCase):
         target["rollback"].parent.mkdir(parents=True)
         target["rollback"].write_text(json.dumps(rollback))
 
+    def test_empty_custom_apply_does_not_block_another_profile(self):
+        self.assertEqual(0, setup_cli.main(["apply", "--setup-root", str(self.custom)]))
+        self.assertFalse(setup_cli.registry_path().exists())
+        with setup_cli.registry_lock():
+            setup_cli.update_registry(self.custom, True)
+        self.assertEqual(0, setup_cli.main(["apply", "--setup-root", str(self.custom)]))
+        self.assertFalse(setup_cli.registry_path().exists())
+        subprocess.run(["git", "init", "--quiet", str(self.custom)], check=True)
+        with patch.dict(os.environ, self.sibling()):
+            self.apply(self.default, "--statusline")
+            self.update()
+
     def test_update_imports_into_existing_profile_owner(self):
         self.apply(self.custom)
         self.rollback()
@@ -108,6 +120,7 @@ class RegistryOwnershipTests(unittest.TestCase):
         records = setup_state.load(self.default)[1]["installations"]
         self.assertEqual(1, len(records))
         self.assertTrue(next(iter(records.values()))["items"]["claude-status"]["legacy"])
+        self.assertFalse(any(self.default.glob("session-start.*")))
         other = setup_state.load(self.custom)[1]["installations"]
         self.assertEqual(1, len(other))
         self.assertNotIn("claude-status", next(iter(other.values()))["items"])

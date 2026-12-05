@@ -41,6 +41,17 @@ class DiscoveryTests(unittest.TestCase):
             self.assertFalse(self.setup.exists())
             self.assertFalse(self.unsafe.parent.exists())
 
+    def test_python_entry_rejects_checkout_store_before_creating_registry(self):
+        state = self.base / "state"
+        with patch.dict(os.environ, LOCALAPPDATA=str(state), XDG_STATE_HOME=str(state),
+                        CLAUDE_CONFIG_DIR=str(self.base / "claude")):
+            registry = setup_cli.registry_path().parent
+            with self.assertRaisesRegex(ValueError, "outside repositories"):
+                setup_cli.main(["apply", "--hook", "--store", str(self.unsafe),
+                                "--setup-root", str(self.setup)])
+            self.assertFalse(registry.exists())
+            self.assertFalse(self.setup.exists())
+
     def launcher(self, options, env, cwd=None):
         shell = shutil.which("sh")
         if not shell and os.name == "nt":

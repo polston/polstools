@@ -141,7 +141,7 @@ def diagnostics(root, journal):
         issues.append(("dispatch records could not be verified", str(path)))
     if journal["installations"]:
         try:
-            setup_bundle.verify_assets(root)
+            setup_bundle.verify_assets(root, include_hook=setup_bundle.journal_has_hook(journal))
         except (OSError, TypeError, ValueError) as error:
             issues.append(("recovery files or interpreter pin could not be verified", str(error)))
     for key, record in journal["installations"].items():
@@ -248,47 +248,53 @@ def selected_store(override=None):
     return external_path(external_path(workflow_root()) / "workflow")
 
 
-def apply_selected(args, root):
+def validate_destinations(args, root):
+    registry = registry_path()
+    for path in (registry, registry.with_suffix(".lock"), root / "setup.lock"):
+        if external_path(path) != path:
+            raise ValueError("setup destination moved")
+    config = external_path(config_root(args.harness))
+    files = {"claude": ("settings.json",), "codex": ("hooks.json", "config.toml"),
+             "antigravity": ("hooks.json",)}
+    for filename in files[args.harness]:
+        external_path(config / filename)
+    if args.statusline and args.harness == "claude":
+        ctl = statusline()
+        settings = external_path(config / "settings.json")
+        current = ctl.load_claude(settings).get("statusLine")
+        if ctl.claude_provider(current, {}) == "ccstatusline":
+            external_path(ctl.ccstatusline_config_path(current, ctl.paths()))
+    if args.terminal and args.terminal not in terminal_targets():
+        raise ValueError("selected Windows Terminal installation is unavailable")
     for entry in args.legacy_target:
         name, separator, path = entry.partition("=")
         if not separator or name not in ("claude", "codex", "ccstatusline") or not Path(path).is_absolute():
             raise ValueError("invalid original legacy target")
         external_path(path)
+    selections = args.statusline or args.hook or args.terminal
+    legacy = args.operation == "reconcile" or (args.operation == "apply" and not selections)
+    rollback = legacy and external_path(statusline().paths()["rollback"]).is_file()
+    if args.store is not None or (args.operation == "apply" and selections) or rollback:
+        return config, selected_store(args.store)
+    return config, None
+
+
+def apply_selected(args, root, config, store):
     if not any((args.statusline, args.hook, args.terminal)):
         if args.store:
             raise ValueError("--store requires a selected setup feature")
-        if root != default_setup_root():
-            update_registry(root, True)
         return import_legacy(root, args.legacy_target)
-    store = selected_store(args.store)
     if args.hook and (sys.platform, args.harness) not in HOOKS:
         raise ValueError("native SessionStart registration is unavailable on this host")
     if args.statusline and args.harness == "antigravity":
         raise ValueError("Antigravity manages its own status line")
-    if args.terminal:
-        if args.terminal not in terminal_targets():
-            raise ValueError("selected Windows Terminal installation is unavailable")
-        if not TERMINAL_VERIFIED:
-            raise ValueError("Terminal registration is disabled pending an isolated native Shift+Enter check")
-    config = external_path(config_root(args.harness))
-    if args.hook:
-        external_path(config / ("settings.json" if args.harness == "claude" else "hooks.json"))
-    if args.statusline:
-        if args.harness == "claude":
-            ctl = statusline()
-            settings = external_path(config / "settings.json")
-            current = ctl.load_claude(settings).get("statusLine")
-            if ctl.claude_provider(current, {}) == "ccstatusline":
-                external_path(ctl.ccstatusline_config_path(current, ctl.paths()))
-        else:
-            external_path(config / "config.toml")
+    if args.terminal and not TERMINAL_VERIFIED:
+        raise ValueError("Terminal registration is disabled pending an isolated native Shift+Enter check")
     owner = owner_for(root, args.harness, config)
     if owner is not None and owner != root:
         raise ValueError(f"{args.harness} profile already owned by setup root {owner}")
     identity = enabled_install(args.harness, config)
     pin = setup_bundle.pin_python()
-    if root != default_setup_root():
-        update_registry(root, True)
     with setup_lock(root):
         if selected_store(args.store) != store:
             raise ValueError("workflow store moved during setup")
@@ -307,10 +313,13 @@ def apply_selected(args, root):
             raise ValueError("installed copy changed; reconcile this installation first")
         elif args.store and Path(record["store"]) != store:
             raise ValueError("selected store differs from the existing installation")
-        launcher = setup_bundle.install(root, PLUGIN, pin)
+        launcher = setup_bundle.install(root, PLUGIN, pin,
+                                        include_hook=args.hook or setup_bundle.journal_has_hook(journal))
         surfaces = schedule(args, root, record, key, launcher)
         if enabled_install(args.harness, config) != identity:
             raise ValueError("installation changed during setup")
+        if root != default_setup_root():
+            update_registry(root, True)
         setup_journal.prepare(root, raw, journal, record, surfaces)
     print("Setup verified for", args.harness, key)
     print("Standalone teardown:", root / ("p-setup-teardown.cmd" if os.name == "nt" else "p-setup-teardown"))
@@ -322,6 +331,8 @@ def import_legacy(root, identified=(), scope=None):
     ctl = statusline()
     if external_path(ctl.paths()["rollback"]).is_file():
         selected_store()
+        if root != default_setup_root():
+            update_registry(root, True)
     return import_owned(root, ctl, dict(entry.split("=", 1) for entry in identified), scope=scope)
 
 
@@ -363,7 +374,8 @@ def reconcile(root, scope):
                     for entry in eligible
                 ):
                     raise ValueError("verified update and active installation disagree")
-                setup_bundle.install(root, PLUGIN, setup_bundle.pin_python())
+                setup_bundle.install(root, PLUGIN, setup_bundle.pin_python(),
+                                     include_hook=setup_bundle.journal_has_hook(journal))
                 for name in list(record["items"]):
                     raw = setup_journal.settle(root, raw, journal, record, name)
                 raw = setup_journal.finish_selection(root, raw, journal, record)
@@ -444,19 +456,21 @@ def main(argv=None):
         for message, detail in issues:
             print(f"{message}: {detail}")
         return int(bool(issues))
+    config, store = validate_destinations(args, root)
     with registry_lock():
-        if args.operation == "apply":
-            return apply_selected(args, root)
         custom = root != default_setup_root()
-        if custom and args.operation == "reconcile":
-            # A standalone teardown may have finished since update discovered this directory.
-            if args.scope is not None and not load(root)[1]["installations"]:
-                return 0
-            update_registry(root, True)
-        result = mutate(args, root)
-        if custom and not result and not load(root)[1]["installations"]:
-            update_registry(root, False)
-        return result
+        try:
+            if args.operation == "apply":
+                return apply_selected(args, root, config, store)
+            if custom and args.operation == "reconcile":
+                if load(root)[1]["installations"]:
+                    update_registry(root, True)
+                elif args.scope is not None:
+                    return 0
+            return mutate(args, root)
+        finally:
+            if custom and not load(root)[1]["installations"]:
+                update_registry(root, False)
 
 
 def mutate(args, root):
