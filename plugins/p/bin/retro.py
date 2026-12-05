@@ -122,11 +122,6 @@ def transcript_roots():
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
-from lib.workflow_badge import workflow_root
-
-WORK_DIR = workflow_root(home=HOME)
-METRICS_FILE = WORK_DIR / "metrics.jsonl"
-STATE_FILE = WORK_DIR / "state.json"
 
 
 sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
@@ -1269,28 +1264,29 @@ class Progress:
 
 # --- extract ---------------------------------------------------------------
 
-def load_state():
+def ledger_root():
+    override = os.environ.get("RETRO_HOME")
+    if override:
+        return Path(override)
+    legacy = HOME / ".retro"
+    current = HOME / ".local" / "share" / "retro"
+    files = ("metrics.jsonl", "state.json", "labels.jsonl")
+    if any((legacy / name).is_file() for name in files):
+        if any((current / name).is_file() for name in files):
+            raise ValueError("both extraction ledgers exist; select one with RETRO_HOME")
+        return legacy
+    return current
+
+
+def load_state(path):
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
 
-def ensure_work_dir(what):
-    """Create the work directory, refusing if it sits inside a repository.
-
-    Every file this tool writes lands here and none of them belong in a
-    repository: a pack and the labelling file carry message text, and a ledger
-    row carries the working directory the session ran in. The check was applied
-    per output file and `extract` never called it -- so the ledger, the one file
-    written on every single run, was the one thing not covered.
-    """
-    refuse_inside_repo(WORK_DIR / what)
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def check_extract_outputs():
-    for path in (METRICS_FILE, STATE_FILE):
+def check_extract_outputs(*paths):
+    for path in paths:
         refuse_inside_repo(path)
         if path.is_symlink():
             print(f"refusing symlink for {path.name}", file=sys.stderr)
@@ -1298,8 +1294,11 @@ def check_extract_outputs():
 
 
 def cmd_extract(args):
-    check_extract_outputs()
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    work_dir = ledger_root()
+    metrics_path = work_dir / "metrics.jsonl"
+    state_path = work_dir / "state.json"
+    check_extract_outputs(metrics_path, state_path)
+    work_dir.mkdir(parents=True, exist_ok=True)
     roots = list(transcript_roots())
     live = [(harness, root) for harness, root in roots if root.is_dir()]
     if not live:
@@ -1311,7 +1310,7 @@ def cmd_extract(args):
     rebuild = args.rebuild
     rows = {}
     if not rebuild:
-        existing = load_rows(required=False, check_schema=False)
+        existing = load_rows(required=False, check_schema=False, path=metrics_path)
         stale = [r for r in existing if r.get("schema") != SCHEMA_VERSION]
         if stale:
             # Rebuilding is the only correct response. Keeping the old rows and
@@ -1323,7 +1322,7 @@ def cmd_extract(args):
         else:
             rows = {(row_harness(r), r["transcript"]): r
                     for r in existing if "transcript" in r}
-    state = {} if rebuild else load_state()
+    state = {} if rebuild else load_state(state_path)
 
     candidates = {}
     duplicates = 0
@@ -1418,16 +1417,16 @@ def cmd_extract(args):
                 not_transcripts += 1
             state[str(path)] = fingerprint
 
-    check_extract_outputs()
-    with tempfile.TemporaryDirectory(dir=WORK_DIR) as staging:
-        metrics = Path(staging) / METRICS_FILE.name
+    check_extract_outputs(metrics_path, state_path)
+    with tempfile.TemporaryDirectory(dir=work_dir) as staging:
+        metrics = Path(staging) / metrics_path.name
         with metrics.open("w", encoding="utf-8") as fh:
             for row in sorted(rows.values(), key=lambda r: (r.get("date", ""), r["transcript"])):
                 fh.write(json.dumps(row) + "\n")
-        state_file = Path(staging) / STATE_FILE.name
+        state_file = Path(staging) / state_path.name
         state_file.write_text(json.dumps(state), encoding="utf-8")
-        for staged, destination in ((metrics, METRICS_FILE), (state_file, STATE_FILE)):
-            check_extract_outputs()
+        for staged, destination in ((metrics, metrics_path), (state_file, state_path)):
+            check_extract_outputs(metrics_path, state_path)
             os.replace(staged, destination)
 
     print(f"files: {len(transcripts)}  measured: {measured}  "
@@ -1459,13 +1458,13 @@ def cmd_extract(args):
     if duplicates:
         print(f"  duplicate paths skipped: {duplicates}")
     print(f"sessions in ledger: {len(rows)}")
-    print(f"ledger: {METRICS_FILE}")
+    print(f"ledger: {metrics_path}")
     return EXIT_FLAGGED if unreadable else EXIT_CLEAN
 
 
 # --- pack ------------------------------------------------------------------
 
-def load_rows(required=True, check_schema=True):
+def load_rows(required=True, check_schema=True, path=None):
     """Read the ledger. `required` is False for extract, which is allowed to
     start from an empty ledger and build one.
 
@@ -1475,14 +1474,16 @@ def load_rows(required=True, check_schema=True):
     and still exited 0, so every total was a sum across two definitions with
     nothing in the output admitting it.
     """
-    if not METRICS_FILE.exists():
+    if path is None:
+        path = ledger_root() / "metrics.jsonl"
+    if not path.exists():
         if not required:
             return []
-        print(f"no metrics ledger at {METRICS_FILE} - run `extract` first",
+        print(f"no metrics ledger at {path} - run `extract` first",
               file=sys.stderr)
         sys.exit(EXIT_CANNOT_RUN)
     out = []
-    for line in METRICS_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             out.append(json.loads(line))
         except ValueError:
@@ -1851,12 +1852,12 @@ def cmd_pack(args):
             _append_session_moments(lines, evidence, limit)
             lines.append("")
 
-    out_path = WORK_DIR / f"pack-{now.isoformat()}-{args.days}d.md"
+    out_path = ledger_root() / f"pack-{now.isoformat()}-{args.days}d.md"
     # A pack quotes real conversation. It got this check late: `label` refused to
     # write inside a repository from the start while this one wrote wherever it
     # was pointed, and the module docstring claimed the constraint for both.
     refuse_inside_repo(out_path)
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
     print(out_path)
     return EXIT_FLAGGED if any(friction_score(r) for r in ranked) else EXIT_CLEAN
@@ -2186,7 +2187,7 @@ def cmd_subagents(args):
 def labels_file():
     """The labelling file, under the work directory. A function rather than a
     constant so a run with RETRO_HOME pointed elsewhere lands there."""
-    return WORK_DIR / "labels.jsonl"
+    return ledger_root() / "labels.jsonl"
 
 
 def refuse_inside_repo(path):
@@ -2406,7 +2407,7 @@ def cmd_label(args):
     refuse_inside_repo(path)
     if args.report:
         return report_labels(read_labels(path))
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     projects = claude_projects_dir()
     if not projects.is_dir():
         print(f"no session directory at {projects}", file=sys.stderr)

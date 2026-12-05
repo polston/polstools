@@ -11,6 +11,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
 from external_state import UnsafePath, external_path, windows_git
 from p_harness import source
+import workflow_badge
 
 
 class ExternalStateTests(unittest.TestCase):
@@ -86,11 +87,67 @@ class ExternalStateTests(unittest.TestCase):
                             self.fail("unsafe source lock acquired")
                         self.assertEqual(before, set(parent.rglob("*")))
             self.assertEqual(root.resolve() / "outside", external_path(root / "outside"))
+
     def run_retro(self, home, state, *args):
         env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),
-                   RETRO_HOME=str(state), PYTHONUTF8="1")
+                   CLAUDE_CONFIG_DIR=str(home / ".claude"), CODEX_HOME=str(home / ".codex"),
+                   PYTHONUTF8="1")
+        if state is None:
+            env.pop("RETRO_HOME", None)
+        else:
+            env["RETRO_HOME"] = str(state)
         return subprocess.run([sys.executable, "-B", str(PLUGIN / "bin/retro.py"), *args],
                               env=env, capture_output=True, text=True)
+
+    def test_ledger_and_workflow_defaults_are_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            legacy = home / ".retro"
+            current = home / ".local/share/retro"
+            legacy.mkdir()
+            for name in ("metrics.jsonl", "state.json", "labels.jsonl"):
+                (legacy / name).touch()
+            (legacy / "workflow").mkdir()
+            (current / "workflow").mkdir(parents=True)
+            database = current / "workflow/workflow.sqlite"
+            database.touch()
+            self.assertEqual(current, workflow_badge.workflow_root({}, home))
+            for command in ("--help", "rules"):
+                result = self.run_retro(home, None, command)
+                self.assertEqual(0, result.returncode, result.stderr)
+            result = self.run_retro(home, None, "label", "--report")
+            self.assertEqual(2, result.returncode)
+            self.assertIn("nothing marked yet", result.stderr)
+
+            (legacy / "workflow/nudge-state-v2.json").touch()
+            with self.assertRaisesRegex(ValueError, "both workflow histories"):
+                workflow_badge.workflow_root({}, home)
+            for command in ("--help", "rules"):
+                result = self.run_retro(home, None, command)
+                self.assertEqual(0, result.returncode, result.stderr)
+                result = self.run_retro(home, database / "invalid", command)
+                self.assertEqual(0, result.returncode, result.stderr)
+            database.unlink()
+            self.assertEqual(legacy, workflow_badge.workflow_root({}, home))
+
+    def test_installed_badge_uses_bound_external_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            binding = root / "workflow-store.txt"
+            store = root / "store"
+            explicit = root / "explicit"
+            with patch.object(workflow_badge, "__file__", str(root / "workflow_badge.py")):
+                binding.write_text(str(store) + "\n", encoding="utf-8")
+                self.assertEqual(store / "nudge-state.json", workflow_badge.retro_nudge_path({}))
+                self.assertEqual(explicit / "workflow/nudge-state.json",
+                                 workflow_badge.retro_nudge_path({"RETRO_HOME": str(explicit)}))
+                checkout = root / "checkout"
+                subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+                for invalid in ("relative", str(checkout / "store")):
+                    binding.write_text(invalid, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        workflow_badge.retro_nudge_path({})
+                    self.assertEqual("", workflow_badge.legacy_badge(env={}))
 
     def test_extract_refuses_checkout_state_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -116,9 +173,9 @@ class ExternalStateTests(unittest.TestCase):
         namespace = runpy.run_path(str(PLUGIN / "bin/retro.py"))
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state.json"
-            with patch.dict(namespace["cmd_extract"].__globals__, {
-                "METRICS_FILE": state.with_name("metrics.jsonl"), "STATE_FILE": state,
-            }), patch.object(Path, "is_symlink", lambda path: path == state):
+            with patch.dict(os.environ, {"RETRO_HOME": tmp}), patch.object(
+                Path, "is_symlink", lambda path: path == state
+            ):
                 with self.assertRaises(SystemExit) as refusal:
                     namespace["cmd_extract"](None)
                 self.assertEqual(namespace["EXIT_CANNOT_RUN"], refusal.exception.code)
