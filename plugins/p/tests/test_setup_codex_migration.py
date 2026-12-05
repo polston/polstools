@@ -39,6 +39,21 @@ class CodexMigrationTests(unittest.TestCase):
         self.assertEqual(tomllib.loads(updated)["tui"]["status_line"], ["new"])
         self.assertEqual(ctl.restore_codex_status(updated, prior), original)
 
+    def test_internal_array_comments_survive_or_block_replacement(self):
+        ctl = load_ctl()
+        original = "[tui]\nstatus_line = [\n  'a', # first\n  # between\n  'b',\n]\n"
+        updated, prior = ctl.set_codex_status(original, ["a", "b"])
+        self.assertEqual(updated, original)
+        self.assertEqual(ctl.restore_codex_status(updated, prior), original)
+        with self.assertRaisesRegex(ValueError, "array comments"):
+            ctl.set_codex_status(original, ["new"])
+
+    def test_comment_on_created_header_survives_restore(self):
+        ctl = load_ctl()
+        updated, prior = ctl.set_codex_status("", ["new"])
+        edited = updated.replace("[tui]", "[tui] # user note")
+        self.assertEqual(ctl.restore_codex_status(edited, prior), "[tui] # user note\n")
+
     def test_comment_added_after_setup_survives(self):
         ctl = load_ctl()
         updated, prior = ctl.set_codex_status("", ["new"])
