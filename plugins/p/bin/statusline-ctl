@@ -421,7 +421,7 @@ def load_rollback(path):
 
 
 def profile_sync():
-    from setup_cli import setup_root
+    from setup_cli import registry_lock, setup_root
     from setup_state import setup_lock
     target = paths()
     if not target["claude"].exists() and not target["rollback"].exists():
@@ -437,7 +437,7 @@ def profile_sync():
         return 1
     for path, *_ in changes:
         external_path(path)
-    with setup_lock(root):
+    with registry_lock(), setup_lock(root):
         if target["rollback"].is_file():
             from setup_migration import retain_legacy
             load_rollback(target["rollback"])
@@ -463,11 +463,28 @@ def unmanaged_profile_message(provider):
     return "profile indicator not updated: Claude has no supported active renderer"
 
 
+def setup_owns_status(root, config, kind, path, desired):
+    from setup_cli import known_roots, profile_records
+    from setup_state import load
+    for directory in known_roots(root):
+        _, journal = load(directory)
+        for _, record in profile_records(journal, "claude", config):
+            item = record["items"].get(kind)
+            if (item and item.get("target") == str(path) and item.get("desired") == desired
+                    and not item.get("legacy") and not item.get("operation")):
+                return True
+    return False
+
+
 def profile_sync_changes(target, root):
     claude = load_claude(target["claude"])
     desired_c = desired_claude(target["renderer"])
     current_claude = claude.get("statusLine")
     provider = claude_provider(current_claude, desired_c, owned_renderers(target))
+    settings = external_path(target["claude"])
+    if current_claude and provider != "ccstatusline" and setup_owns_status(
+            root, settings.parent, "claude-status", settings, current_claude):
+        return "v2", []
     if provider not in {"bundled", "legacy", "ccstatusline"}:
         return provider, []
     if provider == "ccstatusline":
@@ -477,16 +494,9 @@ def profile_sync_changes(target, root):
                    if widget.get("metadata", {}).get("p.owner") == PROFILE_OWNER]
         if not widgets:
             return provider, []
-        from setup_state import load
-        _, journal = load(root)
-        for record in journal["installations"].values():
-            item = record["items"].get("cc-widget", {})
-            if (record.get("harness") == "claude"
-                    and record.get("config_root") == str(external_path(target["claude"]).parent)
-                    and item.get("target") == str(external_path(cc_path))
-                    and not item.get("legacy") and not item.get("operation")
-                    and widgets == [item.get("desired")]):
-                return "v2", []
+        if len(widgets) == 1 and setup_owns_status(
+                root, settings.parent, "cc-widget", external_path(cc_path), widgets[0]):
+            return "v2", []
         if len(widgets) != 1 or widgets[0] != desired_profile_widget(target):
             raise ValueError("existing profile widget ownership is uncertain")
         # Its command already names the stable bundle. Preserve its layout and bytes.

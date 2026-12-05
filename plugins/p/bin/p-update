@@ -211,12 +211,9 @@ def scoped_reconcile(source, passed):
                           "root": str(Path(copy.root).resolve()), "version": copy.version})
     try:
         failed = False
-        for directory in known_roots(setup_root()):
-            if directory != setup_root():
-                try:
-                    directory.stat()
-                except FileNotFoundError:
-                    continue
+        with registry_lock():
+            directories = known_roots(setup_root())
+        for directory in directories:
             completed = RUN([sys.executable, "-I", "-S", "-B", str(script), "reconcile",
                              "--setup-root", str(directory), "--scope", json.dumps(scope)],
                             text=True, encoding="utf-8", capture_output=True, check=False, timeout=120)
