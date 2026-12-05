@@ -26,6 +26,17 @@ class WrapperTests(unittest.TestCase):
             setting.start()
             self.addCleanup(setting.stop)
 
+    def test_recorded_profile_becomes_checkout(self):
+        record = {"config_root": str(self.root), "harness": "codex",
+                  "identity": {"inventory_reader": str(self.wrapper)}}
+        git = setup_inventory.subprocess
+        from external_state import windows_git, system_utility
+        git.run([windows_git() if os.name == "nt" else system_utility("git"),
+                 "init", "-q", str(self.root)], check=True)
+        with patch.object(git, "run") as reader:
+            self.assertIsNone(setup_inventory.recorded_install(record))
+            reader.assert_not_called()
+
     def write_wrapper(self, contents):
         self.wrapper.write_text(contents)
         self.wrapper.chmod(0o755)

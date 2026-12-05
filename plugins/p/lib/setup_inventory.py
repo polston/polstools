@@ -241,7 +241,11 @@ def enabled_install(harness, root, reader=None):
 
 
 def recorded_install(record):
-    root = Path(record["config_root"])
+    from external_state import UnsafePath, fixed_external
+    try:
+        root = fixed_external(record["config_root"])
+    except UnsafePath:
+        return None
     if not root.is_absolute() or root.resolve(strict=True) != root:
         raise ValueError("recorded harness root moved")
     reader = record["identity"].get("inventory_reader")

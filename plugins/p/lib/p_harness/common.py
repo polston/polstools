@@ -134,6 +134,7 @@ def prune_superseded(roots, keep, ledger, now=None):
     roots = [external_path(root) for root in roots]
     ledger_path = external_path(ledger)
     from setup_state import read_bytes, replace
+    from .source import _rmtree
     previous = read_bytes(ledger_path)
     recorded = json.loads(previous) if previous is not None else {}
     if not isinstance(recorded, dict) or any(type(value) not in (int, float) for value in recorded.values()):
@@ -141,13 +142,24 @@ def prune_superseded(roots, keep, ledger, now=None):
     present = {path.name for root in roots for path in _snapshots(root)}
     recorded = {name: when for name, when in recorded.items() if name in present and name not in keep}
     pruned = []
+    failed = []
     for name in sorted(present - set(keep)):
         first_seen = recorded.setdefault(name, now)
         if now - first_seen >= SNAPSHOT_RETENTION_SECONDS:
-            for root in roots:
-                shutil.rmtree(snapshot_child(root, name), ignore_errors=True)
+            targets = [snapshot_child(root, name) for root in roots]
+            for target in targets:
+                if target.exists():
+                    try:
+                        _rmtree(target)
+                    except OSError:
+                        pass  # Another root can still be cleaned up.
+            if any(target.exists() or target.is_symlink() for target in targets):
+                failed.append(name)
+                continue
             recorded.pop(name)
             pruned.append(name)
     payload = (json.dumps(recorded, indent=2, sort_keys=True) + "\n").encode()
     replace(ledger_path, previous, payload)
+    if failed:
+        raise OSError("could not remove expired snapshots: " + ", ".join(failed))
     return pruned
