@@ -45,6 +45,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -1288,8 +1289,17 @@ def ensure_work_dir(what):
     WORK_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def check_extract_outputs():
+    for path in (METRICS_FILE, STATE_FILE):
+        refuse_inside_repo(path)
+        if path.is_symlink():
+            print(f"refusing symlink for {path.name}", file=sys.stderr)
+            sys.exit(EXIT_CANNOT_RUN)
+
+
 def cmd_extract(args):
-    ensure_work_dir(METRICS_FILE.name)
+    check_extract_outputs()
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
     roots = list(transcript_roots())
     live = [(harness, root) for harness, root in roots if root.is_dir()]
     if not live:
@@ -1408,10 +1418,17 @@ def cmd_extract(args):
                 not_transcripts += 1
             state[str(path)] = fingerprint
 
-    with open(METRICS_FILE, "w", encoding="utf-8") as fh:
-        for row in sorted(rows.values(), key=lambda r: (r.get("date", ""), r["transcript"])):
-            fh.write(json.dumps(row) + "\n")
-    STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+    check_extract_outputs()
+    with tempfile.TemporaryDirectory(dir=WORK_DIR) as staging:
+        metrics = Path(staging) / METRICS_FILE.name
+        with metrics.open("w", encoding="utf-8") as fh:
+            for row in sorted(rows.values(), key=lambda r: (r.get("date", ""), r["transcript"])):
+                fh.write(json.dumps(row) + "\n")
+        state_file = Path(staging) / STATE_FILE.name
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+        for staged, destination in ((metrics, METRICS_FILE), (state_file, STATE_FILE)):
+            check_extract_outputs()
+            os.replace(staged, destination)
 
     print(f"files: {len(transcripts)}  measured: {measured}  "
           f"unchanged: {unchanged}  not-transcripts: {not_transcripts}  "
@@ -2384,11 +2401,12 @@ def report_labels(samples):
 
 
 def cmd_label(args):
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
     path = labels_file()
+    refuse_inside_repo(path.parent)
     refuse_inside_repo(path)
     if args.report:
         return report_labels(read_labels(path))
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
     projects = claude_projects_dir()
     if not projects.is_dir():
         print(f"no session directory at {projects}", file=sys.stderr)
