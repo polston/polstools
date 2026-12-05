@@ -19,6 +19,46 @@ class CodexMigrationTests(unittest.TestCase):
         self.assertEqual(tomllib.loads(updated), expected)
         self.assertEqual(ctl.restore_codex_status(updated, prior), original)
 
+    def test_inline_comment_round_trips(self):
+        ctl = load_ctl()
+        original = '[tui]\nstatus_line = ["model-name"] # keep model visible\n'
+        updated, prior = ctl.set_codex_status(original, ["new"])
+        self.assertIn('["new"] # keep model visible', updated)
+        self.assertEqual(tomllib.loads(updated)["tui"]["status_line"], ["new"])
+        self.assertEqual(ctl.restore_codex_status(updated, prior), original)
+
+    def test_comment_added_after_setup_survives(self):
+        ctl = load_ctl()
+        updated, prior = ctl.set_codex_status("", ["new"])
+        edited = updated.rstrip() + "  # added later\n"
+        self.assertEqual(ctl.restore_codex_status(edited, prior), "[tui]\n# added later\n")
+
+    def test_profile_sync_reads_custom_widget_journal(self):
+        from test_statusline import StatuslineCliTests
+        ctl = load_ctl()
+        import setup_edits
+        import setup_state
+        cli = StatuslineCliTests()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            state = root / "custom"
+            env = cli.make_env(root)
+            env["POLSTOOLS_STATE_DIR"] = str(state)
+            with patch.dict(os.environ, env):
+                target = ctl.paths()
+                widget = ctl.desired_profile_widget({"profile_label": state / "label"})
+                cc = target["ccstatusline"]
+                applied, item = setup_edits.apply_edit("cc-widget", b'{"lines":[[]]}', widget)
+                cc.write_bytes(applied)
+                target["claude"].write_text(json.dumps({"statusLine": {
+                    "type": "command", "command": "ccstatusline"}}), encoding="utf-8")
+                record = {"harness": "claude", "config_root": str(target["claude"].parent),
+                          "items": {"cc-widget": dict(item, target=str(cc))}}
+                setup_state.save(state, None, {"version": 1, "installations": {"fixture": record}})
+                result = cli.run_ctl("profile-sync", env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(cc.read_bytes(), applied)
+
     def test_schema_one_import_restores_both_originals(self):
         ctl = load_ctl()
         import setup_cli  # Load inventory bindings before patching discovery.

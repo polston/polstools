@@ -86,6 +86,7 @@ def _parse_status_array(source):
     index = _skip_array_space(source, 0)
     if index >= len(source) or source[index] != "[":
         raise ValueError("Codex tui.status_line must be a string array or null")
+    start = index
     index = _skip_array_space(source, index + 1)
     values = []
     while index < len(source) and source[index] != "]":
@@ -104,10 +105,10 @@ def _parse_status_array(source):
             raise ValueError("invalid Codex tui.status_line string array")
     if index >= len(source):
         raise ValueError("unterminated Codex tui.status_line string array")
-    index = _skip_array_space(source, index + 1)
-    if index != len(source):
+    end = index + 1
+    if _skip_array_space(source, end) != len(source):
         raise ValueError("unexpected content after Codex tui.status_line")
-    return tuple(values)
+    return tuple(values), start, end
 
 
 def _validate_toml(text):
@@ -189,16 +190,17 @@ def _status_bounds(lines, section):
     return found[0] if found else None
 
 
-def _status_value(lines, bounds):
-    assignment = "".join(lines[bounds[0]:bounds[1]])
-    return _parse_status_array(assignment.split("=", 1)[1])
+def _assignment_parts(assignment):
+    prefix, source = assignment.split("=", 1)
+    values, start, end = _parse_status_array(source)
+    return values, prefix + "=" + source[:start], source[start:end], source[end:]
 
 
 def read_codex_status(text):
     _validate_toml(text)
     lines = _toml_lines(text)
     bounds = _status_bounds(lines, _tui_bounds(lines))
-    return _status_value(lines, bounds) if bounds else None
+    return _assignment_parts("".join(lines[bounds[0]:bounds[1]]))[0] if bounds else None
 
 
 def set_codex_status(text, items):
@@ -207,16 +209,16 @@ def set_codex_status(text, items):
     newline = _newline(text)
     section = _tui_bounds(lines)
     bounds = _status_bounds(lines, section)
-    if bounds:
-        _status_value(lines, bounds)
     previous = {
         "present": bounds is not None,
         "raw": "".join(lines[bounds[0]:bounds[1]]) if bounds else None,
         "sectionPresent": section is not None,
     }
-    literal = "status_line = [" + ", ".join(json.dumps(item) for item in items) + "]" + newline
+    value = "[" + ", ".join(json.dumps(item) for item in items) + "]"
+    literal = "status_line = " + value + newline
     if bounds:
-        lines[bounds[0]:bounds[1]] = [literal]
+        _, prefix, _, suffix = _assignment_parts(previous["raw"])
+        lines[bounds[0]:bounds[1]] = [prefix + value + suffix]
     elif section:
         insert_at = section[1]
         if insert_at > 0 and lines[insert_at - 1] and not lines[insert_at - 1].endswith(("\n", "\r")):
@@ -241,13 +243,15 @@ def restore_codex_status(text, previous):
     bounds = _status_bounds(lines, section)
     if not bounds:
         raise ValueError("Codex status line is missing during restore")
+    _, prefix, _, suffix = _assignment_parts("".join(lines[bounds[0]:bounds[1]]))
     if previous.get("present"):
         raw = previous.get("raw")
         if not isinstance(raw, str):
             raise ValueError("rollback metadata is missing the prior Codex setting")
-        lines[bounds[0]:bounds[1]] = _toml_lines(raw)
+        lines[bounds[0]:bounds[1]] = [prefix + _assignment_parts(raw)[2] + suffix]
     else:
-        del lines[bounds[0]:bounds[1]]
+        indent = prefix[:len(prefix) - len(prefix.lstrip())]
+        lines[bounds[0]:bounds[1]] = [indent + suffix.lstrip(" \t")] if "#" in suffix else []
         if not previous.get("sectionPresent"):
             section = _tui_bounds(lines)
             if section:

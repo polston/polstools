@@ -421,13 +421,15 @@ def load_rollback(path):
 
 
 def profile_sync():
-    from setup_state import setup_root, setup_lock
+    from setup_cli import setup_root
+    from setup_state import setup_lock
     target = paths()
     if not target["claude"].exists() and not target["rollback"].exists():
         return 1
     for name in ("claude", "rollback"):
         external_path(target[name])
-    provider, changes = profile_sync_changes(target)
+    root = setup_root()
+    provider, changes = profile_sync_changes(target, root)
     if provider == "v2":
         return 0
     if not changes and not target["rollback"].is_file():
@@ -435,13 +437,12 @@ def profile_sync():
         return 1
     for path, *_ in changes:
         external_path(path)
-    root = setup_root()
     with setup_lock(root):
         if target["rollback"].is_file():
             from setup_migration import retain_legacy
             load_rollback(target["rollback"])
             retain_legacy(root, target["rollback"], target["rollback"].read_bytes())
-        provider, changes = profile_sync_changes(target)
+        provider, changes = profile_sync_changes(target, root)
         if provider == "v2":
             return 0
         if not changes:
@@ -462,7 +463,7 @@ def unmanaged_profile_message(provider):
     return "profile indicator not updated: Claude has no supported active renderer"
 
 
-def profile_sync_changes(target):
+def profile_sync_changes(target, root):
     claude = load_claude(target["claude"])
     desired_c = desired_claude(target["renderer"])
     current_claude = claude.get("statusLine")
@@ -476,8 +477,8 @@ def profile_sync_changes(target):
                    if widget.get("metadata", {}).get("p.owner") == PROFILE_OWNER]
         if not widgets:
             return provider, []
-        from setup_state import load, setup_root
-        _, journal = load(setup_root())
+        from setup_state import load
+        _, journal = load(root)
         for record in journal["installations"].values():
             item = record["items"].get("cc-widget", {})
             if (record.get("harness") == "claude"
