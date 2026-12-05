@@ -17,9 +17,9 @@ import uuid
 from external_state import external_path
 import setup_bundle
 from setup_edits import digest, restore_edit
-from setup_inventory import config_root, enabled_install, recorded_install
+from setup_inventory import config_root, document, enabled_install, recorded_install
 import setup_journal
-from setup_state import load, read_bytes, save, setup_lock, setup_root, windows_local_appdata
+from setup_state import dispatch_records, load, read_bytes, save, setup_lock, setup_root as default_setup_root, windows_local_appdata
 from workflow_badge import workflow_root
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -55,7 +55,6 @@ def agy_status():
 
 
 def registration_issues(root, journal):
-    from setup_inventory import document
     issues = []
     launcher = root / ("session-start.ps1" if os.name == "nt" else "session-start.sh")
     roots = {(harness, config_root(harness)) for harness in HARNESSES}
@@ -86,8 +85,25 @@ def registration_issues(root, journal):
     return issues
 
 
+def setup_root(override=None):
+    explicit_root = override or os.environ.get("POLSTOOLS_STATE_DIR")
+    if explicit_root and not Path(explicit_root).is_absolute():
+        raise ValueError("setup state root must be absolute")
+    return external_path(explicit_root) if explicit_root else default_setup_root()
+
+
 def diagnostics(root, journal):
     issues = registration_issues(root, journal)
+    path = root / "dispatch.json"
+    try:
+        expected = dispatch_records(journal)
+        if document(path) != {"installations": expected}:
+            issues.append(("dispatch records differ from ownership", str(path)))
+    except FileNotFoundError:
+        if expected:
+            issues.append(("dispatch file missing", str(path)))
+    except (OSError, KeyError, AttributeError, TypeError, ValueError, RecursionError):
+        issues.append(("dispatch records could not be verified", str(path)))
     if journal["installations"]:
         try:
             setup_bundle.verify_assets(root)
@@ -341,10 +357,7 @@ def main(argv=None):
                         help="identify the original settings file for an ambiguous v1 rollback")
     parser.add_argument("--scope", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    explicit_root = args.setup_root or os.environ.get("POLSTOOLS_STATE_DIR")
-    if explicit_root and not Path(explicit_root).is_absolute():
-        raise ValueError("setup state root must be absolute")
-    root = external_path(explicit_root) if explicit_root else setup_root()
+    root = setup_root(args.setup_root)
     if not args.operation:
         if not sys.stdin.isatty():
             parser.error("choose check, apply, reconcile or teardown")

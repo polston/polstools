@@ -25,9 +25,9 @@ import sys
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
 
-from setup_state import load as load_setup, setup_lock, setup_root
+from setup_state import load as load_setup, setup_lock
 from setup_inventory import config_root
-from setup_cli import diagnostics
+from setup_cli import diagnostics, setup_root
 from p_harness import base, common, registry  # noqa: E402
 from p_harness import source as SOURCE  # noqa: E402  (tests substitute a fixture)
 
@@ -226,7 +226,7 @@ def locked_prune(root, source, held, observed):
         directory = setup_root()
         with setup_lock(directory):
             _, state = load_setup(directory)
-            if state["installations"] and diagnostics(directory, state):
+            if diagnostics(directory, state):
                 raise ValueError("incomplete setup inventory")
             held.update(record["pointer"] for record in state["installations"].values())
             inventories = []
