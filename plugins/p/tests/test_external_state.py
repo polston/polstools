@@ -9,11 +9,44 @@ from unittest.mock import patch
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
-from external_state import UnsafePath, external_path
+from external_state import UnsafePath, external_path, windows_git
 from p_harness import source
 
 
 class ExternalStateTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows known folders")
+    def test_per_user_git_is_discovered_when_machine_git_is_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            candidate = root / "local/Programs/Git/cmd/git.exe"
+            candidate.parent.mkdir(parents=True)
+            candidate.write_bytes(b"MZ")
+
+            def known_folder(window, identifier, token, flags, buffer):
+                buffer.value = str(root / ("local" if identifier == 28 else "machine"))
+                return 0
+
+            with patch("ctypes.windll.shell32.SHGetFolderPathW", side_effect=known_folder):
+                self.assertEqual(candidate, windows_git())
+
+    def test_git_discovery_uses_only_external_trusted_installations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            user_git = root / "Local" / "Programs" / "Git"
+            project = root / "project"
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            for install in (project, user_git):
+                (install / "cmd").mkdir(parents=True)
+                (install / "cmd/git.exe").write_bytes(b"MZ")
+            with patch.dict(os.environ, {"PATH": str(project / "cmd")}), patch(
+                "external_state.windows_git_roots",
+                return_value=[Path("relative"), project, root / "absent", user_git]
+            ):
+                self.assertEqual(user_git / "cmd/git.exe", windows_git())
+                (user_git / "cmd/git.exe").unlink()
+                with self.assertRaises(UnsafePath):
+                    windows_git()
+
     def test_repository_layouts_reject_missing_leaves_without_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

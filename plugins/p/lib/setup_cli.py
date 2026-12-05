@@ -192,9 +192,23 @@ def schedule(args, root, record, key, launcher):
     return surfaces
 
 
+def selected_store(override=None):
+    if override is not None:
+        return external_path(override)
+    return external_path(external_path(workflow_root()) / "workflow")
+
+
 def apply_selected(args, root):
+    for entry in args.legacy_target:
+        name, separator, path = entry.partition("=")
+        if not separator or name not in ("claude", "codex", "ccstatusline") or not Path(path).is_absolute():
+            raise ValueError("invalid original legacy target")
+        external_path(path)
     if not any((args.statusline, args.hook, args.terminal)):
+        if args.store:
+            raise ValueError("--store requires a selected setup feature")
         return import_legacy(root, args.legacy_target)
+    store = selected_store(args.store)
     if args.hook and (sys.platform, args.harness) not in HOOKS:
         raise ValueError("native SessionStart registration is unavailable on this host")
     if args.statusline and args.harness == "antigravity":
@@ -219,6 +233,8 @@ def apply_selected(args, root):
     identity = enabled_install(args.harness, config)
     pin = setup_bundle.pin_python()
     with setup_lock(root):
+        if selected_store(args.store) != store:
+            raise ValueError("workflow store moved during setup")
         raw, journal = load(root)
         key, record = record_for(journal, args.harness, config)
         pointer = Path(identity["root"])
@@ -226,12 +242,14 @@ def apply_selected(args, root):
         if record is None:
             record = {"harness": args.harness, "config_root": str(config), "items": {},
                       "identity": identity, "pointer": str(pointer), "handler_digest": signature,
-                      "store": str(external_path(workflow_root() / "workflow")), "desired": []}
+                      "store": str(store), "desired": []}
             journal["installations"][key] = record
         elif record.get("teardown_requested"):
             raise ValueError("finish the pending teardown before applying new selections")
         elif record["identity"] != identity:
             raise ValueError("installed copy changed; reconcile this installation first")
+        elif args.store and Path(record["store"]) != store:
+            raise ValueError("selected store differs from the existing installation")
         launcher = setup_bundle.install(root, PLUGIN, pin)
         surfaces = schedule(args, root, record, key, launcher)
         if enabled_install(args.harness, config) != identity:
@@ -244,7 +262,10 @@ def apply_selected(args, root):
 
 def import_legacy(root, identified=(), scope=None):
     from setup_migration import import_owned
-    return import_owned(root, statusline(), dict(entry.split("=", 1) for entry in identified), scope=scope)
+    ctl = statusline()
+    if external_path(ctl.paths()["rollback"]).is_file():
+        selected_store()
+    return import_owned(root, ctl, dict(entry.split("=", 1) for entry in identified), scope=scope)
 
 
 def reconcile(root, scope):
@@ -307,18 +328,23 @@ def reconcile(root, scope):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("operation", nargs="?", choices=("check", "apply", "teardown", "reconcile"))
     parser.add_argument("--harness", choices=HARNESSES, default="claude")
     parser.add_argument("--hook", action="store_true")
     parser.add_argument("--statusline", action="store_true")
     parser.add_argument("--terminal", choices=("store", "preview", "unpackaged"))
     parser.add_argument("--installation-key")
+    parser.add_argument("--store", type=Path, help="workflow store for the selected features")
+    parser.add_argument("--setup-root", help="external setup directory for this invocation")
     parser.add_argument("--legacy-target", action="append", default=[], metavar="NAME=PATH",
                         help="identify the original settings file for an ambiguous v1 rollback")
     parser.add_argument("--scope", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    root = setup_root()
+    explicit_root = args.setup_root or os.environ.get("POLSTOOLS_STATE_DIR")
+    if explicit_root and not Path(explicit_root).is_absolute():
+        raise ValueError("setup state root must be absolute")
+    root = external_path(explicit_root) if explicit_root else setup_root()
     if not args.operation:
         if not sys.stdin.isatty():
             parser.error("choose check, apply, reconcile or teardown")
@@ -329,6 +355,12 @@ def main(argv=None):
         if not selections:
             return 0
         options = ["apply", "--harness", args.harness]
+        if explicit_root:
+            options.extend(("--setup-root", explicit_root))
+        if args.store:
+            options.extend(("--store", str(args.store)))
+        for target in args.legacy_target:
+            options.extend(("--legacy-target", target))
         for choice in selections:
             if choice in ("hook", "statusline"):
                 options.append("--" + choice)

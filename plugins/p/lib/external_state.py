@@ -39,6 +39,60 @@ def temp_directory(env=None):
     return Path("/tmp")
 
 
+def windows_git_roots():
+    import ctypes
+    import winreg
+
+    # Ask Windows for the real folders, independent of PATH and environment
+    # overrides. Include the 32-bit installation directory.
+    for identifier, suffix in ((38, "Git"), (42, "Git"), (28, "Programs/Git")):
+        folder = ctypes.create_unicode_buffer(32768)
+        if not ctypes.windll.shell32.SHGetFolderPathW(None, identifier, None, 0, folder):
+            yield Path(folder.value) / suffix
+    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\GitForWindows",
+                                access=winreg.KEY_READ | view) as key:
+                value, kind = winreg.QueryValueEx(key, "InstallPath")
+                if kind == winreg.REG_SZ and value:
+                    yield Path(value)
+        except OSError:
+            continue
+
+
+def windows_git():
+    for root in windows_git_roots():
+        if not root.is_absolute():
+            continue
+        for relative in ("cmd/git.exe", "bin/git.exe"):
+            path = root / relative
+            try:
+                if path.is_file() and path.resolve(strict=True) == path:
+                    outside_repository(path.parent)
+                    with path.open("rb") as handle:
+                        if handle.read(2) == b"MZ":
+                            return path
+            except (OSError, RuntimeError, UnsafePath):
+                continue
+    raise UnsafePath("trusted Git for Windows installation unavailable")
+
+
+def outside_repository(directory):
+    for parent in (directory, *directory.parents):
+        if parent.name.lower() == ".git":
+            raise UnsafePath("state must be outside Git metadata")
+        try:
+            (parent / ".git").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise UnsafePath("state must be outside repositories")
+        if (parent / "HEAD").is_file() and (
+            (parent / "objects").is_dir() or (parent / "commondir").is_file()
+        ):
+            raise UnsafePath("state must be outside Git metadata")
+
+
 def external_path(value):
     """Require a provably external path, including missing leaves and aliases."""
     path = Path(value)
@@ -65,29 +119,11 @@ def external_path(value):
         if not existing.is_dir() and missing:
             raise UnsafePath("state parent must be a directory")
         directory = existing if existing.is_dir() else existing.parent
-        for parent in (directory, *directory.parents):
-            try:
-                (parent / ".git").lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                raise UnsafePath("state must be outside repositories")
-            # Git discovery from nested metadata varies by Git version.
-            if (parent / "HEAD").is_file() and (
-                (parent / "objects").is_dir() or (parent / "commondir").is_file()
-            ):
-                raise UnsafePath("state must be outside Git metadata")
+        outside_repository(directory)
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
         env.update(GIT_DISCOVERY_ACROSS_FILESYSTEM="1", LC_ALL="C", GIT_CONFIG_NOSYSTEM="1",
                    GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
-        if os.name == "nt":
-            import ctypes
-            folder = ctypes.create_unicode_buffer(32768)
-            if ctypes.windll.shell32.SHGetFolderPathW(None, 38, None, 0, folder):
-                raise UnsafePath("system Git location is unavailable")
-            git = Path(folder.value) / "Git/cmd/git.exe"
-        else:
-            git = Path("/usr/bin/git")
+        git = windows_git() if os.name == "nt" else Path("/usr/bin/git")
         probe = run_git([git, "-C", str(directory), "rev-parse", "--git-dir"],
                         env=env, stdin=subprocess.DEVNULL, capture_output=True,
                         timeout=3, check=False)

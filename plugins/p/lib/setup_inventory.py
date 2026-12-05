@@ -53,6 +53,9 @@ def codex_inventory_reader():
     candidates = [os.environ.get("P_UPDATE_CODEX")]
     candidates.extend(Path(entry) / executable for entry in os.get_exec_path()
                       if entry and Path(entry).is_absolute())
+    if os.name == "nt":
+        from p_harness.adapters.codex import windows_candidates
+        candidates.extend(windows_candidates())
     for path in candidates:
         if not path or not Path(path).is_absolute():
             continue
