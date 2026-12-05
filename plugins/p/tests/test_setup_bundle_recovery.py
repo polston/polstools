@@ -12,11 +12,58 @@ from unittest.mock import patch
 import venv
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import external_state
 import setup_bundle as bundle
 import setup_cli
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_status_only_bundle_skips_hook_dependencies(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            bundle, "system_utility", side_effect=AssertionError("unexpected hook dependency")
+        ):
+            root = Path(temp).resolve()
+            bundle.install(root, setup_cli.PLUGIN, Path(sys.executable).resolve(), include_hook=False)
+            bundle.verify_assets(root, include_hook=False)
+            self.assertFalse(any(root.glob("session-start.*")))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux utilities")
+    def test_hook_uses_verified_profile_utilities_and_requires_timeout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            profile = root / "run/current-system/sw/bin"
+            profile.mkdir(parents=True)
+            shutil.copy2(shutil.which("timeout"), profile / "timeout")
+            for name in ("realpath", "git", "env"):
+                (profile / name).symlink_to(shutil.which(name))
+            self.assertIn("/run/current-system/sw/bin", external_state.SYSTEM_BIN_DIRS)
+            with patch.object(external_state, "SYSTEM_BIN_DIRS", (profile,)):
+                launcher = bundle.install(root, setup_cli.PLUGIN, Path(sys.executable).resolve(),
+                                          include_hook=True)
+                bundle.verify_assets(root, include_hook=True)
+                self.assertIn(str((profile / "timeout").resolve()), launcher.read_text())
+                self.assertEqual((profile / "git").resolve(), external_state.system_utility("git"))
+                (profile / "timeout").unlink()
+                with self.assertRaisesRegex(ValueError, "timeout"):
+                    bundle.install(root, setup_cli.PLUGIN, Path(sys.executable).resolve(),
+                                   include_hook=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux launcher and FIFO")
+    def test_nonregular_pin_returns_neutral_without_opening_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            launcher = bundle.install(root, setup_cli.PLUGIN, Path(sys.executable).resolve())
+            pin = root / "python.pin"
+            (root / "setup.pyz").write_text("print(123)")
+            saved = pin.rename(root / "saved")
+            for make_pin in (lambda: pin.symlink_to(saved), lambda: os.mkfifo(pin)):
+                make_pin()
+                result = subprocess.run(["/bin/sh", launcher, "--harness", "antigravity",
+                                         "--installation-key", "0" * 32],
+                                        capture_output=True, check=True, timeout=3)
+                self.assertEqual(b"{}", result.stdout)
+                pin.unlink()
+
     def test_project_python_is_never_probed(self):
         with tempfile.TemporaryDirectory() as temp, chdir(temp):
             bindir = Path.cwd() / "bin"

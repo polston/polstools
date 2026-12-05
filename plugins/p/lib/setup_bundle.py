@@ -11,7 +11,7 @@ import subprocess
 import sys
 import zipfile
 
-from external_state import external_path
+from external_state import external_path, system_utility
 from setup_state import dispatch_records, load, publish_dispatch, read_bytes, replace
 
 
@@ -93,10 +93,21 @@ def asset_digest(data):
     return hashlib.sha256(data).hexdigest() if data is not None else None
 
 
-def asset_names():
+def journal_has_hook(journal):
+    return any("session-hook" in record["items"] or
+               any(name == "session-hook" for name, _ in record.get("pending_selection", []))
+               for record in journal["installations"].values())
+
+
+def asset_names(include_hook):
+    names = {"python.pin", "setup.pyz"}
     if os.name == "nt":
-        return {"python.pin", "setup.pyz", "session-start.ps1", "p-setup-teardown.ps1", "p-setup-teardown.cmd"}
-    return {"python.pin", "setup.pyz", "session-start.sh", "p-setup-teardown"}
+        names.update(("p-setup-teardown.ps1", "p-setup-teardown.cmd"))
+    else:
+        names.add("p-setup-teardown")
+    if include_hook:
+        names.add("session-start.ps1" if os.name == "nt" else "session-start.sh")
+    return names
 
 
 def valid_asset_name(name):
@@ -127,8 +138,8 @@ def verify_files(root, names):
             raise ValueError("recovery bundle content changed")
 
 
-def verify_assets(root):
-    verify_files(root, asset_names())
+def verify_assets(root, include_hook=True):
+    verify_files(root, asset_names(include_hook))
     pin = Path((root / "python.pin").read_text(encoding="utf-8"))
     if not pin.is_absolute() or external_path(pin) != pin or not pin.is_file():
         raise ValueError("pinned interpreter is unavailable")
@@ -166,10 +177,8 @@ def publish_assets(root, files):
     replace(path, pending, json.dumps({"applied": desired, "pending": {}}, sort_keys=True).encode())
 
 
-def install(root, plugin, python):
+def install(root, plugin, python, include_hook=True):
     windows = os.name == "nt"
-    if not windows and not os.access("/usr/bin/timeout", os.X_OK):
-        raise ValueError("the native hook launcher requires /usr/bin/timeout")
     ext = ".ps1" if windows else ".sh"
     launcher = "session-start" + ext
     if windows:
@@ -184,12 +193,17 @@ def install(root, plugin, python):
                     "[ \"$pin\" = '__POLSTOOLS_PIN__' ] || exit 2\n"
                     "exec \"$pin\" -I -S -B \"$dir/setup.pyz\" teardown \"$@\"\n")
     literal = ("'" + str(python).replace("'", "''") + "'") if windows else shlex.quote(str(python))
-    template = (plugin / "renderer" / launcher).read_text(encoding="utf-8")
-    native = template.replace("'__POLSTOOLS_PIN__'", literal)
     files = {"setup.pyz": archive(plugin), "python.pin": str(python).encode(),
-             launcher: native.encode("utf-8-sig" if windows else "utf-8"),
              "p-setup-teardown" + (ext if windows else ""): teardown.replace("'__POLSTOOLS_PIN__'", literal).encode(
                  "utf-8-sig" if windows else "utf-8")}
+    if include_hook:
+        template = (plugin / "renderer" / launcher).read_text(encoding="utf-8")
+        native = template.replace("'__POLSTOOLS_PIN__'", literal)
+        if not windows:
+            for name in ("timeout", "realpath", "git", "env"):
+                executable = external_path(system_utility(name))
+                native = native.replace(f"'__POLSTOOLS_{name.upper()}__'", shlex.quote(str(executable)))
+        files[launcher] = native.encode("utf-8-sig" if windows else "utf-8")
     if windows:
         files["p-setup-teardown.cmd"] = (
             f'@echo off\r\n"{windows_shell()}" {" ".join(WINDOWS_FLAGS)} '
@@ -207,6 +221,8 @@ def install(root, plugin, python):
     teardown_path = root / ("p-setup-teardown.ps1" if windows else "p-setup-teardown")
     subprocess.run([*shell, teardown_path, "--verify"], cwd=root, check=True,
                    stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    if not include_hook:
+        return None
     probe = subprocess.run([*shell, root / launcher, "--harness", "antigravity",
                             "--installation-key", "0" * 32], cwd=root, input=b"",
                            check=True, capture_output=True, timeout=4)

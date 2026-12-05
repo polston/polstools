@@ -93,6 +93,20 @@ def outside_repository(directory):
             raise UnsafePath("state must be outside Git metadata")
 
 
+SYSTEM_BIN_DIRS = ("/usr/bin", "/bin", "/usr/local/bin", "/run/current-system/sw/bin",
+                   "/nix/var/nix/profiles/default/bin", "/opt/homebrew/bin")
+
+
+def system_utility(name):
+    for directory in SYSTEM_BIN_DIRS:
+        candidate = Path(directory) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            resolved = candidate.resolve(strict=True)
+            outside_repository(resolved.parent)
+            return resolved
+    raise UnsafePath("trusted system utility unavailable: " + name)
+
+
 def external_path(value):
     """Require a provably external path, including missing leaves and aliases."""
     path = Path(value)
@@ -123,7 +137,7 @@ def external_path(value):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
         env.update(GIT_DISCOVERY_ACROSS_FILESYSTEM="1", LC_ALL="C", GIT_CONFIG_NOSYSTEM="1",
                    GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
-        git = windows_git() if os.name == "nt" else Path("/usr/bin/git")
+        git = windows_git() if os.name == "nt" else system_utility("git")
         probe = run_git([git, "-C", str(directory), "rev-parse", "--git-dir"],
                         env=env, stdin=subprocess.DEVNULL, capture_output=True,
                         timeout=3, check=False)
