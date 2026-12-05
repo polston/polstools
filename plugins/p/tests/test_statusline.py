@@ -323,6 +323,26 @@ class StatuslineCliTests(unittest.TestCase):
             self.assertEqual(codex_path.read_text("utf-8"), codex_original)
             self.assertEqual(json.loads(cc_path.read_text("utf-8")), cc_original)
 
+    def test_profile_sync_defers_owned_v2_widget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env = self.make_env(root)
+            with mock.patch.dict(os.environ, env):
+                from setup_state import save, setup_root
+                target = self.ctl.paths()
+                widget = self.ctl.desired_profile_widget({"profile_label": root / "bundle" / "label"})
+                cc = target["ccstatusline"]
+                cc.write_text(json.dumps({"lines": [[widget]]}), encoding="utf-8")
+                target["claude"].write_text(json.dumps({"statusLine": {
+                    "type": "command", "command": "ccstatusline"}}), encoding="utf-8")
+                record = {"harness": "claude", "config_root": str(target["claude"].parent),
+                          "items": {"cc-widget": {"target": str(cc), "desired": widget}}}
+                save(setup_root(), None, {"version": 1, "installations": {"fixture": record}})
+                before = cc.read_bytes()
+                result = self.run_ctl("profile-sync", env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(cc.read_bytes(), before)
+
     def test_profile_sync_leaves_unowned_widget_layout_byte_identical(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

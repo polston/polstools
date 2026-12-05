@@ -5,7 +5,7 @@ import re
 import tomllib
 
 
-_SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+_SECTION_RE = re.compile(r"^\s*\[(\[[^\]]+\]|[^\]]+)\]\s*(?:#.*)?$")
 _STATUS_RE = re.compile(r"^\s*status_line\s*=")
 
 
@@ -229,8 +229,9 @@ def set_codex_status(text, items):
             lines.append(newline)
         lines.extend(["[tui]" + newline, literal])
     updated = "".join(lines)
-    _validate_toml(updated)
-    read_codex_status(updated)
+    tui = tomllib.loads(updated).get("tui")
+    if not isinstance(tui, dict) or tui.get("status_line") != list(items):
+        raise ValueError("written Codex tui.status_line failed verification")
     return updated, previous
 
 
