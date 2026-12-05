@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -57,6 +58,55 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
                 group["hooks"] = [sibling]
                 self.assertEqual(doc, json.loads(target.read_bytes()))
+
+    def test_standalone_teardown_after_manual_removal(self):
+        for harness, removed in (("claude", "hook"), ("codex", "hook"),
+                                 ("claude", "profile"), ("claude", "file")):
+            with self.subTest(harness=harness, removed=removed):
+                fixture = test_setup.LauncherTests()
+                self.addCleanup(fixture.doCleanups)
+                fixture.setUp()
+                raw, journal = setup_state.load(fixture.root)
+                record = journal["installations"][fixture.key]
+                record.update(harness=harness, items={})
+                filename = "settings.json" if harness == "claude" else "hooks.json"
+                target = fixture.config / filename
+                target.write_bytes(b'{"theme": "dark"}')
+                sibling = fixture.base / "sibling" / filename
+                sibling.parent.mkdir()
+                sibling.write_bytes(b'{"sibling": true}')
+                command = "fixture --installation-key " + fixture.key
+                setup_journal.apply(fixture.root, raw, journal, record, "session-hook",
+                                    "session-hook", target, {"hooks": [{"command": command}]})
+                edited = b'{ "theme" : "light", "hooks": {} }'
+                if removed == "profile":
+                    shutil.rmtree(fixture.config)
+                elif removed == "file":
+                    target.unlink()
+                else:
+                    target.write_bytes(edited)
+                result = subprocess.run([fixture.pin, "-I", "-S", "-B", fixture.root / "setup.pyz",
+                                         "teardown"], capture_output=True, timeout=10)
+                installations = setup_state.load(fixture.root)[1]["installations"]
+                if removed == "file":
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn(b"owned settings disappeared", result.stderr + result.stdout)
+                    self.assertIn(fixture.key, installations)
+                    continue
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertNotIn(fixture.key, installations)
+                if removed == "profile":
+                    self.assertFalse(fixture.config.exists())
+                else:
+                    self.assertEqual(edited, target.read_bytes())
+                self.assertEqual(b'{"sibling": true}', sibling.read_bytes())
+
+    def test_modified_owned_command_in_another_event_conflicts(self):
+        owned = {"command": "fixture --installation-key selected"}
+        applied, item = setup_edits.apply_edit("session-hook", b"{}", {"hooks": [owned]})
+        edited = applied.replace(b"SessionStart", b"Stop").replace(b"fixture", b"changed")
+        with self.assertRaisesRegex(ValueError, "owned SessionStart registration changed"):
+            setup_edits.restore_edit(edited, item)
 
     def test_duplicate_owned_command_conflicts(self):
         owned = {"command": "fixture --installation-key selected"}

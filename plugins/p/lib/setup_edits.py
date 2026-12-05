@@ -4,6 +4,7 @@ import base64
 import difflib
 import hashlib
 import json
+from pathlib import Path
 import re
 
 from status_widget import set_profile_widget, restore_profile_widgets
@@ -169,10 +170,24 @@ def apply_edit(kind, data, desired):
                        applied=digest(after), inverse=inverse)
 
 
+def hook_commands(node):
+    if isinstance(node, list):
+        for entry in node:
+            yield from hook_commands(entry)
+    elif isinstance(node, dict):
+        for name, value in node.items():
+            if name == "command" and isinstance(value, str):
+                yield value
+            else:
+                yield from hook_commands(value)
+
+
 def restore_edit(data, item):
     if digest(data) == item["original"]:
         return data
     if data is None:
+        if "target" in item and not Path(item["target"]).parent.exists():
+            return None
         raise ValueError("owned settings disappeared")
     if digest(data) == item["applied"] and not item.get("legacy"):
         if item["original"] is None:
@@ -193,10 +208,22 @@ def restore_edit(data, item):
     elif kind == "terminal":
         updated = terminal_settings.restore(text, prior)
     elif kind in ("session-hook", "antigravity-hook"):
+        if not text:
+            raise ValueError("empty hook settings")
         doc = json_object(text)
         group, section, events = hook_path(doc, kind)
+        owned = desired["hooks"][0] if kind == "session-hook" else desired
+        command = owned["command"]
+        key = command.partition(" --installation-key ")[2]
+        sections = doc.values() if kind == "antigravity-hook" else [section]
+        marker = re.compile(r"(?<!\S)--installation-key\s+" + re.escape(key) + r"(?![\w-])")
+        matches_command = [value for hooks in sections for value in hook_commands(hooks)
+                           if value == command or (key and marker.search(value))]
+        if not matches_command:
+            return data
+        if matches_command != [command]:
+            raise ValueError("owned SessionStart registration changed")
         if kind == "session-hook":
-            owned = desired["hooks"][0]
             matches = [(i, j) for i, event in enumerate(events)
                        if isinstance(event, dict) and isinstance(event.get("hooks"), list)
                        for j, entry in enumerate(event["hooks"]) if entry == owned]
@@ -206,11 +233,6 @@ def restore_edit(data, item):
             if len(events[i]["hooks"]) > 1:
                 path = [group, "SessionStart", i, "hooks", j]
                 return encoded(splice(text, path, "remove"), data)
-        elif desired not in events:
-            command = desired
-            key = command["command"].rsplit(" --installation-key ", 1)
-            if len(key) == 2 and key[1] not in text:
-                return data
         if events.count(desired) != 1:
             raise ValueError("owned SessionStart registration changed")
         path = [group, "SessionStart", events.index(desired)]
