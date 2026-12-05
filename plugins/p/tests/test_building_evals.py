@@ -2794,6 +2794,277 @@ class BuildingEvalsTests(unittest.TestCase):
                     self.assertEqual(0, v_tc["pre_fix_exit"])
                     self.assertEqual(0, v_tc["post_fix_exit"])
 
+    def test_score_ab_and_report_wave1_review_regressions(self):
+        rep_spec = importlib.util.spec_from_file_location("eval_report", SCRIPT_PATH.parent / "eval_report.py")
+        eval_report = importlib.util.module_from_spec(rep_spec)
+        rep_spec.loader.exec_module(eval_report)
+
+        # 1. Canceled aggregate FP reduction (dev spike offsetting held-out drop) must not win precision_supported
+        canceled_fp = {
+            "defects": [
+                {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 0, "arm_b_fp": 24},
+                *[
+                    {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 4, "arm_b_fp": 0}
+                    for i in range(1, 7)
+                ],
+            ],
+            "clean_cases": [
+                {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 0, "arm_b_fp": 0},
+                {"case": "cn2", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 0, "arm_b_fp": 0},
+            ],
+        }
+        sc_cancel_dev = self.bench.score_ab(canceled_fp, min_replicates=6, suite_role="dev_diagnostic")
+        self.assertEqual(0.0, sc_cancel_dev["precision"]["fp_reduction_pct"])
+        self.assertEqual("inconclusive", sc_cancel_dev["verdict"])
+        sc_cancel_rg = self.bench.score_ab(canceled_fp, min_replicates=6, suite_role="release_gate")
+        self.assertEqual("inconclusive", sc_cancel_rg["verdict"])
+        self.assertTrue(any("aggregate false-positive rate" in f or "non-positive" in f for f in sc_cancel_rg["release_gate_failures"]))
+
+        # 2. Unsplit clean failures must keep fp_heldout_complete=False and block precision_supported in release_gate
+        unsplit_clean_fail = {
+            "defects": [
+                {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 3, "arm_a_trials": 6, "arm_b_hits": 3, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0}
+                for i in range(1, 7)
+            ],
+            "guardrails": {
+                "arm_a_clean_ok": 4, "arm_a_clean_trials": 6,
+                "arm_b_clean_ok": 4, "arm_b_clean_trials": 6,
+                "arm_a_false_positives": 14, "arm_b_false_positives": 10,
+            },
+        }
+        sc_unc = self.bench.score_ab(unsplit_clean_fail, min_replicates=6, suite_role="release_gate")
+        self.assertFalse(sc_unc["precision"]["fp_heldout_complete"])
+        self.assertNotEqual("precision_supported", sc_unc["verdict"])
+        self.assertTrue(any("complete false-positive" in f for f in sc_unc["release_gate_failures"]))
+
+        # 3. release_gate efficiency_supported rejects unsplit aggregate costs and partial held-out costs, accepts complete >=2 held-out costs
+        def _eff_case(cid, split, ca=None, cb=None):
+            row = {"case": cid, "defect": "o", "split": split, "arm_a_hits": 10, "arm_a_trials": 10, "arm_b_hits": 10, "arm_b_trials": 10}
+            if ca is not None and cb is not None:
+                row["arm_a_cost"] = ca
+                row["arm_b_cost"] = cb
+            return row
+
+        eff_clean = [
+            {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+            {"case": "cn2", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+        ]
+        eff_unsplit = {
+            "defects": [_eff_case(f"d{i}", "dev") for i in range(5)] + [_eff_case(f"h{i}", "heldout") for i in range(6)],
+            "clean_cases": eff_clean,
+            "cost": {"arm_a_cost": 100.0, "arm_b_cost": 50.0, "metric": "usd", "unit": "USD"},
+        }
+        sc_eff_unsplit = self.bench.score_ab(eff_unsplit, min_replicates=6, non_inferiority_margin=0.05, suite_role="release_gate")
+        self.assertFalse(sc_eff_unsplit["efficiency"]["heldout_cost_complete"])
+        self.assertEqual("inconclusive", sc_eff_unsplit["verdict"])
+        self.assertTrue(any("forbids unsplit aggregate results.cost" in f for f in sc_eff_unsplit["release_gate_failures"]))
+        self.assertEqual("efficiency_supported", self.bench.score_ab(eff_unsplit, min_replicates=6, non_inferiority_margin=0.05, suite_role="dev_diagnostic")["verdict"])
+
+        eff_partial = {
+            "defects": (
+                [_eff_case(f"d{i}", "dev", 100.0, 50.0) for i in range(5)]
+                + [_eff_case("h0", "heldout", 100.0, 50.0)]
+                + [_eff_case(f"h{i}", "heldout") for i in range(1, 6)]
+            ),
+            "clean_cases": eff_clean,
+        }
+        sc_eff_partial = self.bench.score_ab(eff_partial, min_replicates=6, non_inferiority_margin=0.05, suite_role="release_gate")
+        self.assertFalse(sc_eff_partial["efficiency"]["heldout_cost_complete"])
+        self.assertEqual("inconclusive", sc_eff_partial["verdict"])
+        self.assertTrue(any("all held-out defect cases" in f for f in sc_eff_partial["release_gate_failures"]))
+
+        eff_complete = {
+            "defects": (
+                [_eff_case(f"d{i}", "dev", 100.0, 50.0) for i in range(5)]
+                + [_eff_case(f"h{i}", "heldout", 100.0, 50.0) for i in range(6)]
+            ),
+            "clean_cases": eff_clean,
+        }
+        sc_eff_complete = self.bench.score_ab(eff_complete, min_replicates=6, non_inferiority_margin=0.05, suite_role="release_gate")
+        self.assertTrue(sc_eff_complete["efficiency"]["heldout_cost_complete"])
+        self.assertEqual("efficiency_supported", sc_eff_complete["verdict"])
+
+        # 4. item_diagnostics puts significant discrimination before ceiling/floor Wilson bounds at high N
+        hi_n = {
+            "defects": [
+                {"case": "c1", "defect": "o", "split": "dev", "arm_a_hits": 59, "arm_a_trials": 60, "arm_b_hits": 49, "arm_b_trials": 60},
+                {"case": "c2", "defect": "o", "split": "dev", "arm_a_hits": 49, "arm_a_trials": 60, "arm_b_hits": 59, "arm_b_trials": 60},
+                {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 60, "arm_b_hits": 11, "arm_b_trials": 60},
+                {"case": "h2", "defect": "o", "split": "heldout", "arm_a_hits": 60, "arm_a_trials": 60, "arm_b_hits": 60, "arm_b_trials": 60},
+            ]
+        }
+        sc_hin = self.bench.score_ab(hi_n, min_replicates=6)
+        statuses = {item["case"]: item["status"] for item in sc_hin["item_diagnostics"]["items"]}
+        self.assertEqual("discriminating_regressed", statuses["c1"])
+        self.assertEqual("discriminating_improved", statuses["c2"])
+        self.assertEqual("discriminating_improved", statuses["h1"])
+        self.assertEqual("ceiling_item", statuses["h2"])
+
+        # 5. by_lang computes exact pooled breakdown without running cluster/sign-flip inference per language
+        multi_lang = {
+            "defects": [
+                {"case": "d1", "defect": "o", "split": "dev", "lang": ".py", "arm_a_hits": 2, "arm_a_trials": 6, "arm_b_hits": 5, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
+                {"case": "d2", "defect": "o", "split": "dev", "lang": ".ts", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 3, "arm_b_trials": 6, "arm_a_fp": 1, "arm_b_fp": 1},
+                {"case": "h1", "defect": "o", "split": "heldout", "lang": ".py", "arm_a_hits": 3, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6},
+                {"case": "h2", "defect": "o", "split": "heldout", "lang": ".go", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 2, "arm_b_trials": 6},
+                {"case": "h3", "defect": "o", "split": "heldout", "lang": ".rs", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 5, "arm_b_trials": 6},
+            ]
+        }
+        with mock.patch.object(self.bench, "cluster_robust_paired_inference", wraps=self.bench.cluster_robust_paired_inference) as cr_spy:
+            sc_lang = self.bench.score_ab(multi_lang, min_replicates=6)
+        # Only all/dev/heldout splits call cluster_robust_paired_inference, never the 4 language buckets
+        self.assertEqual(3, cr_spy.call_count)
+        self.assertEqual({"n_defects": 2, "n_cases": 2, "arm_a_rate": round(5 / 12, 4), "arm_b_rate": round(11 / 12, 4), "delta": 0.5, "arm_a_pooled": "5/12", "arm_b_pooled": "11/12", "arm_a_fp": 2, "arm_b_fp": 0}, sc_lang["by_lang"][".py"])
+        self.assertIsNone(sc_lang["by_lang"][".go"]["arm_a_fp"])
+
+        # 6. eval_report renders n/a (incomplete) when fp_totals_known is False, and plots per-trial rates for held-out FP SVG
+        partial_report_data = {
+            "defects": [
+                {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 3, "arm_a_trials": 6, "arm_b_hits": 3, "arm_b_trials": 6, "arm_a_fp": 1, "arm_b_fp": 0},
+                {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 3, "arm_a_trials": 12, "arm_b_hits": 3, "arm_b_trials": 6, "arm_a_fp": 6, "arm_b_fp": 4},
+                {"case": "h2", "defect": "o", "split": "heldout", "arm_a_hits": 3, "arm_a_trials": 6, "arm_b_hits": 3, "arm_b_trials": 6},
+            ],
+            "clean_cases": [
+                {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+            ],
+        }
+        sc_rep = self.bench.score_ab(partial_report_data, min_replicates=6)
+        self.assertFalse(sc_rep["precision"]["fp_totals_known"])
+        prec_svg = eval_report._render_precision_svg(sc_rep)
+        self.assertIn("n/a (incomplete)", prec_svg)
+        self.assertNotIn("0 -&gt; 0 total", prec_svg)
+        self.assertNotIn("0.000/run", prec_svg)
+        self.assertIn("Unseen (Held-out) FP / Trial", prec_svg)
+        self.assertIn("0.500/trial (6)", prec_svg)
+        self.assertIn("0.667/trial (4)", prec_svg)
+        # Arm B rate regressed (0.667 > 0.500) despite lower raw count (4 < 6) -> red fill on Arm B bar
+        self.assertIn('fill="#f43f5e" fill-opacity="0.9"/><text', prec_svg)
+        html_rep = eval_report.render_html_report(
+            sc_rep,
+            fisher_dist=self.bench.fisher_exact_distribution(9, 15, 9, 9),
+        )
+        self.assertIn("FP/run: n/a (incomplete)", html_rep)
+        self.assertIn("Total false positives: <strong>n/a (incomplete)</strong>", html_rep)
+
+    def test_mine_history_wave1_review_regressions(self):
+        # 1. _cleanup_worktree only runs git worktree prune when git worktree remove --force fails
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            tmp_parent = Path(tmp) / "wt_parent"
+            tmp_parent.mkdir(parents=True)
+            wt_dir = tmp_parent / "wt"
+            calls = []
+
+            def _fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with mock.patch.object(subprocess, "run", side_effect=_fake_run):
+                self.bench._cleanup_worktree(root, tmp_parent, wt_dir)
+            self.assertEqual([["git", "worktree", "remove", "--force", str(wt_dir)]], calls)
+
+            calls.clear()
+
+            def _fail_remove(cmd, **kwargs):
+                calls.append(list(cmd))
+                rc = 1 if len(cmd) >= 3 and cmd[1] == "worktree" and cmd[2] == "remove" else 0
+                return subprocess.CompletedProcess(cmd, rc, b"", b"")
+
+            with mock.patch.object(subprocess, "run", side_effect=_fail_remove):
+                self.bench._cleanup_worktree(root, tmp_parent, wt_dir)
+            self.assertIn(["git", "worktree", "prune"], calls)
+
+        # 2. mine_history clears git config blame.ignoreRevsFile both when ignore_revs_file is None and on exit-128 retry
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+            _git(repo, "config", "blame.ignoreRevsFile", ".git-blame-ignore-revs")
+
+            (repo / ".git-blame-ignore-revs").write_text("not-a-sha\n", encoding="utf-8")
+            (repo / "app.py").write_text("def bug(x):\n    return x + 1\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add app")
+
+            (repo / "app.py").write_text("def bug(x):\n    return x + 2\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: correct increment")
+
+            mined = self.bench.mine_history(repo, limit=10)
+            self.assertEqual(1, len(mined["pairs"]))
+            self.assertTrue(any("not a valid 40-char commit SHA" in w for w in mined["warnings"]))
+
+            # Also verify exit-128 runtime retry clears blame.ignoreRevsFile config
+            with mock.patch.object(self.bench, "_resolve_ignore_revs_file", return_value=repo / ".git-blame-ignore-revs"):
+                mined_retry = self.bench.mine_history(repo, limit=10)
+            self.assertEqual(1, len(mined_retry["pairs"]))
+            self.assertTrue(any("exited 128" in w for w in mined_retry["warnings"]))
+
+            # And when blame.ignoreRevsFile points to a missing file on disk, --no-ignore-revs-file still avoids exit 128
+            (repo / ".git-blame-ignore-revs").unlink()
+            mined_missing = self.bench.mine_history(repo, limit=10)
+            self.assertEqual(1, len(mined_missing["pairs"]))
+
+        # 3. _verify_pair_with_worktree skips 160000 gitlink submodules under tests/ in both modified and deleted commits
+        with tempfile.TemporaryDirectory() as tmp:
+            sub = Path(tmp) / "sub"
+            sub.mkdir()
+            _git(sub, "init")
+            _git(sub, "config", "user.email", "tester")
+            _git(sub, "config", "user.name", "Tester")
+            (sub / "v.txt").write_text("1\n", encoding="utf-8")
+            _git(sub, "add", "-A")
+            _git(sub, "commit", "-m", "feat: sub v1")
+            sub1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=sub, text=True).strip()
+            (sub / "v.txt").write_text("2\n", encoding="utf-8")
+            _git(sub, "add", "-A")
+            _git(sub, "commit", "-m", "feat: sub v2")
+            sub2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=sub, text=True).strip()
+
+            repo = Path(tmp) / "main"
+            repo.mkdir()
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+            (repo / "app.py").write_text("def val():\n    return 0\n", encoding="utf-8")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom app import val\n\nclass T(unittest.TestCase):\n    def test_v(self):\n        self.assertEqual(0, val())\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{sub1},tests/sub_fixture")
+            _git(repo, "commit", "-m", "feat: initial app with test submodule")
+
+            # Fix 1 updates app.py + tests/test_app.py + gitlink tests/sub_fixture (Pass 2 must skip 160000)
+            (repo / "app.py").write_text("def val():\n    return 1\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom app import val\n\nclass T(unittest.TestCase):\n    def test_v(self):\n        self.assertEqual(1, val())\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "app.py", "tests/test_app.py")
+            _git(repo, "update-index", "--cacheinfo", f"160000,{sub2},tests/sub_fixture")
+            _git(repo, "commit", "-m", "fix: return 1 and bump test submodule")
+
+            # Fix 2 deletes gitlink tests/sub_fixture (Pass 1 must skip 160000)
+            (repo / "app.py").write_text("def val():\n    return 2\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom app import val\n\nclass T(unittest.TestCase):\n    def test_v(self):\n        self.assertEqual(2, val())\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "app.py", "tests/test_app.py")
+            _git(repo, "update-index", "--force-remove", "tests/sub_fixture")
+            _git(repo, "commit", "-m", "fix: return 2 and drop test submodule")
+
+            cmd = f'"{sys.executable}" -B -m unittest discover -s tests'
+            mined_sub = self.bench.mine_history(repo, verify_test_cmd=cmd, verify_limit=10)
+            self.assertEqual(2, len(mined_sub["pairs"]))
+            for pair in mined_sub["pairs"]:
+                ver = pair["verification"]
+                self.assertEqual("fail_to_pass", ver["status"])
+                self.assertEqual(["tests/test_app.py"], ver["overlaid_test_files"])
+
 
 if __name__ == "__main__":
     unittest.main()

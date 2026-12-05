@@ -293,6 +293,7 @@ def _render_forest_plot_svg(scored: dict) -> str:
 def _render_precision_svg(scored: dict) -> str:
     gr = scored["guardrails"]
     prec = scored.get("precision") or {}
+    fp_totals_known = prec.get("fp_totals_known", True)
     bars = []
 
     if prec.get("arm_a_clean_rate") is not None and prec.get("arm_b_clean_rate") is not None:
@@ -307,32 +308,57 @@ def _render_precision_svg(scored: dict) -> str:
             True,
         ))
 
-    max_fp_rate = max(gr["arm_a_fp_per_trial"], gr["arm_b_fp_per_trial"], 0.01)
-    bars.append((
-        "False Alarms / Run",
-        f"Lower is better ({gr['arm_a_false_positives']} -> {gr['arm_b_false_positives']} total)",
-        gr["arm_a_fp_per_trial"] / max_fp_rate,
-        gr["arm_b_fp_per_trial"] / max_fp_rate,
-        f"{gr['arm_a_fp_per_trial']:.3f}/run",
-        f"{gr['arm_b_fp_per_trial']:.3f}/run",
-        False,
-    ))
+    if fp_totals_known:
+        max_fp_rate = max(gr["arm_a_fp_per_trial"], gr["arm_b_fp_per_trial"], 0.01)
+        bars.append((
+            "False Alarms / Run",
+            f"Lower is better ({gr['arm_a_false_positives']} -> {gr['arm_b_false_positives']} total)",
+            gr["arm_a_fp_per_trial"] / max_fp_rate,
+            gr["arm_b_fp_per_trial"] / max_fp_rate,
+            f"{gr['arm_a_fp_per_trial']:.3f}/run",
+            f"{gr['arm_b_fp_per_trial']:.3f}/run",
+            False,
+        ))
+    else:
+        bars.append((
+            "False Alarms / Run",
+            "Aggregate totals unavailable (incomplete FP data)",
+            None,
+            None,
+            "n/a (incomplete)",
+            "n/a (incomplete)",
+            False,
+        ))
 
     fp_ho = prec.get("fp_sign_flip_heldout")
     if fp_ho and fp_ho.get("n_units", 0) > 0:
         ho_cases = [x for x in (prec.get("per_case_fp_diffs") or []) if x["split"] == "heldout"]
-        ho_a = sum(x["arm_a_fp"] for x in ho_cases)
-        ho_b = sum(x["arm_b_fp"] for x in ho_cases)
-        denom = max(ho_a, ho_b, 1)
-        bars.append((
-            "Unseen (Held-out) FPs",
-            f"Lower is better (sign-flip p={fp_ho['p_two_sided']:.4f})",
-            ho_a / denom,
-            ho_b / denom,
-            f"{ho_a} FPs",
-            f"{ho_b} FPs",
-            False,
-        ))
+        ho_a_cnt = sum(x["arm_a_fp"] for x in ho_cases)
+        ho_b_cnt = sum(x["arm_b_fp"] for x in ho_cases)
+        if ho_cases and all("arm_a_fp_per_trial" in x and "arm_b_fp_per_trial" in x for x in ho_cases):
+            ho_rate_a = sum(x["arm_a_fp_per_trial"] for x in ho_cases) / len(ho_cases)
+            ho_rate_b = sum(x["arm_b_fp_per_trial"] for x in ho_cases) / len(ho_cases)
+            denom = max(ho_rate_a, ho_rate_b, 0.01)
+            bars.append((
+                "Unseen (Held-out) FP / Trial",
+                f"Lower is better (mean case rate; sign-flip p={fp_ho['p_two_sided']:.4f})",
+                ho_rate_a / denom,
+                ho_rate_b / denom,
+                f"{ho_rate_a:.3f}/trial ({ho_a_cnt})",
+                f"{ho_rate_b:.3f}/trial ({ho_b_cnt})",
+                False,
+            ))
+        else:
+            denom = max(ho_a_cnt, ho_b_cnt, 1)
+            bars.append((
+                "Unseen (Held-out) FPs",
+                f"Lower is better (sign-flip p={fp_ho['p_two_sided']:.4f})",
+                ho_a_cnt / denom,
+                ho_b_cnt / denom,
+                f"{ho_a_cnt} FPs",
+                f"{ho_b_cnt} FPs",
+                False,
+            ))
 
     if prec.get("arm_a_precision") is not None and prec.get("arm_b_precision") is not None:
         bars.append((
@@ -358,7 +384,7 @@ def _render_precision_svg(scored: dict) -> str:
 
     w = 680
     row_h = 58
-    pad_l, pad_r, pad_t, pad_b = 178, 128, 28, 16
+    pad_l, pad_r, pad_t, pad_b = 196, 132, 28, 16
     plot_w = w - pad_l - pad_r
     h = pad_t + row_h * len(bars) + pad_b
 
@@ -372,13 +398,21 @@ def _render_precision_svg(scored: dict) -> str:
         parts.append(f'<text x="{pad_l - 10}" y="{yt + 13}" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-weight="600">{_esc(label)}</text>')
         parts.append(f'<text x="{pad_l - 10}" y="{yt + 27}" text-anchor="end" fill="#94a3b8" font-size="9.5">{_esc(sub)}</text>')
 
-        wa = max(3.0, min(1.0, va) * plot_w) if va > 0 else 2.0
-        wb = max(3.0, min(1.0, vb) * plot_w) if vb > 0 else 2.0
-        b_color = "#34d399" if ((vb >= va) if higher_good else (vb <= va)) else "#f43f5e"
-        parts.append(f'<rect x="{pad_l}" y="{yt + 2}" width="{wa:.1f}" height="14" rx="3" fill="#38bdf8" fill-opacity="0.85"/>')
-        parts.append(f'<text x="{pad_l + wa + 6:.1f}" y="{yt + 13}" fill="#7dd3fc" font-size="10">{_esc(la)}</text>')
-        parts.append(f'<rect x="{pad_l}" y="{yt + 20}" width="{wb:.1f}" height="14" rx="3" fill="{b_color}" fill-opacity="0.9"/>')
-        parts.append(f'<text x="{pad_l + wb + 6:.1f}" y="{yt + 31}" fill="{b_color}" font-size="10" font-weight="600">{_esc(lb)}</text>')
+        if va is None or vb is None:
+            wa = 2.0
+            wb = 2.0
+            a_fill, a_op, a_text_fill = "#64748b", "0.65", "#94a3b8"
+            b_color, b_op, b_text_fill = "#64748b", "0.65", "#94a3b8"
+        else:
+            wa = max(3.0, min(1.0, va) * plot_w) if va > 0 else 2.0
+            wb = max(3.0, min(1.0, vb) * plot_w) if vb > 0 else 2.0
+            a_fill, a_op, a_text_fill = "#38bdf8", "0.85", "#7dd3fc"
+            b_color = "#34d399" if ((vb >= va) if higher_good else (vb <= va)) else "#f43f5e"
+            b_op, b_text_fill = "0.9", b_color
+        parts.append(f'<rect x="{pad_l}" y="{yt + 2}" width="{wa:.1f}" height="14" rx="3" fill="{a_fill}" fill-opacity="{a_op}"/>')
+        parts.append(f'<text x="{pad_l + wa + 6:.1f}" y="{yt + 13}" fill="{a_text_fill}" font-size="10">{_esc(la)}</text>')
+        parts.append(f'<rect x="{pad_l}" y="{yt + 20}" width="{wb:.1f}" height="14" rx="3" fill="{b_color}" fill-opacity="{b_op}"/>')
+        parts.append(f'<text x="{pad_l + wb + 6:.1f}" y="{yt + 31}" fill="{b_text_fill}" font-size="10" font-weight="600">{_esc(lb)}</text>')
 
     parts.append("</svg>")
     return "".join(parts)
@@ -825,10 +859,20 @@ def render_html_report(
             f'</tr>'
         )
 
+    fp_totals_known = prec.get("fp_totals_known", True)
     lang_options = "".join(f'<option value="{_esc(k)}">{_esc(k)} ({by_lang[k]["n_cases"]})</option>' for k in sorted(by_lang))
-    fp_kpi_sub = f"FP/run: {gr['arm_a_fp_per_trial']:.3f} &rarr; {gr['arm_b_fp_per_trial']:.3f}"
+    fp_kpi_sub = (
+        f"FP/run: {gr['arm_a_fp_per_trial']:.3f} &rarr; {gr['arm_b_fp_per_trial']:.3f}"
+        if fp_totals_known
+        else "FP/run: n/a (incomplete)"
+    )
     if prec.get("clean_fisher_p") is not None:
         fp_kpi_sub += f" (clean p={prec['clean_fisher_p']:.4f})"
+    fp_total_html = (
+        f'{gr["arm_a_false_positives"]} &rarr; {gr["arm_b_false_positives"]}'
+        if fp_totals_known
+        else "n/a (incomplete)"
+    )
     obs_kpi_html = ""
     if obs_s and obs_s.get("n_defects", 0) > 0:
         obs_kpi_html = (
@@ -886,7 +930,7 @@ def render_html_report(
             if by_lang
             else '<div class="card" style="margin-bottom:0;"><h2>3c. Safety &amp; False-Alarm Summary</h2>'
                  '<div class="howto"><strong>How to read this:</strong> Add optional <code>"lang"</code> tags on defect rows to unlock a per-language breakdown chart here.</div>'
-                 f'<p class="sub">Total false positives: <strong>{gr["arm_a_false_positives"]} &rarr; {gr["arm_b_false_positives"]}</strong> '
+                 f'<p class="sub">Total false positives: <strong>{fp_total_html}</strong> '
                  f'| Harmful fixes: <strong>{gr["arm_a_harmful_fixes"]} &rarr; {gr["arm_b_harmful_fixes"]}</strong> '
                  f'| Clean-code specificity: <strong>{_esc(gr["arm_a_clean_specificity"])} &rarr; {_esc(gr["arm_b_clean_specificity"])}</strong>.</p></div>'
         )

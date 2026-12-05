@@ -450,13 +450,17 @@ def _chmod_and_retry(func, path: str) -> None:
 
 
 def _cleanup_worktree(repo_root: Path, tmp_parent: Path, wt_dir: Path) -> None:
+    removed = False
     for attempt in range(3):
         proc = subprocess.run(
             ["git", "worktree", "remove", "--force", str(wt_dir)],
             cwd=repo_root,
             capture_output=True,
         )
-        if proc.returncode == 0 or not wt_dir.exists():
+        if proc.returncode == 0:
+            removed = True
+            break
+        if not wt_dir.exists():
             break
         if attempt < 2:
             time.sleep(0.15)
@@ -472,7 +476,22 @@ def _cleanup_worktree(repo_root: Path, tmp_parent: Path, wt_dir: Path) -> None:
         except OSError:
             if attempt < 2:
                 time.sleep(0.15)
-    subprocess.run(["git", "worktree", "prune"], cwd=repo_root, capture_output=True)
+    if not removed:
+        subprocess.run(["git", "worktree", "prune"], cwd=repo_root, capture_output=True)
+
+
+def _ls_tree_modes(repo_root: Path, rev: str, paths: list[str]) -> dict[str, str]:
+    modes: dict[str, str] = {}
+    if not paths:
+        return modes
+    ls_raw = _git_bytes("ls-tree", "-z", rev, "--", *paths, cwd=repo_root)
+    for rec in ls_raw.split(b"\x00"):
+        if not rec:
+            continue
+        meta_b, _, path_b = rec.partition(b"\t")
+        mode_str = meta_b.split(b" ", 1)[0].decode("ascii", errors="ignore")
+        modes[path_b.decode("utf-8", errors="replace")] = mode_str
+    return modes
 
 
 def _safe_worktree_leaf(wt_dir: Path, wt_resolved: Path, rel_path: str) -> Path:
@@ -503,13 +522,25 @@ def _verify_pair_with_worktree(
         test_changes = _fix_test_file_changes(repo_root, parent_full, fix_full)
 
         # Pass 1: unlink deleted and renamed-away paths before writing any overlaid files (swap-safe, symlink-safe).
+        to_unlink: list[str] = []
+        seen_unlink: set[str] = set()
         for status, old_p, new_p in test_changes:
             if old_p is None:
                 continue
-            if (status == "D" or (status.startswith("R") and old_p != new_p)) and _is_test_file(old_p):
-                old_target = _safe_worktree_leaf(wt_dir, wt_resolved, old_p)
-                if old_target.is_symlink() or old_target.exists():
-                    old_target.unlink()
+            if (
+                (status == "D" or (status.startswith("R") and old_p != new_p))
+                and _is_test_file(old_p)
+                and old_p not in seen_unlink
+            ):
+                seen_unlink.add(old_p)
+                to_unlink.append(old_p)
+        parent_modes = _ls_tree_modes(repo_root, parent_full, to_unlink)
+        for old_p in to_unlink:
+            if parent_modes.get(old_p) == "160000":
+                continue
+            old_target = _safe_worktree_leaf(wt_dir, wt_resolved, old_p)
+            if old_target.is_symlink() or (old_target.exists() and not old_target.is_dir()):
+                old_target.unlink()
 
         # Pass 2: write added/modified/renamed test blobs and preserve 100755 executable bits & 120000 symlinks.
         to_write: list[str] = []
@@ -521,35 +552,26 @@ def _verify_pair_with_worktree(
                 seen_write.add(new_p)
                 to_write.append(new_p)
 
-        exec_paths: set[str] = set()
-        symlink_paths: set[str] = set()
-        if to_write:
-            ls_raw = _git_bytes("ls-tree", "-z", fix_full, "--", *to_write, cwd=repo_root)
-            for rec in ls_raw.split(b"\x00"):
-                if not rec:
-                    continue
-                meta_b, _, path_b = rec.partition(b"\t")
-                mode_str = meta_b.split(b" ", 1)[0].decode("ascii", errors="ignore")
-                decoded_path = path_b.decode("utf-8", errors="replace")
-                if mode_str == "100755":
-                    exec_paths.add(decoded_path)
-                elif mode_str == "120000":
-                    symlink_paths.add(decoded_path)
-
+        fix_modes = _ls_tree_modes(repo_root, fix_full, to_write)
         for new_p in to_write:
+            mode_str = fix_modes.get(new_p, "")
+            if mode_str == "160000":
+                continue
+            is_exec = mode_str == "100755"
+            is_symlink = mode_str == "120000"
             new_target = _safe_worktree_leaf(wt_dir, wt_resolved, new_p)
             new_target.parent.mkdir(parents=True, exist_ok=True)
-            if new_target.is_symlink() or (new_p in symlink_paths and new_target.is_file()):
+            if new_target.is_symlink() or (is_symlink and new_target.is_file()):
                 new_target.unlink()
             content = _git_bytes("show", f"{fix_full}:{new_p}", cwd=repo_root)
-            if new_p in symlink_paths:
+            if is_symlink:
                 try:
                     os.symlink(content.decode("utf-8", errors="surrogateescape"), new_target)
                 except (OSError, NotImplementedError):
                     new_target.write_bytes(content)
             else:
                 new_target.write_bytes(content)
-                if new_p in exec_paths:
+                if is_exec:
                     try:
                         os.chmod(new_target, new_target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                     except OSError:
@@ -710,6 +732,7 @@ def mine_history(
     warnings: list[str] = []
     ignore_revs_file = _resolve_ignore_revs_file(repo_root, warnings)
     shallow_ignore_warned = False
+    use_no_ignore_flag = True
     abbrev_len = max((len(s) for s, _, _, _ in commits), default=7)
 
     pairs = []
@@ -784,6 +807,8 @@ def mine_history(
         zero_sha = "0" * 40
         for filepath, start, end in merged_ranges:
             blame_cmd = ["blame", "-w", "-M", "-C", "--porcelain"]
+            if use_no_ignore_flag:
+                blame_cmd.append("--no-ignore-revs-file")
             if ignore_revs_file is not None:
                 blame_cmd.extend(["--ignore-revs-file", str(ignore_revs_file)])
             blame_cmd.extend(["-L", f"{start},{end}", parent_full, "--", filepath])
@@ -791,11 +816,12 @@ def mine_history(
                 out = _git(*blame_cmd, cwd=repo_root)
             except subprocess.CalledProcessError as exc:
                 if ignore_revs_file is not None and exc.returncode == 128:
+                    retry_cmd = ["blame", "-w", "-M", "-C", "--porcelain"]
+                    if use_no_ignore_flag:
+                        retry_cmd.append("--no-ignore-revs-file")
+                    retry_cmd.extend(["-L", f"{start},{end}", parent_full, "--", filepath])
                     try:
-                        out = _git(
-                            "blame", "-w", "-M", "-C", "--porcelain",
-                            "-L", f"{start},{end}", parent_full, "--", filepath, cwd=repo_root,
-                        )
+                        out = _git(*retry_cmd, cwd=repo_root)
                     except subprocess.CalledProcessError:
                         continue
                     ignore_revs_file = None
@@ -805,6 +831,16 @@ def mine_history(
                             "retrying blame without --ignore-revs-file."
                         )
                         shallow_ignore_warned = True
+                elif use_no_ignore_flag and exc.returncode == 129:
+                    try:
+                        out = _git(
+                            "blame", "-w", "-M", "-C", "--porcelain",
+                            "-L", f"{start},{end}", parent_full, "--", filepath, cwd=repo_root,
+                        )
+                    except subprocess.CalledProcessError:
+                        continue
+                    use_no_ignore_flag = False
+                    ignore_revs_file = None
                 else:
                     continue
             for bline in out.splitlines():
@@ -2931,14 +2967,14 @@ def score_ab(
         ci_b = wilson_ci(h_b, n_b)
         mean_jitter = 0.5 * (rate_a * (1.0 - rate_a) + rate_b * (1.0 - rate_b))
         item_delta = rate_b - rate_a
-        if (h_a == n_a and h_b == n_b and n_a >= 4 and n_b >= 4) or (ci_a[0] >= 0.70 and ci_b[0] >= 0.70):
-            item_status = "ceiling_item"
-        elif (h_a == 0 and h_b == 0 and n_a >= 4 and n_b >= 4) or (ci_a[1] <= 0.30 and ci_b[1] <= 0.30):
-            item_status = "floor_item"
-        elif p_val < alpha and item_delta > 0.0:
+        if p_val < alpha and item_delta > 0.0:
             item_status = "discriminating_improved"
         elif p_val < alpha and item_delta < 0.0:
             item_status = "discriminating_regressed"
+        elif (h_a == n_a and h_b == n_b and n_a >= 4 and n_b >= 4) or (ci_a[0] >= 0.70 and ci_b[0] >= 0.70):
+            item_status = "ceiling_item"
+        elif (h_a == 0 and h_b == 0 and n_a >= 4 and n_b >= 4) or (ci_a[1] <= 0.30 and ci_b[1] <= 0.30):
+            item_status = "floor_item"
         elif mean_jitter >= 0.15 and abs(item_delta) < 0.25:
             item_status = "noisy_tie"
         else:
@@ -3189,20 +3225,26 @@ def score_ab(
             lang_rows_map.setdefault(r["lang"], []).append(r)
     for lang_key in sorted(lang_rows_map):
         lrows = lang_rows_map[lang_key]
-        lsum = summarize(lrows)
+        l_ha = sum(r["arm_a_hits"] for r in lrows)
+        l_na = sum(r["arm_a_trials"] for r in lrows)
+        l_hb = sum(r["arm_b_hits"] for r in lrows)
+        l_nb = sum(r["arm_b_trials"] for r in lrows)
+        l_rate_a = l_ha / l_na
+        l_rate_b = l_hb / l_nb
         l_cases = {r["case"] for r in lrows}
+        has_l_fp = any(c in case_fps for c in l_cases)
         l_fp_a = sum(case_fps[c][1] for c in l_cases if c in case_fps)
         l_fp_b = sum(case_fps[c][2] for c in l_cases if c in case_fps)
         by_lang[lang_key] = {
-            "n_defects": lsum["n_defects"],
-            "n_cases": lsum["n_cases"],
-            "arm_a_rate": lsum["arm_a_rate"],
-            "arm_b_rate": lsum["arm_b_rate"],
-            "delta": lsum["delta"],
-            "arm_a_pooled": lsum["arm_a_pooled"],
-            "arm_b_pooled": lsum["arm_b_pooled"],
-            "arm_a_fp": l_fp_a if any(c in case_fps for c in l_cases) else None,
-            "arm_b_fp": l_fp_b if any(c in case_fps for c in l_cases) else None,
+            "n_defects": len(lrows),
+            "n_cases": len(l_cases),
+            "arm_a_rate": round(l_rate_a, 4),
+            "arm_b_rate": round(l_rate_b, 4),
+            "delta": round(l_rate_b - l_rate_a, 4),
+            "arm_a_pooled": f"{l_ha}/{l_na}",
+            "arm_b_pooled": f"{l_hb}/{l_nb}",
+            "arm_a_fp": l_fp_a if has_l_fp else None,
+            "arm_b_fp": l_fp_b if has_l_fp else None,
         }
 
     has_fp_a = "arm_a_false_positives" in guardrails
@@ -3339,9 +3381,13 @@ def score_ab(
     )
     ho_defect_cases = {cid for cid, sp in seen_case_splits.items() if sp == "heldout"}
     ho_defect_fp_complete = bool(ho_defect_cases) and all(cid in case_fps for cid in ho_defect_cases)
-    ho_clean_fp_complete = all(
-        c["has_explicit_fp"] or (c["arm_a_ok"] == c["arm_a_trials"] and c["arm_b_ok"] == c["arm_b_trials"])
-        for c in ho_clean_cases
+    ho_clean_fp_complete = (
+        all(
+            c["has_explicit_fp"] or (c["arm_a_ok"] == c["arm_a_trials"] and c["arm_b_ok"] == c["arm_b_trials"])
+            for c in ho_clean_cases
+        )
+        if parsed_clean_cases
+        else clean_fp_complete
     )
     fp_ho_complete = fp_totals_known and ho_defect_fp_complete and ho_clean_fp_complete
 
@@ -3498,8 +3544,13 @@ def score_ab(
             and clean_fisher_p is not None
             and clean_fisher_p < alpha
         )
+    fp_all_complete = all_defect_cases_have_fp and clean_fp_complete
+    fp_net_reduced = fp_totals_known and (fp_rate_b < fp_rate_a - 1e-12)
+    fp_all_positive = (not fp_all_complete) or (fp_sf_all is not None and fp_sf_all["mean_diff"] > 0)
     fp_ho_sig_win = (
         fp_ho_complete
+        and fp_net_reduced
+        and fp_all_positive
         and fp_sf_ho is not None
         and fp_sf_ho["mean_diff"] > 0
         and fp_sf_ho["p_two_sided"] < alpha
@@ -3552,6 +3603,8 @@ def score_ab(
 
     efficiency_stats: dict | None = None
     efficiency_win = False
+    ho_cost_complete = False
+    ho_cost_n_cases = 0
     if non_inferiority_margin is not None:
         all_case_diffs = [item["mean_delta"] for item in splits["all"]["per_case_deltas"]]
         ho_case_diffs = [item["mean_delta"] for item in splits["heldout"]["per_case_deltas"]] if has_heldout else []
@@ -3590,6 +3643,12 @@ def score_ab(
         cost_met = raw_cost_reduction_pct is not None and raw_cost_reduction_pct >= min_cost_reduction - 1e-12
         per_case_cost_sig = True
         heldout_cost_met = True
+        ho_cost_complete = (
+            per_case_cost_stats is not None
+            and bool(ho_defect_cases)
+            and all(cid in case_costs for cid in ho_defect_cases)
+        )
+        ho_cost_n_cases = pcc_raw["heldout"]["n_cases"] if per_case_cost_stats is not None else 0
         if per_case_cost_stats is not None:
             raw_all = pcc_raw["all"]
             raw_ho = pcc_raw["heldout"]
@@ -3633,6 +3692,7 @@ def score_ab(
             "non_inferior_all": non_inferior_all,
             "non_inferior_heldout": non_inferior_ho,
             "cost_reduction_met": cost_met,
+            "heldout_cost_complete": ho_cost_complete,
         }
         if per_case_cost_stats is not None:
             efficiency_stats["per_case_cost_sign_flip_all"] = per_case_cost_stats["all"]["sign_flip"]
@@ -3728,8 +3788,31 @@ def score_ab(
                     precision_gate_issues.append(
                         f"release_gate requires >= 2 held-out cases for FP sign-flip (observed {fp_sf_ho['n_units']})"
                     )
+                if fp_totals_known and not fp_net_reduced:
+                    precision_gate_issues.append(
+                        f"aggregate false-positive rate did not decrease ({fp_a}/{agent_runs_a}={round(fp_rate_a, 4)} -> {fp_b}/{agent_runs_b}={round(fp_rate_b, 4)})"
+                    )
+                if not fp_all_positive:
+                    precision_gate_issues.append(
+                        "all-split per-case false-positive rate mean difference is non-positive"
+                    )
+        efficiency_gate_issues = list(common_gate_issues)
+        if efficiency_win:
+            if per_case_cost_stats is None:
+                efficiency_gate_issues.append(
+                    "release_gate forbids unsplit aggregate results.cost for efficiency_supported; provide per-case arm_a_cost/arm_b_cost across all held-out defect cases"
+                )
+            else:
+                if not ho_cost_complete:
+                    efficiency_gate_issues.append(
+                        f"release_gate requires per-case arm_a_cost/arm_b_cost across all held-out defect cases (observed {ho_cost_n_cases}/{len(ho_defect_cases)})"
+                    )
+                if ho_cost_n_cases < 2:
+                    efficiency_gate_issues.append(
+                        f"release_gate requires >= 2 held-out costed cases for efficiency_supported (observed {ho_cost_n_cases})"
+                    )
         precision_ready = all_delta >= 0 and heldout_delta >= 0 and (clean_sig_win or fp_ho_sig_win) and not common_gate_issues
-        efficiency_ready = efficiency_win and efficiency_stats is not None and not common_gate_issues
+        efficiency_ready = efficiency_win and efficiency_stats is not None and not efficiency_gate_issues
     else:
         supported_gate_issues = []
         precision_gate_issues = []
@@ -3789,8 +3872,8 @@ def score_ab(
                 release_gate_failures = supported_gate_issues
             elif precision_candidate and precision_gate_issues:
                 release_gate_failures = precision_gate_issues
-            elif efficiency_win:
-                release_gate_failures = common_gate_issues
+            elif efficiency_win and efficiency_gate_issues:
+                release_gate_failures = efficiency_gate_issues
         if all_delta > 0 and heldout_delta > 0 and splits["all"]["regressed"] == 0:
             verdict = "directional_positive"
             if release_gate_failures:
