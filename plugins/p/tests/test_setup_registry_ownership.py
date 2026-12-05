@@ -91,6 +91,26 @@ class RegistryOwnershipTests(unittest.TestCase):
         target["rollback"].parent.mkdir(parents=True)
         target["rollback"].write_text(json.dumps(rollback))
 
+    def test_reconcile_imports_identified_codex_target(self):
+        ctl = setup_cli.statusline()
+        target = self.base / "original" / "config.toml"
+        target.parent.mkdir()
+        applied, prior = ctl.set_codex_status("", ["new"])
+        target.write_text(applied)
+        rollback = ctl.paths()["rollback"]
+        rollback.parent.mkdir(parents=True)
+        rollback.write_text(json.dumps({"schema": 1, "managed": {"claude": False},
+                                       "applied": {"codex": ["new"]}, "previous": {"codex": prior}}))
+        identity = {"root": str(self.plugin), "version": "2"}
+        with patch("setup_inventory.enabled_install", return_value=identity), patch.object(
+            setup_cli, "enabled_install", return_value=identity
+        ):
+            self.assertEqual(0, setup_cli.main(["reconcile", "--legacy-target", f"codex={target}"]))
+        record, = setup_state.load(self.default)[1]["installations"].values()
+        item = record["items"]["codex-status"]
+        self.assertTrue(item["legacy"])
+        self.assertEqual(str(target), item["target"])
+
     def test_empty_custom_apply_does_not_block_another_profile(self):
         self.assertEqual(0, setup_cli.main(["apply", "--setup-root", str(self.custom)]))
         self.assertFalse(setup_cli.registry_path().exists())
