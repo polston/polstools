@@ -118,6 +118,9 @@ class DiscoveryTests(unittest.TestCase):
             (["check"], {"POLSTOOLS_STATE_DIR": bad}),
             (["check", "--setup-root", bad], {}),
             (["apply", "--hook"], {"RETRO_HOME": bad}),
+            ([], {"RETRO_HOME": bad}),
+            (["--harness=codex"], {"HOME": bad, "USERPROFILE": bad, "CODEX_HOME": external,
+                                   "RETRO_HOME": ""}),
             (["apply", "--hook", f"--store={bad}"], {}),
             (["apply", "--legacy-target", f"claude={bad}"], {}),
             (["apply", "--harness", "codex", "--hook"], {"CODEX_HOME": bad, "RETRO_HOME": external}),
@@ -129,6 +132,58 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertEqual(2, run(options, **overrides).returncode)
                 self.assertFalse(marker.exists())
                 self.assertFalse(self.unsafe.parent.exists())
+
+    def test_linked_host_files_rejected_before_probe(self):
+        target = self.repo / "host-file"
+        target.touch()
+        marker = self.base / "calls"
+        candidate = self.base / "python"
+        candidate.write_bytes(b'#!/bin/sh\necho called >> "$MARKER"\necho 1\n')
+        candidate.chmod(0o700)
+        env = dict(os.environ, POLSTOOLS_STATE_DIR=str(self.setup), POLSTOOLS_PYTHON=str(candidate),
+                   HOME=str(self.base), USERPROFILE=str(self.base), CLAUDE_CONFIG_DIR="", CODEX_HOME="",
+                   RETRO_HOME=str(self.base / "retro"), MARKER=marker.as_posix())
+        for harness, path in (("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json"),
+                              ("codex", ".codex/config.toml"), ("antigravity", ".gemini/config/hooks.json")):
+            with self.subTest(harness=harness, path=path):
+                host_file = self.base / path
+                host_file.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    host_file.symlink_to(target)
+                except OSError as error:
+                    if getattr(error, "winerror", None) == 1314:
+                        self.skipTest("creating a file symlink requires Windows Developer Mode or privilege")
+                    raise
+                result = self.launcher(["apply", "--harness", harness], env)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(b"requires external state and target paths", result.stderr)
+                self.assertFalse(marker.exists())
+                host_file.unlink()
+
+    def test_setup_discovers_only_external_uv_python(self):
+        marker = self.base / "calls"
+        roots = ("APPDATA", "LOCALAPPDATA") if os.name == "nt" else ("HOME",)
+        executable = "python.exe" if os.name == "nt" else "bin/python3"
+        layout = Path("uv/python") if os.name == "nt" else Path(".local/share/uv/python")
+        env = dict(os.environ, APPDATA="", LOCALAPPDATA="", HOME=str(self.base),
+                   USERPROFILE=str(self.base), POLSTOOLS_PYTHON="", POLSTOOLS_STATE_DIR=str(self.setup),
+                   CLAUDE_CONFIG_DIR=str(self.base / "claude"), MARKER=marker.as_posix())
+        for key in roots:
+            for root, cwd, trusted in ((self.base / key, self.repo, True),
+                                       (self.repo, self.base / key, False),
+                                       (self.base / key, self.base / key, False)):
+                with self.subTest(key=key, root=root, cwd=cwd):
+                    candidate = root / layout / "cpython-3.12" / executable
+                    candidate.parent.mkdir(parents=True, exist_ok=True)
+                    candidate.write_bytes(b'#!/bin/sh\necho "$1 $2 $3 $4" >> "$MARKER"\necho 1\n')
+                    candidate.chmod(0o700)
+                    result = self.launcher(["check"], dict(env, **{key: str(root)}), cwd)
+                    if trusted:
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        self.assertEqual(["-I -S -B -c", "-I -S -B -B"], marker.read_text().splitlines())
+                        marker.unlink()
+                    else:
+                        self.assertFalse(marker.exists())
 
     @unittest.skipUnless(os.name == "nt", "Windows Codex installation layout")
     def test_native_codex_fallback_after_unusable_path_candidates(self):
