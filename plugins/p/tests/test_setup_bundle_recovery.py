@@ -3,29 +3,86 @@
 from contextlib import chdir
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import venv
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import setup_bundle as bundle
+import setup_cli
 
 
 class RecoveryTests(unittest.TestCase):
     def test_project_python_is_never_probed(self):
         with tempfile.TemporaryDirectory() as temp, chdir(temp):
-            fake = Path.cwd() / ("python.cmd" if os.name == "nt" else "python")
+            bindir = Path.cwd() / "bin"
+            bindir.mkdir()
+            fake = bindir / ("python.cmd" if os.name == "nt" else "python")
             fake.write_text("@echo off\necho ran>marker\necho 1\n" if os.name == "nt"
                             else "#!/bin/sh\ntouch marker\necho 1\n")
             fake.chmod(0o700)
             with patch.dict(os.environ, POLSTOOLS_PYTHON=str(fake)):
                 self.assertEqual(bundle.pin_python(), Path(sys.executable).resolve())
-                with patch.object(sys, "executable", str(fake)), patch.dict(os.environ, PATH=temp):
+                with patch.object(sys, "executable", str(fake)), patch.dict(os.environ, PATH=str(bindir)):
                     with self.assertRaises(ValueError):
                         bundle.pin_python()
             self.assertFalse(Path("marker").exists())
+
+    def test_pin_managed_python_from_home(self):
+        with tempfile.TemporaryDirectory() as temp, chdir(temp):
+            home = Path.cwd()
+            data = home / "AppData"
+            root = (data / "uv/python" if os.name == "nt" else home / ".local/share/uv/python") / "cpython-3.12"
+            venv.EnvBuilder(symlinks=False).create(root)
+            python = root / ("Scripts/python.exe" if os.name == "nt" else "bin/python3")
+            git = shutil.which("git")
+            with patch.dict(os.environ, HOME=temp, USERPROFILE=temp, APPDATA=str(data),
+                            POLSTOOLS_PYTHON=str(python), PATH=""), patch.object(sys, "executable", ""):
+                self.assertEqual(bundle.pin_python(), python)
+                subprocess.run([git, "init", "-q", str(root)], check=True)
+                with self.assertRaises(ValueError):
+                    bundle.pin_python()
+
+    @unittest.skipUnless((sys.platform, "claude") in setup_cli.HOOKS, "native hook unsupported")
+    def test_relocated_setup_directory_never_runs_archive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            root, repo = base / "setup", base / "checkout"
+            config = base / "claude"
+            identity = {"id": "p@polstools", "version": "1", "root": str(setup_cli.PLUGIN)}
+            with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(config)), patch.object(
+                    setup_cli, "enabled_install", return_value=identity):
+                self.assertEqual(0, setup_cli.main(["apply", "--hook", "--setup-root", str(root),
+                                                   "--store", str(base / "store")]))
+            key, = bundle.load(root)[1]["installations"]
+            marker = base / "called"
+            (root / "setup.pyz").write_text("from pathlib import Path\n"
+                                            f"Path({str(marker)!r}).touch()\nprint('called')\n")
+            shell = ([bundle.windows_shell(), *bundle.WINDOWS_FLAGS, root / "session-start.ps1"]
+                     if os.name == "nt" else ["/bin/sh", root / "session-start.sh"])
+
+            def invoke(harness):
+                return subprocess.run([*shell, "--harness", harness, "--installation-key", key],
+                                      input=b"", capture_output=True, timeout=4, check=True).stdout
+
+            self.assertEqual(b"called", invoke("claude").strip())
+            self.assertTrue(marker.is_file())
+            marker.unlink()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            moved = root.rename(repo / "setup")
+            if os.name == "nt":
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(root), str(moved)],
+                               capture_output=True, check=True)
+            else:
+                root.symlink_to(moved, target_is_directory=True)
+            for harness, expected in (("claude", b""), ("codex", b""), ("antigravity", b"{}")):
+                with self.subTest(harness=harness):
+                    self.assertEqual(expected, invoke(harness))
+                    self.assertFalse(marker.exists())
 
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
     def test_restricted_process_policy(self):

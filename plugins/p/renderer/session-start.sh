@@ -2,7 +2,24 @@
 neutral=''
 if [ "${1-}" = --harness ] && [ "${2-}" = antigravity ]; then neutral='{}'; fi
 dir=${0%/*}
-if [ "$#" -eq 4 ] && [ "$1" = --harness ] && [ "$3" = --installation-key ] && [ -r "$dir/python.pin" ]; then
+external_bundle() {
+  [ ! -L "$dir/setup.pyz" ] && [ -f "$dir/setup.pyz" ] || return 1
+  # Registration uses an absolute, canonical setup directory.
+  physical=$(CDPATH='' cd -P -- "$dir" && pwd -P) || return 1
+  [ "$physical" = "$dir" ] || return 1
+  while :; do
+    case $physical in */.[gG][iI][tT]) return 1 ;; esac
+    [ ! -e "$physical/.git" ] && [ ! -L "$physical/.git" ] || return 1
+    if [ -f "$physical/HEAD" ] && { [ -d "$physical/objects" ] || [ -f "$physical/commondir" ]; }; then
+      return 1
+    fi
+    [ "$physical" != / ] || return 0
+    physical=${physical%/*}
+    physical=${physical:-/}
+  done
+}
+if [ "$#" -eq 4 ] && [ "$1" = --harness ] && [ "$3" = --installation-key ] &&
+   external_bundle 2>/dev/null && [ -r "$dir/python.pin" ]; then
   pin=''
   IFS= read -r pin < "$dir/python.pin" || :
   if [ "$pin" != '__POLSTOOLS_PIN__' ]; then printf '%s' "$neutral"; exit 0; fi

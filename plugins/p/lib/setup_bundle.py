@@ -23,19 +23,47 @@ MODULES = ("external_state", "setup_state", "setup_edits", "setup_inventory",
 WINDOWS_FLAGS = ("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File")
 
 
+def python_installations():
+    def versions(base, pattern):
+        if base and Path(base).is_absolute() and ".." not in Path(base).parts:
+            yield from Path(base).glob(pattern)
+
+    if os.name == "nt":
+        import ctypes
+        for name in ("APPDATA", "LOCALAPPDATA"):
+            yield from versions(os.environ.get(name), "uv/python/*")
+        yield from versions(os.environ.get("LOCALAPPDATA"), "Programs/Python/Python3*")
+        for folder_id, pattern in ((28, "Programs/Python/Python3*"), (38, "Python3*")):
+            folder = ctypes.create_unicode_buffer(32768)
+            if not ctypes.windll.shell32.SHGetFolderPathW(None, folder_id, None, 0, folder):
+                yield from versions(folder.value, pattern)
+        yield from versions("C:/hostedtoolcache/windows/Python", "3.*/x64")
+    else:
+        yield from versions(Path.home(), ".local/share/uv/python/*")
+        yield from versions(Path.home(), ".pyenv/versions/3.*")
+        for arch in ("x64", "arm64"):
+            yield from versions("/opt/hostedtoolcache/Python", f"3.*/{arch}")
+        yield from versions("/Library/Frameworks/Python.framework/Versions", "3.*")
+        yield from map(Path, ("/opt/homebrew", "/usr/local", "/usr", "/bin"))
+
+
 def pin_python():
     cwd = Path.cwd().resolve()
-    candidates = [sys.executable, os.environ.get("POLSTOOLS_PYTHON")]
+    roots = tuple(python_installations())
+    candidates = [(sys.executable, False), (os.environ.get("POLSTOOLS_PYTHON"), False)]
     names = ("python.exe", "python3.exe") if os.name == "nt" else ("python3", "python")
     for entry in os.get_exec_path():
         if entry and Path(entry).is_absolute():
-            candidates.extend(Path(entry) / name for name in names)
-    for candidate in candidates:
+            candidates.extend((Path(entry) / name, True) for name in names)
+    for candidate, require_installation in candidates:
         if not candidate or not Path(candidate).is_absolute():
             continue
         try:
+            if not Path(candidate).is_file():
+                continue
             pin = external_path(candidate)
-            if pin.is_relative_to(cwd) or not pin.is_file():
+            if (require_installation or pin.is_relative_to(cwd)) and not any(
+                    pin.is_relative_to(root) for root in roots):
                 continue
             result = subprocess.run([pin, "-I", "-S", "-B", "-c",
                                      "import sys; print(int(sys.version_info >= (3,12)))"],

@@ -165,16 +165,48 @@ setup_python() {
   candidate=$(/usr/bin/realpath -e -- "$candidate") || return 0
   if [ -n "$trusted_root" ]; then
     # Follow interpreter links only within the selected installation.
+    case /$trusted_root/ in */../*) return 0 ;; esac
     case $candidate in "$trusted_root"/*) ;; *) return 0 ;; esac
+  else
+    dir=${candidate%/*}
+    while :; do
+      [ ! "${dir:-/}" -ef . ] || return 0
+      [ -n "$dir" ] || break
+      dir=${dir%/*}
+    done
   fi
-  dir=${candidate%/*}
-  while [ -n "$dir" ]; do
-    [ ! "$dir" -ef . ] || return 0
-    dir=${dir%/*}
-  done
   external_location "$candidate" || return 0
   if [ "$("$candidate" -I -S -B -c 'import sys; print(int(sys.version_info >= (3,12)))' 2>/dev/null)" = 1 ]; then
     exec "$candidate" -I -S -B "$@"
+  fi
+}
+
+setup_installations() {
+  override=$1
+  shift
+  if [ -x /usr/bin/cygpath ]; then
+    local_apps=$(/usr/bin/cygpath -u -F 28)
+    programs=$(/usr/bin/cygpath -u -F 38)
+    for data in "${APPDATA:-}" "${LOCALAPPDATA:-}"; do
+      [ -n "$data" ] || continue
+      data=$(/usr/bin/cygpath -u "$data") || continue
+      for prefix in "$data"/uv/python/*; do
+        setup_python "${override:-$prefix/python.exe}" "$prefix" "$@"
+      done
+    done
+    local_data=$(/usr/bin/cygpath -u "${LOCALAPPDATA:-$local_apps}")
+    for prefix in "$local_data"/Programs/Python/Python3* "$local_apps"/Programs/Python/Python3* "$programs"/Python3* \
+                  /c/hostedtoolcache/windows/Python/3.*/x64; do
+      setup_python "${override:-$prefix/python.exe}" "$prefix" "$@"
+    done
+  else
+    for prefix in "${HOME:?}"/.local/share/uv/python/* \
+                  /opt/hostedtoolcache/Python/3.*/x64 /opt/hostedtoolcache/Python/3.*/arm64 \
+                  /Library/Frameworks/Python.framework/Versions/3.* \
+                  "${HOME:?}"/.pyenv/versions/3.* /opt/homebrew /usr/local /usr; do
+      setup_python "${override:-$prefix/bin/python3}" "$prefix" "$@"
+    done
+    setup_python "${override:-/bin/python3}" /bin "$@"
   fi
 }
 
@@ -186,30 +218,11 @@ for argument in "$@"; do
         echo "p-setup requires external state and target paths" >&2
         exit 2
       }
-      setup_python "${POLSTOOLS_PYTHON:-}" '' "$@"
-      if [ -x /usr/bin/cygpath ]; then
-        local_apps=$(/usr/bin/cygpath -u -F 28)
-        programs=$(/usr/bin/cygpath -u -F 38)
-        for data in "${APPDATA:-}" "${LOCALAPPDATA:-}"; do
-          [ -n "$data" ] || continue
-          data=$(/usr/bin/cygpath -u "$data") || continue
-          for prefix in "$data"/uv/python/*; do
-            setup_python "$prefix/python.exe" "$prefix" "$@"
-          done
-        done
-        for prefix in "$local_apps"/Programs/Python/Python3* "$programs"/Python3* \
-                      /c/hostedtoolcache/windows/Python/3.*/x64; do
-          setup_python "$prefix/python.exe" "$prefix" "$@"
-        done
-      else
-        for prefix in "${HOME:?}"/.local/share/uv/python/* \
-                      /opt/hostedtoolcache/Python/3.*/x64 /opt/hostedtoolcache/Python/3.*/arm64 \
-                      /Library/Frameworks/Python.framework/Versions/3.* \
-                      "${HOME:?}"/.pyenv/versions/3.* /opt/homebrew /usr/local /usr; do
-          setup_python "$prefix/bin/python3" "$prefix" "$@"
-        done
-        setup_python /bin/python3 /bin "$@"
+      if [ -n "${POLSTOOLS_PYTHON:-}" ]; then
+        setup_python "$POLSTOOLS_PYTHON" '' "$@"
+        setup_installations "$POLSTOOLS_PYTHON" "$@"
       fi
+      setup_installations '' "$@"
       echo "p-setup requires an absolute external Python 3.12 or newer" >&2
       exit 2 ;;
   esac
