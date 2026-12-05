@@ -14,12 +14,12 @@ import subprocess
 import sys
 import uuid
 
-from external_state import external_path
+from external_state import UnsafePath, external_path, fixed_external
 import setup_bundle
 from setup_edits import digest, restore_edit
 from setup_inventory import config_root, document, enabled_install, recorded_install
 import setup_journal
-from setup_runtime import registered_roots, registry_lock, registry_path, setup_directory, update_registry
+from setup_runtime import registered_roots, registry_lock, registry_path, setup_directory, teardown_owned, update_registry
 from setup_state import dispatch_records, load, read_bytes, save, setup_lock, setup_root as default_setup_root, windows_local_appdata
 from workflow_badge import workflow_root
 
@@ -64,6 +64,11 @@ def registration_issues(root, journal):
     for harness, config in sorted(roots):
         path = config / ("settings.json" if harness == "claude" else "hooks.json")
         if not path.exists():
+            continue
+        try:
+            fixed_external(path)
+        except UnsafePath:
+            # Owned paths are checked against their journal record in diagnostics.
             continue
         try:
             settings = document(path)
@@ -145,8 +150,12 @@ def diagnostics(root, journal):
         except (OSError, TypeError, ValueError) as error:
             issues.append(("recovery files or interpreter pin could not be verified", str(error)))
     for key, record in journal["installations"].items():
-        stage = "enabled installation could not be verified"
+        stage = "recorded workflow store is unsafe"
         try:
+            if "store" in record:
+                fixed_external(record["store"])
+            stage = "enabled installation could not be verified"
+            validate_profile(record["harness"], Path(record["config_root"]))
             if record.get("pending_selection") or record.get("teardown_requested"):
                 issues.append(("unfinished setup selection or teardown", key))
             identity = recorded_install(record)
@@ -248,17 +257,24 @@ def selected_store(override=None):
     return external_path(external_path(workflow_root()) / "workflow")
 
 
-def validate_destinations(args, root):
-    registry = registry_path()
-    for path in (registry, registry.with_suffix(".lock"), root / "setup.lock"):
-        if external_path(path) != path:
-            raise ValueError("setup destination moved")
-    config = external_path(config_root(args.harness))
+def validate_profile(harness, config):
+    fixed_external(config)
     files = {"claude": ("settings.json",), "codex": ("hooks.json", "config.toml"),
              "antigravity": ("hooks.json",)}
-    for filename in files[args.harness]:
+    for filename in files[harness]:
         external_path(config / filename)
-    if args.statusline and args.harness == "claude":
+
+
+def validate_destinations(args, root):
+    registry = registry_path()
+    for path in (registry, registry.with_suffix(".lock"), registry.with_name("legacy-imports.json"), root / "setup.lock"):
+        fixed_external(path)
+    config = config_root(args.harness) if args.harness else None
+    if config is not None:
+        validate_profile(args.harness, config)
+    for entry in args.scope or ():
+        validate_profile(entry["harness"], Path(entry["config_root"]))
+    if args.operation == "apply" and args.statusline and args.harness == "claude":
         ctl = statusline()
         settings = external_path(config / "settings.json")
         current = ctl.load_claude(settings).get("statusLine")
@@ -336,14 +352,31 @@ def import_legacy(root, identified=(), scope=None):
     return import_owned(root, ctl, dict(entry.split("=", 1) for entry in identified), scope=scope)
 
 
-def reconcile(root, scope, legacy_targets=()):
-    if scope == []:
-        return 0
+def validate_scope(scope):
     if scope is not None and (not isinstance(scope, list) or any(
-        not isinstance(entry, dict) or any(not isinstance(entry.get(field), str)
-            for field in ("harness", "config_root", "root", "version")) for entry in scope
+        not isinstance(entry, dict) or entry.get("harness") not in HARNESSES
+        or any(not isinstance(entry.get(field), str) for field in ("config_root", "root", "version"))
+        for entry in scope
     )):
         raise ValueError("invalid verified update scope")
+
+
+def reconcile(root, scope, legacy_targets=()):
+    validate_scope(scope)
+    if scope == []:
+        return 0
+    profiles = None if scope is None else {(entry["harness"], Path(entry["config_root"])) for entry in scope}
+    # Legacy migration can install assets and publish dispatch before the
+    # ordinary reconcile loop. Check existing registrations first.
+    for key, record in load(root)[1]["installations"].items():
+        if profiles is not None and (record["harness"], Path(record["config_root"])) not in profiles:
+            continue
+        if "store" in record:
+            try:
+                fixed_external(record["store"])
+            except (OSError, TypeError, ValueError) as error:
+                print(f"{key}: recorded workflow store is unsafe: {error}", file=sys.stderr)
+                return 1
     try:
         result = import_legacy(root, legacy_targets, scope=scope)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
@@ -361,13 +394,16 @@ def reconcile(root, scope, legacy_targets=()):
                                 and Path(entry["config_root"]) == Path(record["config_root"])]
                     if not eligible:
                         continue
+                config = Path(record["config_root"])
+                validate_profile(record["harness"], config)
+                for item in record["items"].values():
+                    setup_journal.canonical_target(item)
                 if record.get("teardown_requested"):
                     issues = setup_journal.restore_all(root, raw, journal, key)
                     if issues:
                         raise ValueError("; ".join(issues))
                     raw, journal = load(root)
                     continue
-                config = Path(record["config_root"])
                 identity = enabled_install(record["harness"], config)
                 if scope is not None and not any(
                     entry["root"] == identity["root"] and entry["version"] == identity["version"]
@@ -399,7 +435,7 @@ def reconcile(root, scope, legacy_targets=()):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("operation", nargs="?", choices=("check", "apply", "teardown", "reconcile"))
-    parser.add_argument("--harness", choices=HARNESSES, default="claude")
+    parser.add_argument("--harness", choices=HARNESSES)
     parser.add_argument("--hook", action="store_true")
     parser.add_argument("--statusline", action="store_true")
     parser.add_argument("--terminal", choices=("store", "preview", "unpackaged"))
@@ -408,8 +444,11 @@ def main(argv=None):
     parser.add_argument("--setup-root", help="external setup directory for this invocation")
     parser.add_argument("--legacy-target", action="append", default=[], metavar="NAME=PATH",
                         help="identify the original settings file for an ambiguous v1 rollback")
-    parser.add_argument("--scope", help=argparse.SUPPRESS)
+    parser.add_argument("--scope", type=json.loads, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    validate_scope(args.scope)
+    if args.harness is None and args.operation in (None, "apply"):
+        args.harness = "claude"
     root = setup_root(args.setup_root)
     if not args.operation:
         if not sys.stdin.isatty():
@@ -435,6 +474,7 @@ def main(argv=None):
             else:
                 raise ValueError("unknown setup selection")
         return main(options)
+    config, store = validate_destinations(args, root)
     if args.operation == "check":
         _, journal = load(root)
         issues = diagnostics(root, journal)
@@ -456,7 +496,6 @@ def main(argv=None):
         for message, detail in issues:
             print(f"{message}: {detail}")
         return int(bool(issues))
-    config, store = validate_destinations(args, root)
     with registry_lock():
         custom = root != default_setup_root()
         try:
@@ -475,12 +514,11 @@ def main(argv=None):
 
 def mutate(args, root):
     if args.operation == "reconcile":
-        return reconcile(root, json.loads(args.scope) if args.scope is not None else None, args.legacy_target)
-    if not (root / "ownership.json").exists():
+        return reconcile(root, args.scope, args.legacy_target)
+    if not root.exists():
         return 0
     with setup_lock(root):
-        raw, journal = load(root)
-        issues = setup_journal.restore_all(root, raw, journal, args.installation_key)
+        issues = teardown_owned(root, args.installation_key)
         for issue in issues:
             print(issue)
         return int(bool(issues))

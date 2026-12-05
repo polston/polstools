@@ -5,6 +5,7 @@ from pathlib import Path
 
 from external_state import external_path
 from setup_edits import digest, encoded, json_object, render, text_of
+from setup_runtime import legacy_receipts
 from setup_state import load, read_bytes, save, setup_lock
 
 
@@ -50,13 +51,21 @@ def import_owned(root, ctl, identified=None, scope=None):
     with setup_lock(root):
         retain_legacy(root, backup, original)
         raw, journal = load(root)
-        imported = journal.setdefault("legacy_imports", {}).setdefault(digest(original), {})
+        signature = digest(original)
+        shared = legacy_receipts(journal.get("legacy_imports", {})).get(signature, {})
+        imported = journal.setdefault("legacy_imports", {}).setdefault(signature, {})
         for harness, kind in (("claude", "claude-status"), ("codex", "codex-status"),
                               ("ccstatusline", "cc-widget")):
             legacy_default = rollback["schema"] == 1 and harness in ("claude", "codex")
             if not rollback.get("managed", {}).get(harness, legacy_default):
                 continue
             h = "claude" if harness == "ccstatusline" else harness
+            if scope is not None and not any(entry["harness"] == h for entry in scope):
+                continue
+            if harness in shared:
+                if harness in historical and shared[harness]["target"] != historical[harness]:
+                    raise ValueError("legacy target contradicts its durable import")
+                continue
             config_file = historical.get(h) or targets[h]
             config = external_path(Path(config_file).parent)
             if scope is not None and not any(
@@ -69,10 +78,6 @@ def import_owned(root, ctl, identified=None, scope=None):
             if owner is None:
                 owner = default_setup_root() if scope is not None else root
             if owner != root:
-                continue
-            if harness in imported:
-                if harness in historical and imported[harness]["target"] != historical[harness]:
-                    raise ValueError("legacy target contradicts its durable import")
                 continue
             if not bound or not Path(bound).is_absolute():
                 unresolved.append(harness)
@@ -152,6 +157,7 @@ def import_owned(root, ctl, identified=None, scope=None):
             raw = save(root, raw, journal)
             if load(root)[0] != raw:
                 raise ValueError("legacy import could not be verified")
+            legacy_receipts({signature: {harness: imported[harness]}})
     if unresolved:
         print("Unresolved legacy ownership:", ", ".join(unresolved))
     return int(bool(unresolved))

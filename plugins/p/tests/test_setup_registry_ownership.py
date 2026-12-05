@@ -1,10 +1,13 @@
 """Registry ownership across setup, update, and archived recovery entry points."""
 import json
+from contextlib import redirect_stdout
+import io
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -79,15 +82,17 @@ class RegistryOwnershipTests(unittest.TestCase):
             self.assertEqual(0, update.run_update(update.parse_args([]), store, "fixture", "main"))
         self.assertFalse(expired.exists())
 
-    def rollback(self):
+    def rollback(self, schema=2):
         ctl = setup_cli.statusline()
         target = ctl.paths()
         desired = ctl.desired_claude(target["renderer"])
         settings = json.loads(self.settings.read_bytes())
         settings["statusLine"] = desired
         self.settings.write_text(json.dumps(settings))
-        rollback = {"schema": 2, "managed": {"claude": True}, "targets": {"claude": str(self.settings)},
+        rollback = {"schema": schema, "managed": {"claude": True, "codex": False},
                     "previous": {"claude": {"present": False}}, "applied": {"claude": desired}}
+        if schema == 2:
+            rollback["targets"] = {"claude": str(self.settings)}
         target["rollback"].parent.mkdir(parents=True)
         target["rollback"].write_text(json.dumps(rollback))
 
@@ -131,6 +136,91 @@ class RegistryOwnershipTests(unittest.TestCase):
         records = setup_state.load(self.custom)[1]["installations"]
         self.assertEqual(1, len(records))
         self.assertTrue(next(iter(records.values()))["items"]["claude-status"]["legacy"])
+
+    def standalone_teardown(self):
+        return subprocess.run([sys.executable, "-I", "-S", "-B", self.custom / "setup.pyz", "teardown"],
+                              cwd=self.base, capture_output=True)
+
+    def check_removed_import_root(self, standalone):
+        self.rollback(schema=1)
+        self.assertEqual(0, setup_cli.main(["apply", "--setup-root", str(self.custom),
+                                            "--legacy-target", f"claude={self.settings}"]))
+        journal = setup_state.load(self.custom)[1]
+        self.assertTrue(journal["installations"])
+        receipts = setup_cli.registry_path().with_name("legacy-imports.json")
+        self.assertEqual(journal["legacy_imports"], json.loads(receipts.read_bytes()))
+        if standalone:
+            result = self.standalone_teardown()
+            self.assertEqual(0, result.returncode, result.stderr)
+        else:
+            self.assertEqual(0, setup_cli.main(["teardown", "--setup-root", str(self.custom)]))
+        self.assertNotIn(self.custom, setup_cli.registered_roots()[1])
+        shutil.rmtree(self.custom)
+        self.update()
+        self.assertFalse(setup_state.load(self.default)[1]["installations"])
+        self.assertNotIn("statusLine", json.loads(self.settings.read_bytes()))
+
+    def test_import_receipt_survives_custom_root_removal(self):
+        self.check_removed_import_root(False)
+
+    def test_import_receipt_survives_standalone_teardown(self):
+        self.check_removed_import_root(True)
+
+    def test_missing_ownership_preserves_dispatch_and_registration(self):
+        self.apply(self.custom)
+        (self.custom / "ownership.json").unlink()
+        dispatch = self.custom / "dispatch.json"
+        host = self.settings.read_bytes()
+        registry = setup_cli.registry_path().read_bytes()
+        for data in (dispatch.read_bytes(), b"broken", b'{"installations":[]}'):
+            dispatch.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "missing ownership.json"):
+                setup_cli.main(["teardown", "--setup-root", str(self.custom)])
+            result = self.standalone_teardown()
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn(b"missing ownership.json", result.stderr)
+            self.assertEqual(registry, setup_cli.registry_path().read_bytes())
+            self.assertEqual(host, self.settings.read_bytes())
+            self.assertEqual(data, dispatch.read_bytes())
+
+    def test_recorded_store_becoming_checkout_blocks_check_and_publication(self):
+        store = self.base / "workflow"
+        self.assertEqual(0, setup_cli.main(["apply", "--hook", "--store", str(store)]))
+        subprocess.run(["git", "init", "-q", str(store)], check=True)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(1, setup_cli.main(["check"]))
+        self.assertIn("recorded workflow store is unsafe", output.getvalue())
+        with patch.object(setup_cli.setup_bundle, "install") as install, patch.object(setup_cli, "save") as save:
+            self.assertEqual(1, setup_cli.main(["reconcile"]))
+            install.assert_not_called()
+            save.assert_not_called()
+
+    def test_codex_scoped_update_and_keyed_teardown_ignore_unowned_claude(self):
+        codex = self.base / "codex"
+        codex.mkdir()
+        identity = {"root": str(self.plugin), "version": "2"}
+        checkout = self.base / "dotfiles"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        linked = self.base / ".claude"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", linked, checkout], check=True, capture_output=True)
+        else:
+            linked.symlink_to(checkout, target_is_directory=True)
+        (checkout / "settings.json").write_text("{}")
+        update = load_update()
+        def run_setup(argv, **kwargs):
+            args = argv[argv.index("reconcile"):]
+            return subprocess.CompletedProcess(argv, setup_cli.main(args))
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(linked)), patch.object(
+            setup_cli, "enabled_install", return_value=identity
+        ), patch.object(update, "RUN", side_effect=run_setup):
+            self.assertEqual(0, setup_cli.main(["apply", "--hook", "--harness", "codex"]))
+            key, = setup_state.load(self.default)[1]["installations"]
+            passed = [(SimpleNamespace(setup_harness="codex"), None, None, [SimpleNamespace(**identity)])]
+            self.assertFalse(update.scoped_reconcile(SimpleNamespace(plugin_dir=setup_cli.PLUGIN), passed))
+            self.assertEqual(0, setup_cli.main(["teardown", "--installation-key", key]))
+            self.assertFalse(setup_state.load(self.default)[1]["installations"])
 
     def test_update_assigns_unowned_legacy_target_to_default(self):
         with patch.dict(os.environ, self.sibling()):

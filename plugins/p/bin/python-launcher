@@ -101,13 +101,16 @@ external_location() {
 setup_destinations() (
   root=${POLSTOOLS_STATE_DIR:-}
   store=
-  harness=claude
+  harness=
+  scope=
+  operation=apply
   check_workflow=true
   while [ "$#" -gt 0 ]; do
     arg=$1
     shift
     case $arg in
-      check|teardown) check_workflow=false ;;
+      check|teardown) operation=$arg; check_workflow=false ;;
+      reconcile|apply) operation=$arg ;;
       --setup-root|--store|--legacy-target|--harness|--scope|--installation-key|--terminal)
         [ "$#" -gt 0 ] || return 1
         arg=$arg=$1
@@ -115,6 +118,7 @@ setup_destinations() (
     esac
     case $arg in
       --harness=*) harness=${arg#*=} ;;
+      --scope=*) scope=${arg#*=} ;;
       --setup-root=*) root=${arg#*=}
                       [ -n "$root" ] || return 1 ;;
       --store=*) store=${arg#*=}
@@ -135,7 +139,7 @@ setup_destinations() (
     base=${XDG_STATE_HOME:-${HOME:?}/.local/state}
   fi
   registry=$base/polstools
-  for location in "$registry" "$registry/known-setup-roots.json" "$registry/known-setup-roots.lock"; do
+  for location in "$registry" "$registry/known-setup-roots.json" "$registry/known-setup-roots.lock" "$registry/legacy-imports.json"; do
     external_location "$location" || return 1
   done
   root=${root:-$registry/setup}
@@ -145,15 +149,36 @@ setup_destinations() (
     profile=$("$system_cygpath" -u "${USERPROFILE:-$("$system_cygpath" -F 40)}") || return 1
   fi
   [ -n "$profile" ] || return 1
-  case $harness in
-    claude) config=${CLAUDE_CONFIG_DIR:-$profile/.claude}; host_files=settings.json ;;
-    codex) config=${CODEX_HOME:-$profile/.codex}; host_files='hooks.json config.toml' ;;
-    antigravity) config=$profile/.gemini/config; host_files=hooks.json ;;
-    *) return 1 ;;
-  esac
-  external_location "$config" || return 1
-  for file in $host_files; do
-    external_location "$config/$file" || return 1
+  if [ "$operation" = apply ]; then harness=${harness:-claude}; fi
+  case $harness in ''|claude|codex|antigravity) ;; *) return 1 ;; esac
+  scoped=
+  if [ -n "$scope" ]; then
+    # p-update supplies a JSON array. Consume complete string tokens so a
+    # path or version containing a harness name cannot select a profile.
+    system_utility awk || return 1
+    scoped=$(printf '%s\n' "$scope" | "$utility" '
+      { input = input " " $0 }
+      END {
+        while (match(input, /"([^"\\]|\\.)*"/)) {
+          token = substr(input, RSTART, RLENGTH)
+          input = substr(input, RSTART + RLENGTH)
+          if (token == "\"harness\"" && sub(/^[[:space:]]*:[[:space:]]*/, "", input)) {
+            if (!match(input, /^"(claude|codex|antigravity)"/)) exit 1
+            print substr(input, 2, RLENGTH - 2)
+          }
+        }
+      }') || return 1
+  fi
+  for selected in $harness $scoped; do
+    case $selected in
+      claude) config=${CLAUDE_CONFIG_DIR:-$profile/.claude}; host_files=settings.json ;;
+      codex) config=${CODEX_HOME:-$profile/.codex}; host_files='hooks.json config.toml' ;;
+      antigravity) config=$profile/.gemini/config; host_files=hooks.json ;;
+    esac
+    external_location "$config" || return 1
+    for file in $host_files; do
+      external_location "$config/$file" || return 1
+    done
   done
   if "$check_workflow" && [ -z "$store" ]; then
     if [ -n "${RETRO_HOME:-}" ]; then

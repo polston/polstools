@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import stat
 import sys
 
 from external_state import UnsafePath, external_path, fixed_external
@@ -68,6 +69,58 @@ def registry_lock():
     return file_lock(registry_path().with_suffix(".lock"), 15)
 
 
+def legacy_receipts(local):
+    """Merge durable journal receipts while the caller holds the registry lock."""
+    from setup_state import read_bytes, replace
+    path = fixed_external(registry_path().with_name("legacy-imports.json"))
+    raw = read_bytes(path)
+    shared = strict_json(raw) if raw is not None else {}
+    if not isinstance(shared, dict) or any(not isinstance(receipts, dict) for receipts in shared.values()):
+        raise ValueError("invalid legacy import registry")
+    changed = False
+    for signature, receipts in local.items():
+        for harness, receipt in receipts.items():
+            known = shared.setdefault(signature, {})
+            if harness in known and known[harness] != receipt:
+                raise ValueError("conflicting legacy import receipts")
+            if harness not in known:
+                known[harness] = receipt
+                changed = True
+    if changed:
+        replace(path, raw, json.dumps(shared, sort_keys=True).encode())
+    return shared
+
+
+def verify_empty_dispatch(root):
+    try:
+        path = fixed_external(root / "dispatch.json")
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError("dispatch.json must be a regular file")
+        mirror = document(path)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError("restore missing ownership.json to verify dispatch.json") from error
+    if mirror != {"installations": {}}:
+        raise ValueError("restore missing ownership.json before teardown of dispatch.json")
+
+
+def teardown_owned(root, selection):
+    from setup_journal import restore_all
+    from setup_state import load
+    raw, journal = load(root)
+    if raw is None:
+        verify_empty_dispatch(root)
+        return []
+    if journal.get("legacy_imports"):
+        legacy_receipts(journal["legacy_imports"])
+    for key, record in journal["installations"].items():
+        if selection is None or key == selection:
+            fixed_external(record["config_root"])
+            # restore_all revalidates each owned target before restoring it.
+    return restore_all(root, raw, journal, selection)
+
+
 def registered_roots():
     from setup_state import read_bytes
     path = registry_path()
@@ -93,6 +146,8 @@ def update_registry(root, include):
             raise ValueError("setup directory moved")
         roots.add(setup_directory(root))
     else:
+        if root in roots and not (root / "ownership.json").exists():
+            verify_empty_dispatch(root)
         roots.discard(root)
     data = json.dumps(sorted(map(str, roots))).encode() if roots else None
     replace(registry_path(), raw, data)
@@ -108,13 +163,11 @@ def entry():
         from setup_journal import restore_all
         return 0
     if args[:1] == ["teardown"]:
-        from setup_journal import restore_all
         from setup_state import load, setup_lock
         if len(args) > 2:
             return 2
         with registry_lock(), setup_lock(root):
-            raw, journal = load(root)
-            errors = restore_all(root, raw, journal, args[1] if len(args) == 2 else None)
+            errors = teardown_owned(root, args[1] if len(args) == 2 else None)
             if not errors and not load(root)[1]["installations"]:
                 update_registry(root, False)
         for issue in errors:
