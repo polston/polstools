@@ -312,9 +312,9 @@ def private_cache_dir(create=False):
     repair, no cache I/O. Same lstat rule as skill_activation._private_dir, but
     that helper tightens a looser mode where a shared cache must refuse it.
     """
-    directory = cache_dir()
     try:
         from external_state import external_path
+        directory = cache_dir()
         if directory.is_symlink():
             return None
         directory = external_path(directory)
