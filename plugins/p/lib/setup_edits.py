@@ -4,7 +4,7 @@ import base64
 import difflib
 import hashlib
 import json
-from pathlib import Path
+import re
 
 from status_widget import set_profile_widget, restore_profile_widgets
 from codex_status import read_codex_status, restore_codex_status, set_codex_status
@@ -39,14 +39,79 @@ def render(obj):
     return json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
 
 
-def hook_list(doc, create=False):
-    hooks = doc.setdefault("hooks", {}) if create else doc.get("hooks", {})
-    if not isinstance(hooks, dict):
-        raise ValueError("invalid hooks section")
-    events = hooks.setdefault("SessionStart", []) if create else hooks.get("SessionStart", [])
+_space = re.compile(r"[ \t\r\n]*")
+_decoder = json.JSONDecoder()
+
+
+def members(text, opening):
+    """Yield key/index, member start, value start and end in a validated container."""
+    obj = text[opening] == "{"
+    pos = _space.match(text, opening + 1).end()
+    index = 0
+    while text[pos] not in "}]":
+        start = pos
+        if obj:
+            key, end = _decoder.raw_decode(text, pos)
+            colon = _space.match(text, end).end()
+            pos = _space.match(text, colon + 1).end()
+        else:
+            key = index
+        _, end = _decoder.raw_decode(text, pos)
+        yield key, start, pos, end
+        pos = _space.match(text, end).end()
+        if text[pos] == ",":
+            pos = _space.match(text, pos + 1).end()
+        index += 1
+
+
+def splice(text, path, action, value=None):
+    """Edit a single member. All offsets refer to the original source text."""
+    text = text or "{}\n"
+    opening = _space.match(text).end()
+    for step in path[:-1]:
+        opening = next(pos for key, _, pos, _ in members(text, opening) if key == step)
+    entries = list(members(text, opening))
+    key = path[-1]
+    index = next((i for i, entry in enumerate(entries) if entry[0] == key), len(entries))
+    if action == "remove":
+        _, start, _, end = entries[index]
+        if index:
+            start = text.index(",", entries[index - 1][3], start)
+        elif len(entries) > 1:
+            start = opening + 1
+            end = text.index(",", end, entries[1][1]) + 1
+        return text[:start] + text[end:]
+    content = json.dumps(value, ensure_ascii=True)
+    if action == "replace":
+        _, _, start, end = entries[index]
+        return text[:start] + content + text[end:]
+    if isinstance(key, str):
+        content = json.dumps(key) + ": " + content
+    if not entries:
+        pos = opening + 1
+    else:
+        # Mirror the whitespace preceding the adjacent member.
+        neighbor = min(index, len(entries) - 1)
+        boundary = opening if not neighbor else text.index(",", entries[neighbor - 1][3])
+        separator = "," + text[boundary + 1:entries[neighbor][1]]
+        if index == len(entries):
+            pos = entries[-1][3]
+            content = separator + content
+        else:
+            pos = entries[index][1]
+            content += separator
+    return text[:pos] + content + text[pos:]
+
+
+def hook_path(doc, kind):
+    group = "hooks" if kind == "session-hook" else "polstools-session-start"
+    section = doc.get(group, {})
+    if not isinstance(section, dict):
+        raise ValueError("invalid hook group")
+    events = section.get("SessionStart", [])
     if not isinstance(events, list):
         raise ValueError("invalid SessionStart hook list")
-    return events
+    return group, section, events
 
 
 def apply_edit(kind, data, desired):
@@ -59,29 +124,19 @@ def apply_edit(kind, data, desired):
         updated, prior = terminal_settings.apply(text)
         if not prior:
             return None
-    elif kind == "session-hook":
+    elif kind in ("session-hook", "antigravity-hook"):
         doc = json_object(text)
-        prior = {"hooks": "hooks" in doc, "event": "SessionStart" in doc.get("hooks", {})}
-        events = hook_list(doc, create=True)
+        group, section, events = hook_path(doc, kind)
         if desired in events:
             return None
-        events.append(desired)
-        updated = render(doc)
-    elif kind == "antigravity-hook":
-        doc = json_object(text)
-        group = "polstools-session-start"
-        prior = {"group": group in doc}
-        group_doc = doc.setdefault(group, {})
-        if not isinstance(group_doc, dict):
-            raise ValueError("invalid Antigravity hook group")
-        prior["event"] = "SessionStart" in group_doc
-        events = group_doc.setdefault("SessionStart", [])
-        if not isinstance(events, list):
-            raise ValueError("invalid Antigravity SessionStart hooks")
-        if desired in events:
-            return None
-        events.append(desired)
-        updated = render(doc)
+        prior = {"hooks" if kind == "session-hook" else "group": group in doc,
+                 "event": "SessionStart" in section}
+        if group not in doc:
+            updated = splice(text, [group], "insert", {"SessionStart": [desired]})
+        elif "SessionStart" not in section:
+            updated = splice(text, [group, "SessionStart"], "insert", [desired])
+        else:
+            updated = splice(text, [group, "SessionStart", len(events)], "insert", desired)
     elif kind == "cc-widget":
         doc = json_object(text)
         result, prior = set_profile_widget(doc, desired)
@@ -89,7 +144,8 @@ def apply_edit(kind, data, desired):
             return None
         if prior:
             raise ValueError("existing Claude widget needs its original ownership record")
-        updated = render(result)
+        line = next(i for i, row in enumerate(result["lines"]) if row != doc["lines"][i])
+        updated = splice(text, ["lines", line, len(doc["lines"][line])], "insert", desired)
     elif kind == "claude-status":
         doc = json_object(text)
         if "statusLine" in doc:
@@ -97,8 +153,7 @@ def apply_edit(kind, data, desired):
                 return None
             raise ValueError("existing Claude status provider requires its owned widget")
         prior = {"present": False}
-        doc["statusLine"] = desired
-        updated = render(doc)
+        updated = splice(text, ["statusLine"], "insert", desired)
     else:
         raise ValueError("unknown setup edit")
     after = encoded(updated, data)
@@ -137,45 +192,31 @@ def restore_edit(data, item):
         updated = restore_codex_status(text, prior)
     elif kind == "terminal":
         updated = terminal_settings.restore(text, prior)
-    elif kind == "session-hook":
+    elif kind in ("session-hook", "antigravity-hook"):
         doc = json_object(text)
-        events = hook_list(doc)
+        group, section, events = hook_path(doc, kind)
         if desired not in events:
-            # An additive hook may already be gone after native uninstall.
-            # A surviving reference to the same installation needs review.
-            key = desired["hooks"][0]["command"].rsplit(" --installation-key ", 1)
+            command = desired["hooks"][0] if kind == "session-hook" else desired
+            key = command["command"].rsplit(" --installation-key ", 1)
             if len(key) == 2 and key[1] not in text:
                 return data
-            raise ValueError("owned SessionStart registration changed")
         if events.count(desired) != 1:
             raise ValueError("owned SessionStart registration changed")
-        events.remove(desired)
-        if not events and not prior["event"]:
-            del doc["hooks"]["SessionStart"]
-        if not doc["hooks"] and not prior["hooks"]:
-            del doc["hooks"]
-        updated = render(doc)
-    elif kind == "antigravity-hook":
-        doc = json_object(text)
-        group = "polstools-session-start"
-        group_doc = doc.get(group, {})
-        events = group_doc.get("SessionStart", []) if isinstance(group_doc, dict) else None
-        key = desired["command"].rsplit(" --installation-key ", 1)
-        if isinstance(events, list) and desired not in events and len(key) == 2 and key[1] not in text:
-            return data
-        if not isinstance(events, list) or events.count(desired) != 1:
-            raise ValueError("owned Antigravity SessionStart hook changed")
-        events.remove(desired)
-        if not events and not prior["event"]:
-            del group_doc["SessionStart"]
-        if not group_doc and not prior["group"]:
-            del doc[group]
-        updated = render(doc)
+        path = [group, "SessionStart", events.index(desired)]
+        if len(events) == 1 and not prior["event"]:
+            path.pop()
+            if len(section) == 1 and not prior["hooks" if kind == "session-hook" else "group"]:
+                path.pop()
+        updated = splice(text, path, "remove")
     elif kind == "cc-widget":
-        doc = restore_profile_widgets(json_object(text), desired, prior)
-        if doc is None:
+        doc = json_object(text)
+        if restore_profile_widgets(doc, desired, prior) is None:
             raise ValueError("owned Claude widget changed")
-        updated = render(doc)
+        line = next(i for i, row in enumerate(doc["lines"]) if desired in row)
+        updated = splice(text, ["lines", line, doc["lines"][line].index(desired)], "remove")
+        for saved in sorted(prior, key=lambda entry: (entry["line"], entry["index"])):
+            updated = splice(updated, ["lines", saved["line"], max(0, saved["index"])],
+                             "insert", saved["widget"])
     elif kind == "claude-status":
         doc = json_object(text)
         if not prior.get("present") and "statusLine" not in doc:
@@ -183,10 +224,9 @@ def restore_edit(data, item):
         if doc.get("statusLine") != desired:
             raise ValueError("owned Claude status line changed")
         if prior.get("present"):
-            doc["statusLine"] = prior["value"]
+            updated = splice(text, ["statusLine"], "replace", prior["value"])
         else:
-            del doc["statusLine"]
-        updated = render(doc)
+            updated = splice(text, ["statusLine"], "remove")
     else:
         raise ValueError("unknown setup edit")
     return encoded(updated, data)
