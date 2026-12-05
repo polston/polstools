@@ -192,11 +192,22 @@ def save(root, previous, data):
     if external_path(path) != path:
         raise ValueError("dispatch file moved")
     active = dispatch_records(data)
+    if path.exists() and not path.is_file():
+        raise ValueError("dispatch target must be a regular file")
     prior = read_bytes(path)
     # Revoke removed hooks before journal publication. Activate new hooks only
     # after durable ownership. A retry can finish either interrupted write.
     if prior is not None:
-        existing = strict_json(prior)["installations"]
+        try:
+            existing = strict_json(prior)["installations"]
+            if not isinstance(existing, dict):
+                raise ValueError("invalid dispatch registrations")
+        except (ValueError, KeyError, TypeError, RecursionError):
+            journal_raw, _ = load(root)
+            if previous is None or journal_raw != previous:
+                raise ValueError("verified ownership required to repair dispatch")
+            # Unreadable mirrors authorize no hooks until ownership is durable.
+            existing = {}
         if existing.keys() - active.keys():
             if read_bytes(root / "ownership.json") != previous:
                 raise ValueError("ownership journal changed before revocation")

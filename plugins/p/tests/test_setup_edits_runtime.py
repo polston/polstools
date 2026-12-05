@@ -50,6 +50,52 @@ class SettingsTests(unittest.TestCase):
                     prior={"present": True, "value": "old"}, desired={"new": True})
         self.assertEqual(raw.replace(b'{ "new": true }', b'"old"'), setup_edits.restore_edit(raw, item))
 
+    def test_hook_exceeding_settings_limit_leaves_no_ownership(self):
+        import setup_cli
+        fixture = test_setup.LauncherTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        target = fixture.config / "settings.json"
+        original = target.read_bytes().ljust(setup_state.LIMIT - 1)
+        target.write_bytes(original)
+        root = fixture.base / "applied"
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(fixture.config)}):
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                setup_cli.main(["apply", "--hook", "--store", str(fixture.base / "store"),
+                                "--setup-root", str(root)])
+        self.assertEqual(original, target.read_bytes())
+        self.assertEqual({}, setup_state.load(root)[1]["installations"])
+
+    def test_damaged_dispatch_during_teardown_and_reconcile(self):
+        import setup_cli
+        for reconcile in (False, True):
+            with self.subTest(reconcile=reconcile):
+                fixture = test_setup.LauncherTests()
+                self.addCleanup(fixture.doCleanups)
+                fixture.setUp()
+                target = fixture.config / "settings.json"
+                original = target.read_bytes()
+                root = fixture.base / "applied"
+                with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(fixture.config)}):
+                    self.assertEqual(0, setup_cli.main(["apply", "--hook", "--store", str(fixture.base / "store"),
+                                                       "--setup-root", str(root)]))
+                raw, journal = setup_state.load(root)
+                key, = journal["installations"]
+                if reconcile:
+                    journal["installations"][key]["teardown_requested"] = True
+                    setup_state.save(root, raw, journal)
+                mirror = root / "dispatch.json"
+                mirror.write_bytes(b'{"version":')
+                if reconcile:
+                    with patch.object(setup_cli, "import_legacy", return_value=0):
+                        self.assertEqual(0, setup_cli.reconcile(root, None))
+                else:
+                    result = subprocess.run([fixture.pin, "-I", "-S", "-B", root / "setup.pyz",
+                                             "teardown", key], capture_output=True, timeout=15)
+                    self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(original, target.read_bytes())
+                self.assertEqual({"installations": {}}, json.loads(mirror.read_bytes()))
+
     def test_oversized_dispatch_rejected_before_publication(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

@@ -4,6 +4,7 @@ from pathlib import Path
 
 from external_state import external_path
 from setup_edits import apply_edit, digest, encoded, json_object, render, restore_edit, text_of
+from setup_inventory import LIMIT
 from setup_state import read_bytes, replace, save
 
 
@@ -74,6 +75,8 @@ def prepare(root, raw, journal, record, surfaces):
         if change is None:
             continue
         after, item = change
+        if len(after) > LIMIT:
+            raise ValueError("edited settings exceed reader size limit")
         item.update(target=str(target), operation={"action": "apply",
                     "before": item["original"], "after": item["applied"]})
         pending.append([name, item])
