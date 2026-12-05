@@ -675,16 +675,19 @@ def _native_trailing_text(marked, components):
     lines = marked.splitlines(keepends=True)[1:-1]
     table = re.compile(r"^\s*\[")
     start = next((i for i, line in enumerate(lines) if table.match(line)
-                  and line.strip() != "[[skills.config]]"), len(lines))
+                  and line.partition("#")[0].strip() != "[[skills.config]]"), len(lines))
     owned = "".join(lines[:start])
     trailing = "".join(lines[start:])
     try:
         data = tomllib.loads(owned)
     except ValueError as error:
         raise PolicyError("malformed Codex skill entries") from error
-    if any(line.strip().startswith("#") and not re.fullmatch(r"# component: [a-z0-9-]+", line.strip())
-           for line in lines[:start]):
-        raise PolicyError("unrecognized comment in owned Codex skill entries")
+    # A hash is owned only in a component label or a quoted path value.
+    quoted_path = re.compile(r"""path\s*=\s*(?:'[^']*'|"(?:\\.|[^"\\])*")""")
+    for line in lines[:start]:
+        if "#" in line and not (quoted_path.fullmatch(line.strip())
+                                or re.fullmatch(r"# component: [a-z0-9-]+", line.strip())):
+            raise PolicyError("unrecognized comment in owned Codex skill entries")
     entries = data.get("skills", {}).get("config", [])
     if (set(data) - {"skills"} or set(data.get("skills", {})) - {"config"}
             or not isinstance(entries, list) or any(
