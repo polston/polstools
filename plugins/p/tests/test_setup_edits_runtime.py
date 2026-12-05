@@ -33,6 +33,39 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(original.replace(b'dark', b'light'), setup_edits.restore_edit(
                     applied.replace(b'dark', b'light'), item))
 
+    def test_standalone_teardown_with_sibling_commands(self):
+        for harness, filename in (("claude", "settings.json"), ("codex", "hooks.json")):
+            with self.subTest(harness=harness):
+                fixture = test_setup.LauncherTests()
+                self.addCleanup(fixture.doCleanups)
+                fixture.setUp()
+                raw, journal = setup_state.load(fixture.root)
+                record = journal["installations"][fixture.key]
+                record["harness"] = harness
+                record["items"].clear()
+                target = fixture.config / filename
+                owned = {"type": "command", "command": "fixture --installation-key " + fixture.key}
+                setup_journal.apply(fixture.root, raw, journal, record, "session-hook",
+                                    "session-hook", target, {"hooks": [owned]})
+                doc = json.loads(target.read_bytes())
+                group = doc["hooks"]["SessionStart"][0]
+                sibling = {"type": "command", "command": "user-command"}
+                group.update(matcher="startup", hooks=[owned, sibling])
+                target.write_text(json.dumps(doc))
+                result = subprocess.run([fixture.pin, "-I", "-S", "-B", fixture.root / "setup.pyz",
+                                         "teardown", fixture.key], capture_output=True, timeout=10)
+                self.assertEqual(0, result.returncode, result.stderr)
+                group["hooks"] = [sibling]
+                self.assertEqual(doc, json.loads(target.read_bytes()))
+
+    def test_duplicate_owned_command_conflicts(self):
+        owned = {"command": "fixture --installation-key selected"}
+        applied, item = setup_edits.apply_edit("session-hook", b"{}", {"hooks": [owned]})
+        doc = json.loads(applied)
+        doc["hooks"]["SessionStart"].append({"hooks": [owned, {"command": "user-command"}]})
+        with self.assertRaisesRegex(ValueError, "owned SessionStart registration changed"):
+            setup_edits.restore_edit(json.dumps(doc).encode(), item)
+
     def test_hook_removal_preserves_user_spacing_next_to_separator(self):
         hook = {"hooks": [{"command": "fixture"}]}
         applied, item = setup_edits.apply_edit("session-hook", b'{"keep" : 1}', hook)
