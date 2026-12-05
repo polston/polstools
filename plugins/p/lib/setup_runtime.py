@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 
+from external_state import UnsafePath, fixed_external
 from setup_inventory import bounded, document, recorded_install, strict_json
 
 
@@ -36,7 +37,11 @@ def dispatch(root, harness, key, payload):
     # session start. The handler receives the pre-parsed event and bound store.
     namespace = {"__name__": "polstools_session_start"}
     exec(compile(code, str(handler), "exec"), namespace)
-    response = namespace["handle"](event, Path(record["store"]), harness)
+    try:
+        store = fixed_external(record["store"])
+    except UnsafePath:
+        return b"{}" if harness == "antigravity" else b""
+    response = namespace["handle"](event, store, harness)
     if response is None:
         return b"{}" if harness == "antigravity" else b""
     if not isinstance(response, dict):

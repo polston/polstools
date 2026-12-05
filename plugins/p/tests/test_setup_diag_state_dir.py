@@ -37,6 +37,13 @@ class SetupConsumersTests(unittest.TestCase):
     def apply_hook(self):
         self.assertEqual(0, setup_cli.main(["apply", "--harness", "claude", "--hook"]))
 
+    def test_interactive_hook_forwards_setup_root(self):
+        root = self.base / "interactive"
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="hook"):
+            self.assertEqual(0, setup_cli.main(["--setup-root", str(root)]))
+        records = json.loads((root / "dispatch.json").read_bytes())["installations"]
+        self.assertTrue(records)
+
     def test_stale_dispatch_is_reported_and_repaired(self):
         path = self.root / "dispatch.json"
         expected = path.read_bytes()
