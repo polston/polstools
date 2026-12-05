@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import venv
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
@@ -19,10 +19,40 @@ import setup_cli
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_reconcile_repairs_owned_launcher_modes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            files = {name: b"launcher" for name in bundle.POSIX_EXECUTABLES}
+            bundle.publish_assets(root, files)
+            for name in files:
+                target = root / name
+                target.chmod(0o600)
+                with self.subTest(name=name):
+                    if os.name == "nt":
+                        modes = {root / key: 0o700 for key in files}
+                        modes[target] = 0o600
+                        with patch.object(bundle, "os", wraps=os) as platform, \
+                                patch.object(bundle, "external_path", side_effect=lambda path: path), \
+                                patch.object(type(root), "stat", lambda path: Mock(st_mode=modes[path])), \
+                                patch.object(type(root), "chmod", lambda path, mode: modes.update({path: mode})):
+                            platform.name = "posix"
+                            platform.access.return_value = True
+                            self.check_mode_repair(root, files, name)
+                            self.assertEqual(0o700, modes[target])
+                    else:
+                        self.check_mode_repair(root, files, name)
+                        self.assertEqual(0o700, target.stat().st_mode & 0o777)
+
+    def check_mode_repair(self, root, files, name):
+        with self.assertRaisesRegex(ValueError, "recovery bundle launcher is not executable: " + name):
+            bundle.verify_files(root, files)
+        bundle.publish_assets(root, files)
+        bundle.verify_files(root, files)
+
     def assert_teardown_refused(self, root, marker):
         commands = ([[bundle.windows_shell(), *bundle.WINDOWS_FLAGS, root / "p-setup-teardown.ps1"],
                      [root / "p-setup-teardown.cmd"]] if os.name == "nt"
-                    else [["/bin/sh", root / "p-setup-teardown"]])
+                    else [[root / "p-setup-teardown"]])
         for command in commands:
             with self.subTest(entry=command[-1]):
                 result = subprocess.run([*command, "--verify"], capture_output=True, timeout=8)
