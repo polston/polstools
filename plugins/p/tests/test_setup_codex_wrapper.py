@@ -37,6 +37,22 @@ class WrapperTests(unittest.TestCase):
             self.assertIsNone(setup_inventory.recorded_install(record))
             reader.assert_not_called()
 
+    def test_recorded_reader_becomes_checkout(self):
+        from external_state import system_utility, windows_git
+
+        trusted = self.native(self.root / "bin/codex")
+        with patch.dict(os.environ, P_UPDATE_CODEX=str(trusted)):
+            reader = setup_inventory.codex_inventory_reader()
+        self.assertEqual(reader, str(trusted))
+        (self.root / "config.toml").write_text('[plugins."p@polstools"]\nenabled = true\n')
+        record = {"config_root": str(self.root), "harness": "codex",
+                  "identity": {"inventory_reader": reader}}
+        git = windows_git() if os.name == "nt" else system_utility("git")
+        setup_inventory.subprocess.run([git, "init", "-q", str(trusted.parent)], check=True)
+        with patch.object(setup_inventory.subprocess, "run") as launch:
+            self.assertIsNone(setup_inventory.recorded_install(record))
+            launch.assert_not_called()
+
     def write_wrapper(self, contents):
         self.wrapper.write_text(contents)
         self.wrapper.chmod(0o755)
