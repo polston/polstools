@@ -195,8 +195,19 @@ def restore_edit(data, item):
     elif kind in ("session-hook", "antigravity-hook"):
         doc = json_object(text)
         group, section, events = hook_path(doc, kind)
-        if desired not in events:
-            command = desired["hooks"][0] if kind == "session-hook" else desired
+        if kind == "session-hook":
+            owned = desired["hooks"][0]
+            matches = [(i, j) for i, event in enumerate(events)
+                       if isinstance(event, dict) and isinstance(event.get("hooks"), list)
+                       for j, entry in enumerate(event["hooks"]) if entry == owned]
+            if len(matches) != 1:
+                raise ValueError("owned SessionStart registration changed")
+            i, j = matches[0]
+            if len(events[i]["hooks"]) > 1:
+                path = [group, "SessionStart", i, "hooks", j]
+                return encoded(splice(text, path, "remove"), data)
+        elif desired not in events:
+            command = desired
             key = command["command"].rsplit(" --installation-key ", 1)
             if len(key) == 2 and key[1] not in text:
                 return data
