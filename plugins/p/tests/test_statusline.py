@@ -118,9 +118,9 @@ class StatuslineCliTests(unittest.TestCase):
         )
         return env
 
-    def run_ctl(self, command, env):
+    def run_ctl(self, command, env, *options):
         return subprocess.run(
-            [sys.executable, str(CTL_PATH), command],
+            [sys.executable, str(CTL_PATH), command, *options],
             text=True,
             encoding="utf-8",
             capture_output=True,
@@ -689,6 +689,32 @@ class StatuslineCliTests(unittest.TestCase):
         )
         return claude_path, legacy
 
+    def test_unbound_rollback_requires_original_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = self.make_env(root)
+            claude, _ = self.write_legacy_install(root, env)
+            rollback = root / "state" / self.ctl.ROLLBACK_NAME
+            record = json.loads(rollback.read_bytes())
+            record["schema"] = 1
+            rollback.write_text(json.dumps(record), encoding="utf-8")
+            original = Path(env["STATUSLINE_CODEX_CONFIG"])
+            other = root / "other.toml"
+            other.write_bytes(original.read_bytes())
+            bindings = ("--legacy-target", f"claude={claude}", "--legacy-target", f"codex={original}")
+            before = {p: p.read_bytes() for p in (claude, original, other, rollback)}
+            for command in ("restore", "apply"):
+                for options in ((), bindings):
+                    result = self.run_ctl(command, dict(env, STATUSLINE_CODEX_CONFIG=str(other)), *options)
+                    self.assertIn("rollback target", result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(before, {p: p.read_bytes() for p in before})
+            result = self.run_ctl("restore", env, *bindings)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(rollback.exists())
+            self.assertNotIn("status_line", original.read_text("utf-8"))
+            self.assertEqual(before[other], other.read_bytes())
+
     def test_earlier_p_renderer_command_is_reported_refreshed_and_upgraded(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -708,7 +734,8 @@ class StatuslineCliTests(unittest.TestCase):
             self.assertTrue((installed / "claude-statusline.ps1").is_file())
             self.assertTrue((installed / "claude-statusline.py").is_file())
 
-            synced = self.run_ctl("sync", env)
+            synced = self.run_ctl("sync", env, "--legacy-target", f"claude={claude_path}",
+                                  "--legacy-target", "codex=" + env["STATUSLINE_CODEX_CONFIG"])
             self.assertEqual(synced.returncode, 0, synced.stdout + synced.stderr)
             self.assertIn("aligned:", synced.stdout)
             now = json.loads(claude_path.read_text("utf-8"))

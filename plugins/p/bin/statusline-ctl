@@ -506,11 +506,11 @@ def profile_sync_changes(target, root):
     return provider, changes
 
 
-def check_rollback_targets(rollback, target, cc_path):
+def check_rollback_targets(rollback, target, cc_path, legacy_targets):
     # Earlier releases wrote both schema versions without a targets section.
-    if rollback is None or "targets" not in rollback:
+    if rollback is None:
         return
-    recorded = rollback["targets"]
+    recorded = rollback.get("targets", legacy_targets or {})
     if not isinstance(recorded, dict):
         raise ValueError("invalid rollback targets")
     for name, path in (("claude", target["claude"]), ("codex", target["codex"]),
@@ -521,12 +521,12 @@ def check_rollback_targets(rollback, target, cc_path):
         if bound is None:
             if name == "ccstatusline" and not rollback.get("managed", {}).get(name):
                 continue
-            raise ValueError(f"{name} rollback target is unknown; identify it with p-setup --legacy-target")
+            raise ValueError(f"{name} rollback target is unknown; identify the original profile with --legacy-target {name}=PATH")
         if not isinstance(bound, str) or Path(bound) != external_path(path):
             raise ValueError(f"{name} rollback target does not match the current configuration")
 
 
-def apply_config():
+def apply_config(legacy_targets=None):
     target = paths()
     claude = load_claude(target["claude"])
     codex_text = target["codex"].read_text(encoding="utf-8-sig") if target["codex"].exists() else ""
@@ -554,7 +554,7 @@ def apply_config():
         cc_updated, cc_previous = set_profile_widget(cc_settings, profile_widget)
         manage_cc = cc_updated != cc_settings
 
-    check_rollback_targets(previous_rollback, target, cc_path)
+    check_rollback_targets(previous_rollback, target, cc_path, legacy_targets)
     codex_updated, codex_previous = set_codex_status(codex_text, CODEX_STATUS_LINE)
     claude_previous = (
         {"present": "statusLine" in claude, "value": current_claude}
@@ -691,11 +691,11 @@ def check_config(unmanaged_ok=True):
     return 0
 
 
-def sync_config():
+def sync_config(legacy_targets=None):
     checked = check_config(unmanaged_ok=False)
     if checked != 1:
         return checked
-    applied = apply_config()
+    applied = apply_config(legacy_targets)
     return check_config() if applied == 0 else applied
 
 
@@ -723,7 +723,7 @@ def retire_managed_state(target):
         pass
 
 
-def restore_config():
+def restore_config(legacy_targets=None):
     target = paths()
     try:
         rollback = load_rollback(target["rollback"])
@@ -734,7 +734,7 @@ def restore_config():
         codex_text = target["codex"].read_text(encoding="utf-8-sig") if target["codex"].exists() else ""
         cc_path = (ccstatusline_config_path(claude.get("statusLine"), target)
                    if rollback.get("managed", {}).get("ccstatusline") else None)
-        check_rollback_targets(rollback, target, cc_path)
+        check_rollback_targets(rollback, target, cc_path, legacy_targets)
         skipped = []
         manage_claude = rollback.get("managed", {}).get("claude", True)
         if manage_claude:
@@ -882,15 +882,22 @@ def main(argv=None):
         "command",
         choices=("sync", "check", "preview", "apply", "profile-sync", "restore", "antigravity"),
     )
+    parser.add_argument("--legacy-target", action="append", default=[], metavar="SURFACE=PATH",
+                        help="confirm an original absolute configuration path for an unbound rollback")
     args = parser.parse_args(argv)
+    bindings = {}
+    for entry in args.legacy_target:
+        name, _, path = entry.partition("=")
+        if name not in ("claude", "codex", "ccstatusline") or name in bindings or not Path(path).is_absolute():
+            parser.error("--legacy-target requires a unique surface and absolute path")
+        bindings[name] = str(external_path(Path(path)))
     try:
+        if args.command in ("apply", "restore", "sync"):
+            return {"apply": apply_config, "restore": restore_config, "sync": sync_config}[args.command](bindings)
         return {
-            "sync": sync_config,
             "check": check_config,
             "preview": preview,
-            "apply": apply_config,
             "profile-sync": profile_sync,
-            "restore": restore_config,
             "antigravity": antigravity_status,
         }[args.command]()
     except (OSError, ValueError, json.JSONDecodeError) as error:
