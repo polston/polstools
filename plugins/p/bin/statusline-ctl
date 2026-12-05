@@ -506,6 +506,26 @@ def profile_sync_changes(target, root):
     return provider, changes
 
 
+def check_rollback_targets(rollback, target, cc_path):
+    # Earlier releases wrote both schema versions without a targets section.
+    if rollback is None or "targets" not in rollback:
+        return
+    recorded = rollback["targets"]
+    if not isinstance(recorded, dict):
+        raise ValueError("invalid rollback targets")
+    for name, path in (("claude", target["claude"]), ("codex", target["codex"]),
+                       ("ccstatusline", cc_path)):
+        if path is None:
+            continue
+        bound = recorded.get(name)
+        if bound is None:
+            if name == "ccstatusline" and not rollback.get("managed", {}).get(name):
+                continue
+            raise ValueError(f"{name} rollback target is unknown; identify it with p-setup --legacy-target")
+        if not isinstance(bound, str) or Path(bound) != external_path(path):
+            raise ValueError(f"{name} rollback target does not match the current configuration")
+
+
 def apply_config():
     target = paths()
     claude = load_claude(target["claude"])
@@ -534,6 +554,7 @@ def apply_config():
         cc_updated, cc_previous = set_profile_widget(cc_settings, profile_widget)
         manage_cc = cc_updated != cc_settings
 
+    check_rollback_targets(previous_rollback, target, cc_path)
     codex_updated, codex_previous = set_codex_status(codex_text, CODEX_STATUS_LINE)
     claude_previous = (
         {"present": "statusLine" in claude, "value": current_claude}
@@ -711,6 +732,9 @@ def restore_config():
             return 2
         claude = load_claude(target["claude"])
         codex_text = target["codex"].read_text(encoding="utf-8-sig") if target["codex"].exists() else ""
+        cc_path = (ccstatusline_config_path(claude.get("statusLine"), target)
+                   if rollback.get("managed", {}).get("ccstatusline") else None)
+        check_rollback_targets(rollback, target, cc_path)
         skipped = []
         manage_claude = rollback.get("managed", {}).get("claude", True)
         if manage_claude:
@@ -733,8 +757,6 @@ def restore_config():
         else:
             skipped.append("Codex setting changed after apply")
         if rollback.get("managed", {}).get("ccstatusline"):
-            current_claude = claude.get("statusLine")
-            cc_path = ccstatusline_config_path(current_claude, target)
             cc_settings = load_ccstatusline(cc_path)
             restored_cc = restore_profile_widgets(
                 cc_settings,

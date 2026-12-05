@@ -127,6 +127,28 @@ class StatuslineCliTests(unittest.TestCase):
             env=env,
         )
 
+    def test_apply_and_restore_refuse_a_different_profile(self):
+        for variable in ("STATUSLINE_CODEX_CONFIG", "STATUSLINE_CLAUDE_SETTINGS"):
+            with self.subTest(variable=variable), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                env = self.make_env(root)
+                original = Path(env[variable])
+                if variable == "STATUSLINE_CODEX_CONFIG":
+                    original.write_text('[tui]\nstatus_line = ["model"]\n', encoding="utf-8")
+                applied = self.run_ctl("apply", env)
+                self.assertEqual(applied.returncode, 0, applied.stderr)
+                other = root / ("other" + original.suffix)
+                other.write_bytes(original.read_bytes())
+                env[variable] = str(other)
+                files = (other, original, Path(env["STATUSLINE_STATE_DIR"]) / self.ctl.ROLLBACK_NAME,
+                         Path(env["STATUSLINE_CODEX_CONFIG"]), Path(env["STATUSLINE_CLAUDE_SETTINGS"]))
+                before = {path: path.read_bytes() for path in files}
+                for command in ("restore", "apply"):
+                    result = self.run_ctl(command, env)
+                    self.assertIn(result.returncode, (1, 2))
+                    self.assertIn("rollback target", result.stderr)
+                    self.assertEqual({path: path.read_bytes() for path in before}, before)
+
     def test_apply_is_atomic_idempotent_and_preserves_unrelated_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
