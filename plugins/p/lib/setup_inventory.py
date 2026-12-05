@@ -156,9 +156,11 @@ def codex_install(root, reader):
     settings = tomllib.loads(bounded(root / "config.toml").decode("utf-8-sig"))
     if settings.get("plugins", {}).get("p@polstools", {}).get("enabled") is not True:
         raise ValueError("Codex plugin is disabled")
-    if not reader or not Path(reader).is_absolute() or Path(reader).resolve(strict=True) != Path(reader):
+    if not reader or not Path(reader).is_absolute() or not Path(reader).is_file():
         raise ValueError("Codex inventory reader moved")
     env = dict(os.environ, CODEX_HOME=str(root))
+    from external_state import fixed_external
+    fixed_external(reader)
     result = subprocess.run([reader, "plugin", "list", "--marketplace", "polstools", "--json"],
                             cwd=root, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, timeout=1, check=False)
@@ -251,4 +253,7 @@ def recorded_install(record):
     reader = record["identity"].get("inventory_reader")
     if record["harness"] == "codex" and not reader:
         raise ValueError("native Codex inventory reader needs explicit setup")
-    return enabled_install(record["harness"], root, reader)
+    try:
+        return enabled_install(record["harness"], root, reader)
+    except UnsafePath:
+        return None
