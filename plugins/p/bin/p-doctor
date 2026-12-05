@@ -290,13 +290,21 @@ def _run_plugin_tool(argv, runner):
 
 
 def setup_checks():
-    from setup_cli import agy_status, diagnostics, setup_root
+    from setup_cli import agy_status, diagnostics, known_roots, setup_root
     from setup_state import load
     try:
-        root = setup_root()
-        _, journal = load(root)
-        issues = diagnostics(root, journal)
-        rows = [Check("setup.ownership", "FAIL", message) for message, _ in issues]
+        try:
+            roots = known_roots(setup_root())
+        except (OSError, TypeError, ValueError):
+            return [Check("setup.ownership", "FAIL", "setup registry could not be verified")]
+        rows = []
+        for root in roots:
+            try:
+                _, journal = load(root)
+                issues = diagnostics(root, journal)
+                rows.extend(Check("setup.ownership", "FAIL", f"{root}: {message}") for message, _ in issues)
+            except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+                rows.append(Check("setup.ownership", "FAIL", f"{root}: setup state could not be verified"))
         if not rows:
             rows.append(Check("setup.ownership", "PASS", "setup ownership and dispatch pointers agree"))
         code = agy_status()

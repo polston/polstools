@@ -33,6 +33,23 @@ def load_doctor():
 
 
 class SetupDiagnosticTests(unittest.TestCase):
+    def test_custom_hook_dispatch(self):
+        from test_setup_registry_ownership import RegistryOwnershipTests
+        fixture = RegistryOwnershipTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.apply(fixture.custom)
+        dispatch = fixture.custom / "dispatch.json"
+        original = dispatch.read_bytes()
+        dispatch.unlink()
+        doctor = load_doctor()
+        checks = doctor.setup_checks()
+        self.assertTrue(any(row.status == "FAIL" and str(fixture.custom) in row.summary
+                            and "dispatch file missing" in row.summary for row in checks))
+        dispatch.write_bytes(original)
+        self.assertEqual(["PASS"], [row.status for row in doctor.setup_checks()
+                                    if row.key == "setup.ownership"])
+
     def test_orphan_registration_is_reported_without_its_private_path_or_key(self):
         from unittest.mock import patch
         import setup_bundle

@@ -336,7 +336,7 @@ def import_legacy(root, identified=(), scope=None):
     return import_owned(root, ctl, dict(entry.split("=", 1) for entry in identified), scope=scope)
 
 
-def reconcile(root, scope):
+def reconcile(root, scope, legacy_targets=()):
     if scope == []:
         return 0
     if scope is not None and (not isinstance(scope, list) or any(
@@ -345,7 +345,7 @@ def reconcile(root, scope):
     )):
         raise ValueError("invalid verified update scope")
     try:
-        result = import_legacy(root, scope=scope)
+        result = import_legacy(root, legacy_targets, scope=scope)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print("Legacy ownership:", error, file=sys.stderr)
         result = 1
@@ -475,7 +475,7 @@ def main(argv=None):
 
 def mutate(args, root):
     if args.operation == "reconcile":
-        return reconcile(root, json.loads(args.scope) if args.scope is not None else None)
+        return reconcile(root, json.loads(args.scope) if args.scope is not None else None, args.legacy_target)
     if not (root / "ownership.json").exists():
         return 0
     with setup_lock(root):
