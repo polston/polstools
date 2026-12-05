@@ -222,6 +222,32 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertFalse(explicit.exists())
 
+    def test_oversized_mirrors(self):
+        from datetime import datetime, timezone
+        from retro_eval.workflow import self_audit
+        from workflow_badge import read_nudge
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _ = self._seed_store_with_candidates(Path(tmp))
+            store = Registry(root)
+            try:
+                due = "2026-12-08T00:00:00Z"
+                disposition(store, "recurring-fixture", "snoozed", reason="follow-up", due_at=due)
+                cache = write_nudge_cache(store)
+                generation = self_audit._generation(cache)
+                with self.assertRaisesRegex(ValueError, "size limit"):
+                    self_audit._publish(cache, {"value": "x" * 65536}, generation)
+                self.assertEqual(generation, self_audit._generation(cache))
+                for mirror in (cache, root / "nudge-state-v2.json"):
+                    mirror.write_bytes(b"x" * 65537)
+                checked = "2026-12-10T12:00:00Z"
+                self.assertEqual(cache, write_nudge_cache(store, now=checked))
+                legacy = json.loads(cache.read_bytes())
+                self.assertEqual(checked, legacy["updated_at"])
+                self.assertEqual([due], legacy["due_timestamps"])
+                self.assertEqual(1, read_nudge(root, datetime(2026, 12, 10, tzinfo=timezone.utc))["due_count"])
+            finally:
+                store.close()
+
     def test_torn_refresh_retries_and_preserves_completed_retro(self):
         from datetime import datetime, timezone
         from unittest.mock import patch

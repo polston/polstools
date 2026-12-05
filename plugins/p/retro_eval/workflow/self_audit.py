@@ -22,6 +22,7 @@ from .recurring import followups as recurring_followups, local_attention
 from .runner import Runner
 
 NUDGE_FILENAME = "nudge-state.json"
+MIRROR_BYTE_LIMIT = 65536
 CONFIRMED_STATES = frozenset({"adopted", "provisional", "active"})
 DISMISSED_STATES = frozenset({"dismissed"})
 CLOSED_PILOT_DISPOSITIONS = frozenset({"keep", "revert", "retired"})
@@ -185,6 +186,10 @@ def _encode(payload):
 
 def _generation(path):
     try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_ino and info.st_size > MIRROR_BYTE_LIMIT:
+            # Compare metadata before replacement without reading the oversized file.
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         return mirror_bytes(path)[1]
     except FileNotFoundError:
         return None
@@ -194,10 +199,13 @@ def _publish(path, payload, expected):
     external_path(path)
     if path.is_symlink():
         raise ValueError("mirror cannot be a link")
+    encoded = _encode(payload)
+    if len(encoded) > MIRROR_BYTE_LIMIT:
+        raise ValueError("encoded nudge mirror exceeds the size limit")
     fd, name = tempfile.mkstemp(prefix=".nudge-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(_encode(payload))
+            handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
         staged = Path(name)
