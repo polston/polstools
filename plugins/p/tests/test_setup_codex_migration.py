@@ -48,6 +48,30 @@ class CodexMigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "array comments"):
             ctl.set_codex_status(original, ["new"])
 
+    def test_restore_conflicts_with_new_interior_comments(self):
+        ctl = load_ctl()
+        for original in ("", "[tui]\nstatus_line = ['old']\n"):
+            with self.subTest(original=original), tempfile.TemporaryDirectory() as tmp:
+                config = Path(tmp) / "config.toml"
+                updated, prior = ctl.set_codex_status(original, ["new"])
+                edited = updated.replace('["new"]', "[\n  'new', # keep\n]")
+                config.write_text(edited)
+                before = config.read_bytes()
+                with self.assertRaisesRegex(ValueError, "array comments"):
+                    config.write_text(ctl.restore_codex_status(config.read_text(), prior))
+                self.assertEqual(config.read_bytes(), before)
+
+    def test_quoted_status_keys_round_trip(self):
+        ctl = load_ctl()
+        for header in ('["tui"]', "[ 'tui' ]", "[tui]"):
+            for key in ('"status_line"', "'status_line'", "status_line"):
+                with self.subTest(header=header, key=key):
+                    original = f"{header} # section\n  {key}  = ['old'] # setting\n"
+                    updated, prior = ctl.set_codex_status(original, ["new"])
+                    self.assertEqual(updated, original.replace("['old']", '["new"]'))
+                    self.assertEqual(tomllib.loads(updated)["tui"]["status_line"], ["new"])
+                    self.assertEqual(ctl.restore_codex_status(updated, prior), original)
+
     def test_comment_on_created_header_survives_restore(self):
         ctl = load_ctl()
         updated, prior = ctl.set_codex_status("", ["new"])

@@ -6,7 +6,7 @@ import tomllib
 
 
 _SECTION_RE = re.compile(r"^\s*\[(\[[^\]]+\]|[^\]]+)\]\s*(?:#.*)?$")
-_STATUS_RE = re.compile(r"^\s*status_line\s*=")
+_STATUS_RE = re.compile(r"""^\s*(?:status_line|"status_line"|'status_line')\s*=""")
 
 
 _BASIC_ESCAPES = {
@@ -137,7 +137,7 @@ def _sections(lines):
 
 def _tui_bounds(lines):
     sections = _sections(lines)
-    matches = [pos for pos, (name, _) in enumerate(sections) if name == "tui"]
+    matches = [pos for pos, (name, _) in enumerate(sections) if name in ("tui", '"tui"', "'tui'")]
     if len(matches) > 1:
         raise ValueError("Codex config contains duplicate [tui] sections")
     if matches:
@@ -249,13 +249,17 @@ def restore_codex_status(text, previous):
     bounds = _status_bounds(lines, section)
     if not bounds:
         raise ValueError("Codex status line is missing during restore")
-    _, prefix, _, suffix = _assignment_parts("".join(lines[bounds[0]:bounds[1]]))
+    items, prefix, array, suffix = _assignment_parts("".join(lines[bounds[0]:bounds[1]]))
     if previous.get("present"):
         raw = previous.get("raw")
         if not isinstance(raw, str):
             raise ValueError("rollback metadata is missing the prior Codex setting")
-        lines[bounds[0]:bounds[1]] = [prefix + _assignment_parts(raw)[2] + suffix]
+        prior_items, _, prior_array, _ = _assignment_parts(raw)
+        if prior_items != items:
+            _parse_status_array(array, reject_comments=True)
+            lines[bounds[0]:bounds[1]] = [prefix + prior_array + suffix]
     else:
+        _parse_status_array(array, reject_comments=True)
         indent = prefix[:len(prefix) - len(prefix.lstrip())]
         lines[bounds[0]:bounds[1]] = [indent + suffix.lstrip(" \t")] if "#" in suffix else []
         if not previous.get("sectionPresent"):
