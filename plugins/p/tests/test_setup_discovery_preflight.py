@@ -1,4 +1,5 @@
 """Exercise setup through the documented shell launcher and Python entry point."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -182,6 +183,37 @@ class DiscoveryTests(unittest.TestCase):
                     host_file.rmdir()
                 else:
                     host_file.unlink()
+
+    def test_launcher_selects_only_requested_profiles_before_probe(self):
+        linked = self.base / ".claude"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", linked, self.repo],
+                           check=True, capture_output=True)
+        else:
+            linked.symlink_to(self.repo, target_is_directory=True)
+        (self.repo / "settings.json").write_text("{}")
+        codex = self.base / "codex"
+        scope = json.dumps([{"harness": "codex", "config_root": codex.as_posix(),
+                             "root": (self.base / "plugin").as_posix(), "version": "2"}])
+        env = dict(os.environ, HOME=str(self.base), USERPROFILE=str(self.base), CLAUDE_CONFIG_DIR="",
+                   CODEX_HOME=str(codex), XDG_STATE_HOME=str(self.base), LOCALAPPDATA=str(self.base),
+                   POLSTOOLS_PYTHON=sys.executable, POLSTOOLS_STATE_DIR=str(self.setup),
+                   STATUSLINE_STATE_DIR=str(self.base / "legacy"), RETRO_HOME=str(self.base / "retro"))
+        result = self.launcher(["reconcile", "--scope", scope], env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        with patch.dict(os.environ, env), patch.object(setup_cli, "enabled_install", return_value={
+            "root": str(PLUGIN), "version": "2"
+        }):
+            self.assertEqual(0, setup_cli.main(["apply", "--harness", "codex", "--hook"]))
+        key, = json.loads((self.setup / "dispatch.json").read_bytes())["installations"]
+        result = self.launcher(["teardown", "--installation-key", key], env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual({}, json.loads((self.setup / "dispatch.json").read_bytes())["installations"])
+        for options, overrides in ((["apply"], {}), (["teardown", "--harness=claude"], {}),
+                                   (["reconcile", "--scope", scope], {"CODEX_HOME": str(self.repo)})):
+            result = self.launcher(options, dict(env, **overrides))
+            self.assertEqual(2, result.returncode, result.stderr)
+            self.assertIn(b"requires external state and target paths", result.stderr)
 
     def test_setup_discovers_only_external_uv_python(self):
         marker = self.base / "calls"
