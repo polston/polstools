@@ -2,11 +2,10 @@
 neutral=''
 if [ "${1-}" = --harness ] && [ "${2-}" = antigravity ]; then neutral='{}'; fi
 dir=${0%/*}
-external_bundle() {
-  [ ! -L "$dir/setup.pyz" ] && [ -f "$dir/setup.pyz" ] || return 1
-  # Registration uses an absolute, canonical setup directory.
-  physical=$(CDPATH='' cd -P -- "$dir" && pwd -P) || return 1
-  [ "$physical" = "$dir" ] || return 1
+external_directory() {
+  # Registration uses canonical absolute paths for the bundle and interpreter.
+  physical=$(CDPATH='' cd -P -- "$1" && pwd -P) || return 1
+  [ "$physical" = "$1" ] || return 1
   while :; do
     case $physical in */.[gG][iI][tT]) return 1 ;; esac
     [ ! -e "$physical/.git" ] && [ ! -L "$physical/.git" ] || return 1
@@ -19,12 +18,14 @@ external_bundle() {
   done
 }
 if [ "$#" -eq 4 ] && [ "$1" = --harness ] && [ "$3" = --installation-key ] &&
-   external_bundle 2>/dev/null && [ -r "$dir/python.pin" ]; then
+   [ ! -L "$dir/setup.pyz" ] && external_directory "$dir" 2>/dev/null && [ -r "$dir/python.pin" ]; then
   pin=''
   IFS= read -r pin < "$dir/python.pin" || :
   if [ "$pin" != '__POLSTOOLS_PIN__' ]; then printf '%s' "$neutral"; exit 0; fi
   case "$pin" in
-    /*) if [ -x "$pin" ] && [ -f "$dir/setup.pyz" ]; then
+    /*) parent=${pin%/*}
+        if [ ! -L "$pin" ] && external_directory "${parent:-/}" 2>/dev/null &&
+           [ -x "$pin" ] && [ -f "$dir/setup.pyz" ]; then
           # GNU timeout leads the process group. Keep the worker in that group
           # so an outer timeout also terminates descendants during startup.
           # Reap the same group after success to close any remaining pipes.

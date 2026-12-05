@@ -115,6 +115,8 @@ class DiscoveryTests(unittest.TestCase):
         external = str(self.base / "store")
         for options, overrides in (
             (["check"], {"XDG_STATE_HOME": bad, "LOCALAPPDATA": bad}),
+            (["apply", "--setup-root", external, "--store", external],
+             {"XDG_STATE_HOME": bad, "LOCALAPPDATA": bad}),
             (["check"], {"POLSTOOLS_STATE_DIR": bad}),
             (["check", "--setup-root", bad], {}),
             (["apply", "--hook"], {"RETRO_HOME": bad}),

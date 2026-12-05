@@ -84,6 +84,35 @@ class RecoveryTests(unittest.TestCase):
                     self.assertEqual(expected, invoke(harness))
                     self.assertFalse(marker.exists())
 
+    def test_relocated_interpreter_never_runs_archive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            runtime = base / "runtime"
+            venv.EnvBuilder(symlinks=False).create(runtime)
+            python = runtime / ("Scripts/python.exe" if os.name == "nt" else "bin/python3")
+            root = base / "setup"
+            root.mkdir()
+            bundle.install(root, setup_cli.PLUGIN, python)
+            marker = base / "called"
+            (root / "setup.pyz").write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()")
+            shell = ([bundle.windows_shell(), *bundle.WINDOWS_FLAGS, root / "session-start.ps1"]
+                     if os.name == "nt" else ["/bin/sh", root / "session-start.sh"])
+            command = [*shell, "--harness", "antigravity", "--installation-key", "0" * 32]
+            subprocess.run(command, capture_output=True, check=True)
+            self.assertTrue(marker.exists())
+            marker.unlink()
+            repo = base / "checkout"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            moved = runtime.rename(repo / "runtime")
+            if os.name == "nt":
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(runtime), str(moved)],
+                               capture_output=True, check=True)
+            else:
+                runtime.symlink_to(moved, target_is_directory=True)
+            result = subprocess.run(command, capture_output=True, check=True)
+            self.assertEqual(b"{}", result.stdout)
+            self.assertFalse(marker.exists())
+
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
     def test_restricted_process_policy(self):
         plugin = Path(bundle.__file__).resolve().parents[1]

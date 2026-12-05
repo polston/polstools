@@ -114,14 +114,16 @@ setup_destinations() (
                          esac ;;
     esac
   done
-  if [ -z "$root" ]; then
-    if [ -x /usr/bin/cygpath ]; then
-      base=${LOCALAPPDATA:-$(/usr/bin/cygpath -F 28)} || return 1
-    else
-      base=${XDG_STATE_HOME:-${HOME:?}/.local/state}
-    fi
-    root=$base/polstools/setup
+  if [ -x /usr/bin/cygpath ]; then
+    base=${LOCALAPPDATA:-$(/usr/bin/cygpath -F 28)} || return 1
+  else
+    base=${XDG_STATE_HOME:-${HOME:?}/.local/state}
   fi
+  registry=$base/polstools
+  for location in "$registry" "$registry/known-setup-roots.json" "$registry/known-setup-roots.lock"; do
+    external_location "$location" || return 1
+  done
+  root=${root:-$registry/setup}
   external_location "$root" || return 1
   profile=${HOME:-}
   if [ -x /usr/bin/cygpath ]; then
