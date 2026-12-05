@@ -112,21 +112,23 @@ def codex_inventory_reader():
     cwd = Path.cwd().resolve()
     roots = _codex_install_roots()
 
-    def checked(path, explicit):
+    def checked(path):
         spelling = Path(path)
         resolved = external_path(spelling)
         for location in (spelling, resolved):
-            if location.is_relative_to(cwd) or ".." in location.parts:
+            if ".." in location.parts:
                 raise ValueError("project-local reader")
-            if not explicit and not any(location.is_relative_to(root) for root in roots):
+            if not any(location.is_relative_to(root) and
+                       (not location.is_relative_to(cwd) or cwd in root.parents)
+                       for root in roots):
                 raise ValueError("reader outside installation roots")
         return resolved
 
-    for index, path in enumerate(candidates):
+    for path in candidates:
         if not path or not Path(path).is_absolute():
             continue
         try:
-            candidate = checked(path, index == 0)
+            candidate = checked(path)
             if not candidate.is_file() or (linux and not os.access(candidate, os.X_OK)):
                 continue
             with candidate.open("rb") as file:
@@ -138,7 +140,7 @@ def codex_inventory_reader():
                     try:
                         if not target.is_file():
                             continue
-                        native = checked(target, False)
+                        native = checked(target)
                         if os.access(native, os.X_OK):
                             with native.open("rb") as handle:
                                 if handle.read(4) == b"\x7fELF":
