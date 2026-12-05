@@ -53,7 +53,8 @@ def import_owned(root, ctl, identified=None, scope=None):
         imported = journal.setdefault("legacy_imports", {}).setdefault(digest(original), {})
         for harness, kind in (("claude", "claude-status"), ("codex", "codex-status"),
                               ("ccstatusline", "cc-widget")):
-            if not rollback.get("managed", {}).get(harness):
+            legacy_default = rollback["schema"] == 1 and harness in ("claude", "codex")
+            if not rollback.get("managed", {}).get(harness, legacy_default):
                 continue
             h = "claude" if harness == "ccstatusline" else harness
             config_file = historical.get(h) or targets[h]

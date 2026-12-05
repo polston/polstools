@@ -428,6 +428,8 @@ def profile_sync():
     for name in ("claude", "rollback"):
         external_path(target[name])
     provider, changes = profile_sync_changes(target)
+    if provider == "v2":
+        return 0
     if not changes and not target["rollback"].is_file():
         print(unmanaged_profile_message(provider))
         return 1
@@ -440,6 +442,8 @@ def profile_sync():
             load_rollback(target["rollback"])
             retain_legacy(root, target["rollback"], target["rollback"].read_bytes())
         provider, changes = profile_sync_changes(target)
+        if provider == "v2":
+            return 0
         if not changes:
             print(unmanaged_profile_message(provider))
             return 1
@@ -465,9 +469,6 @@ def profile_sync_changes(target):
     provider = claude_provider(current_claude, desired_c, owned_renderers(target))
     if provider not in {"bundled", "legacy", "ccstatusline"}:
         return provider, []
-    changes = profile_bundle_changes(
-        target, include_renderer=provider in {"bundled", "legacy"}
-    )
     if provider == "ccstatusline":
         cc_path = ccstatusline_config_path(current_claude, target)
         cc_settings = load_ccstatusline(cc_path)
@@ -475,9 +476,22 @@ def profile_sync_changes(target):
                    if widget.get("metadata", {}).get("p.owner") == PROFILE_OWNER]
         if not widgets:
             return provider, []
+        from setup_state import load, setup_root
+        _, journal = load(setup_root())
+        for record in journal["installations"].values():
+            item = record["items"].get("cc-widget", {})
+            if (record.get("harness") == "claude"
+                    and record.get("config_root") == str(external_path(target["claude"]).parent)
+                    and item.get("target") == str(external_path(cc_path))
+                    and not item.get("legacy") and not item.get("operation")
+                    and widgets == [item.get("desired")]):
+                return "v2", []
         if len(widgets) != 1 or widgets[0] != desired_profile_widget(target):
             raise ValueError("existing profile widget ownership is uncertain")
         # Its command already names the stable bundle. Preserve its layout and bytes.
+    changes = profile_bundle_changes(
+        target, include_renderer=provider in {"bundled", "legacy"}
+    )
     return provider, changes
 
 
