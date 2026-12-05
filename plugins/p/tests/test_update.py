@@ -37,6 +37,30 @@ def load_update():
     return module
 
 
+class SnapshotRetentionTests(unittest.TestCase):
+    def test_locked_snapshot_keeps_original_expiry(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = [Path(tmp) / name for name in ("cache", "backup")]
+            for root in roots:
+                (root / VERSION).mkdir(parents=True)
+            ledger = Path(tmp) / "ledger"
+            ledger.write_text(json.dumps({VERSION: 1}))
+            remove = shutil.rmtree
+
+            def locked(path, **kwargs):
+                if Path(path) == roots[0] / VERSION:
+                    raise PermissionError("locked")
+                remove(path, **kwargs)
+
+            with patch.object(shutil, "rmtree", side_effect=locked):
+                with self.assertRaisesRegex(OSError, "could not remove expired snapshots"):
+                    common.prune_superseded(roots, [], ledger, now=common.SNAPSHOT_RETENTION_SECONDS + 1)
+            self.assertTrue((roots[0] / VERSION).exists())
+            self.assertFalse((roots[1] / VERSION).exists())
+            self.assertEqual({VERSION: 1}, json.loads(ledger.read_text()))
+
+
 class FixtureSource:
     """Stands in for p_harness.source and records what the core asks of it."""
 
