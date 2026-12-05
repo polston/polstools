@@ -1,5 +1,8 @@
 """Read installation identity from the specific harness root named at setup."""
 
+import platform
+import re
+import sys
 import subprocess
 import json
 import os
@@ -47,13 +50,42 @@ def document(path):
     return strict_json(bounded(path))
 
 
+def linux_wrapper_targets(wrapper):
+    lines = bounded(wrapper).decode("utf-8").splitlines()
+    if not lines:
+        return
+    if lines[0] in ("#!/bin/sh", "#!/bin/bash", "#!/usr/bin/env sh", "#!/usr/bin/env bash"):
+        commands = [line.strip() for line in lines[1:] if line.strip() and not line.lstrip().startswith("#")]
+        if len(commands) == 1:
+            match = re.fullmatch(r'exec "([^"$\\`]+)" "\$@"', commands[0])
+            if match and Path(match[1]).is_absolute():
+                yield Path(match[1])
+                return
+    elif lines[0] not in ("#!/usr/bin/env node", "#!/usr/bin/node"):
+        return
+    machine = platform.machine().lower()
+    arch = {"x86_64": "x64", "aarch64": "arm64"}.get(machine)
+    if not arch:
+        return
+    package = wrapper.parent.parent if wrapper.parent.name == "bin" else wrapper.parent
+    platform_name = "codex-linux-" + arch
+    roots = [package, package.parent / platform_name,
+             package / "node_modules" / "@openai" / platform_name]
+    for root in roots:
+        for abi in ("musl", "gnu"):
+            yield root / "vendor" / f"{machine}-unknown-linux-{abi}" / "codex/codex"
+        if root != package:
+            yield root / "bin/codex"
+
+
 def codex_inventory_reader():
     from external_state import external_path
-    executable = "codex.exe" if os.name == "nt" else "codex"
+    linux = sys.platform.startswith("linux")
+    executable = "codex.exe" if os.name == "nt" and not linux else "codex"
     candidates = [os.environ.get("P_UPDATE_CODEX")]
     candidates.extend(Path(entry) / executable for entry in os.get_exec_path()
                       if entry and Path(entry).is_absolute())
-    if os.name == "nt":
+    if os.name == "nt" and not linux:
         from p_harness.adapters.codex import windows_candidates
         candidates.extend(windows_candidates())
     for path in candidates:
@@ -61,10 +93,24 @@ def codex_inventory_reader():
             continue
         try:
             candidate = external_path(path)
+            if not candidate.is_file() or (linux and not os.access(candidate, os.X_OK)):
+                continue
             with candidate.open("rb") as file:
                 header = file.read(4)
-            if header.startswith((b"MZ", b"\x7fELF")):
+            if header == b"\x7fELF" or (not linux and header.startswith(b"MZ")):
                 return str(candidate)
+            if linux and header.startswith(b"#!"):
+                for target in linux_wrapper_targets(candidate):
+                    try:
+                        if not target.is_file():
+                            continue
+                        native = external_path(target)
+                        if os.access(native, os.X_OK):
+                            with native.open("rb") as handle:
+                                if handle.read(4) == b"\x7fELF":
+                                    return str(native)
+                    except (OSError, ValueError, RuntimeError):
+                        continue
         except (ValueError, OSError):
             continue
     raise ValueError("absolute native Codex inventory reader unavailable")
