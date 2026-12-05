@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import subprocess
@@ -66,20 +67,28 @@ def asset_names():
     return {"python.pin", "setup.pyz", "session-start.sh", "p-setup-teardown"}
 
 
-def asset_record(root, names):
+def valid_asset_name(name):
+    return (re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", name)
+            and not Path(name).is_reserved() and not name.endswith(".")
+            and name.lower() != "setup-assets.json")
+
+
+def asset_record(root):
     raw = read_bytes(root / "setup-assets.json")
     record = json.loads(raw) if raw is not None else {"applied": {}, "pending": {}}
     if not isinstance(record, dict) or set(record) != {"applied", "pending"}:
         raise ValueError("unrecognized recovery bundle ownership")
     for hashes in record.values():
-        if not isinstance(hashes, dict) or (hashes and set(hashes) != set(names)):
+        if not isinstance(hashes, dict) or any(
+                not valid_asset_name(name) or not isinstance(digest, str)
+                or not re.fullmatch("[0-9a-f]{64}", digest) for name, digest in hashes.items()):
             raise ValueError("invalid recovery bundle inventory")
     return raw, record
 
 
 def verify_files(root, names):
-    _, record = asset_record(root, names)
-    if record["pending"] or not record["applied"]:
+    _, record = asset_record(root)
+    if record["pending"] or not record["applied"] or set(record["applied"]) != set(names):
         raise ValueError("recovery bundle publication is incomplete")
     for name, signature in record["applied"].items():
         if asset_digest(read_bytes(external_path(root / name))) != signature:
@@ -95,27 +104,31 @@ def verify_assets(root):
 
 def publish_assets(root, files):
     path = external_path(root / "setup-assets.json")
-    raw, record = asset_record(root, files)
+    raw, record = asset_record(root)
     desired = {name: asset_digest(content) for name, content in files.items()}
-    observed = {name: read_bytes(external_path(root / name)) for name in files}
+    names = set(files) | record["applied"].keys() | record["pending"].keys()
+    if not all(valid_asset_name(name) for name in names) or len({os.path.normcase(n) for n in names}) != len(names):
+        raise ValueError("invalid recovery bundle names")
+    observed = {name: read_bytes(external_path(root / name)) for name in names}
     for name, contents in observed.items():
         accepted = {record["applied"].get(name)}
         if record["pending"]:
-            accepted.add(record["pending"][name])
+            accepted.add(record["pending"].get(name))
         if asset_digest(contents) not in accepted:
             raise ValueError("existing recovery file has no matching ownership: " + name)
-    if record["pending"] and record["pending"] != desired:
-        raise ValueError("resume the unfinished recovery bundle update first")
     if record["applied"] == desired and not record["pending"]:
         verify_files(root, files)
         return
-    pending = json.dumps({"applied": record["applied"], "pending": desired}, sort_keys=True).encode()
+    baseline = {name: asset_digest(data) for name, data in observed.items() if data is not None}
+    pending = json.dumps({"applied": baseline, "pending": desired}, sort_keys=True).encode()
     replace(path, raw, pending)
     for name, content in files.items():
         target = root / name
         replace(target, observed[name], content)
         if os.name != "nt" and name in ("session-start.sh", "p-setup-teardown"):
             external_path(target).chmod(0o700)
+    for name in names - files.keys():
+        replace(root / name, observed[name], None)
     if any(asset_digest(read_bytes(root / name)) != signature for name, signature in desired.items()):
         raise ValueError("recovery bundle readback failed")
     replace(path, pending, json.dumps({"applied": desired, "pending": {}}, sort_keys=True).encode())
