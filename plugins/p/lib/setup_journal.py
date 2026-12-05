@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from external_state import external_path
-from setup_edits import apply_edit, digest, restore_edit
+from setup_edits import apply_edit, digest, encoded, json_object, render, restore_edit, text_of
 from setup_state import read_bytes, replace, save
 
 
@@ -36,6 +36,11 @@ def settle(root, raw, journal, record, name):
             if change is None:
                 raise ValueError("pending setup edit no longer has an original")
             after, _ = change
+        # An older pending intent can name the former whole-document rendering.
+        # Only replay those bytes when the durable intent authenticates them.
+        if (digest(after) != operation["after"] and after is not None
+                and item["kind"] in ("session-hook", "antigravity-hook", "claude-status", "cc-widget")):
+            after = encoded(render(json_object(text_of(after))), data)
         if digest(after) != operation["after"]:
             raise ValueError("pending setup edit has changed")
         replace(target, data, after)
@@ -127,6 +132,10 @@ def teardown(root, raw, journal, record, name):
 
 
 def restore_all(root, raw, journal, selection=None):
+    if selection is not None and selection not in journal["installations"]:
+        if selection in journal.get("torn_down_keys", []):
+            return []
+        return ["unknown installation key: " + selection]
     issues = []
     for key in list(journal["installations"]):
         record = journal["installations"][key]
@@ -151,6 +160,9 @@ def restore_all(root, raw, journal, selection=None):
                 raw, journal = load(root)
                 record = journal["installations"][key]
         if not record["items"]:
+            receipts = journal.setdefault("torn_down_keys", [])
+            if key not in receipts:
+                receipts.append(key)
             del journal["installations"][key]
             raw = save(root, raw, journal)
     return issues

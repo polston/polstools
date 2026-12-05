@@ -9,6 +9,7 @@ import tempfile
 import time
 
 from external_state import external_path
+from setup_inventory import LIMIT, document, strict_json
 
 
 def windows_local_appdata():
@@ -135,6 +136,9 @@ def load(root):
     data = json.loads(raw, object_pairs_hook=unique)
     if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("installations"), dict):
         raise ValueError("unrecognized setup journal")
+    receipts = data.get("torn_down_keys", [])
+    if not isinstance(receipts, list) or not all(isinstance(key, str) for key in receipts):
+        raise ValueError("invalid teardown receipts")
     for record in data["installations"].values():
         if (not isinstance(record, dict) or not isinstance(record.get("items"), dict)
                 or not all(isinstance(item, dict) for item in record["items"].values())
@@ -144,7 +148,60 @@ def load(root):
     return raw, data
 
 
+def dispatch_records(data):
+    active = {}
+    prospective = {}
+    for key, record in data["installations"].items():
+        hook = record["items"].get("session-hook")
+        pending = any(name == "session-hook" for name, _ in record.get("pending_selection", []))
+        if record.get("teardown_requested") or (hook is None and not pending):
+            continue
+        fields = ("harness", "config_root", "pointer", "handler_digest", "store")
+        entry = {field: record[field] for field in fields if field in record}
+        identity = record.get("identity", {})
+        entry["identity"] = {field: identity[field] for field in
+                             ("id", "root", "version", "inventory_reader") if field in identity}
+        prospective[key] = entry
+        if hook is not None and not hook.get("operation"):
+            active[key] = entry
+    # Check capacity before a pending hook can change its host file.
+    dispatch_bytes(prospective)
+    return active
+
+
+def dispatch_bytes(records):
+    result = json.dumps({"installations": records}, sort_keys=True, separators=(",", ":"),
+                        allow_nan=False).encode()
+    if len(result) > LIMIT:
+        raise ValueError("dispatch records exceed hook reader size limit")
+    return result
+
+
+def publish_dispatch(path, previous, records):
+    encoded = dispatch_bytes(records)
+    if previous != encoded:
+        replace(path, previous, encoded)
+    if document(path) != {"installations": records}:
+        raise ValueError("dispatch records failed hook reader verification")
+    return encoded
+
+
 def save(root, previous, data):
     encoded = (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
+    path = root / "dispatch.json"
+    if external_path(path) != path:
+        raise ValueError("dispatch file moved")
+    active = dispatch_records(data)
+    prior = read_bytes(path)
+    # Revoke removed hooks before journal publication. Activate new hooks only
+    # after durable ownership. A retry can finish either interrupted write.
+    if prior is not None:
+        existing = strict_json(prior)["installations"]
+        if existing.keys() - active.keys():
+            if read_bytes(root / "ownership.json") != previous:
+                raise ValueError("ownership journal changed before revocation")
+            retained = {key: existing[key] for key in existing if key in active}
+            prior = publish_dispatch(path, prior, retained)
     replace(root / "ownership.json", previous, encoded)
+    publish_dispatch(path, prior, active)
     return encoded

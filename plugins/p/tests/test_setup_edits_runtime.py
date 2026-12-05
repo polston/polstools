@@ -1,0 +1,105 @@
+"""Byte preservation and bounded standalone dispatch regressions."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_setup
+
+import setup_edits
+import setup_journal
+import setup_state
+
+
+class SettingsTests(unittest.TestCase):
+    def test_crlf_hook_round_trip_after_unrelated_edit(self):
+        hook = {"hooks": [{"command": "fixture --installation-key selected"}]}
+        for group in (b'', b'    "hooks": {},\r\n',
+                      b'    "hooks": {"SessionStart" : [  ]},\r\n',
+                      b'    "hooks": {"SessionStart" : [ {"other" : true} ]},\r\n'):
+            with self.subTest(group=group):
+                original = (b'\xef\xbb\xbf{\r\n' + group + b'    "theme"  :  "dark",\r\n'
+                            b'    "nested": { "order" : [3,  2,1] }\r\n}\r\n')
+                applied, item = setup_edits.apply_edit("session-hook", original, hook)
+                self.assertIn(b'    "theme"  :  "dark",\r\n', applied)
+                self.assertIn(b'    "nested": { "order" : [3,  2,1] }', applied)
+                self.assertIn(hook, json.loads(applied)["hooks"]["SessionStart"])
+                self.assertEqual(original.replace(b'dark', b'light'), setup_edits.restore_edit(
+                    applied.replace(b'dark', b'light'), item))
+
+    def test_hook_removal_preserves_user_spacing_next_to_separator(self):
+        hook = {"hooks": [{"command": "fixture"}]}
+        applied, item = setup_edits.apply_edit("session-hook", b'{"keep" : 1}', hook)
+        edited = applied.replace(b'1,', b'1  ,')
+        self.assertEqual(b'{"keep" : 1  }', setup_edits.restore_edit(edited, item))
+
+    def test_widget_and_legacy_value_preserve_siblings(self):
+        widget = {"metadata": {"p.owner": "skill-activation-v1"}}
+        raw = b'{ "lines" : [[ { "a" : 1 }, { "b":2 } ]], "x" : 3 }'
+        applied, item = setup_edits.apply_edit("cc-widget", raw, widget)
+        self.assertEqual(raw.replace(b': 3', b': 4'), setup_edits.restore_edit(
+            applied.replace(b': 3', b': 4'), item))
+        raw = b'{ "statusLine" : { "new": true },  "theme" : 1 }'
+        item = dict(original=None, applied=None, kind="claude-status", legacy=True,
+                    prior={"present": True, "value": "old"}, desired={"new": True})
+        self.assertEqual(raw.replace(b'{ "new": true }', b'"old"'), setup_edits.restore_edit(raw, item))
+
+    def test_oversized_dispatch_rejected_before_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            state = {"version": 1, "installations": {}}
+            raw = setup_state.save(root, None, state)
+            prior = (root / "dispatch.json").read_bytes()
+            state["installations"]["key"] = {"items": {}, "pending_selection": [["session-hook", {}]],
+                                             "pointer": "x" * setup_state.LIMIT}
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                setup_state.save(root, raw, state)
+            self.assertEqual(raw, (root / "ownership.json").read_bytes())
+            self.assertEqual(prior, (root / "dispatch.json").read_bytes())
+
+    def test_large_journal_dispatch_and_keyed_teardown_from_archive(self):
+        launcher = test_setup.LauncherTests()
+        self.addCleanup(launcher.doCleanups)
+        launcher.setUp()
+        root = launcher.root
+        raw, journal = setup_state.load(root)
+        record = journal["installations"][launcher.key]
+        record["items"].clear()
+        sibling = "b" * 32
+        journal["installations"][sibling] = dict(record, items={"session-hook": {}})
+        target = launcher.config / "settings.json"
+        data = json.loads(target.read_bytes())
+        data["padding"] = "x" * (800 * 1024)
+        original = json.dumps(data, separators=(",", ":")).encode()
+        target.write_bytes(original)
+        hook = {"hooks": [{"command": "fixture --installation-key " + launcher.key}]}
+        setup_journal.apply(root, raw, journal, record, "session-hook", "session-hook", target, hook)
+        self.assertGreater((root / "ownership.json").stat().st_size, 1024 * 1024)
+        self.assertLess((root / "dispatch.json").stat().st_size, 8192)
+        event = b'{"hook_event_name":"SessionStart"}'
+        for key in (launcher.key, sibling):
+            with patch.object(launcher, "key", key):
+                launcher.invoke(event, b'{"value":"ok"}')
+
+        def teardown(key):
+            return subprocess.run([launcher.pin, "-I", "-S", "-B", root / "setup.pyz", "teardown", key],
+                                  capture_output=True, timeout=10)
+
+        applied = target.read_bytes()
+        wrong = teardown(launcher.key + "_bad")
+        self.assertEqual(1, wrong.returncode)
+        self.assertIn(b"unknown installation key", wrong.stderr)
+        self.assertEqual(applied, target.read_bytes())
+        launcher.invoke(event, b'{"value":"ok"}')
+        for _ in range(2):
+            result = teardown(launcher.key)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(original, target.read_bytes())
+        launcher.invoke(event, b'')
+        with patch.object(launcher, "key", sibling):
+            launcher.invoke(event, b'{"value":"ok"}')

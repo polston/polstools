@@ -11,7 +11,7 @@ import sys
 import zipfile
 
 from external_state import external_path
-from setup_state import read_bytes, replace
+from setup_state import dispatch_records, load, publish_dispatch, read_bytes, replace
 
 
 MODULES = ("external_state", "setup_state", "setup_edits", "setup_inventory",
@@ -145,6 +145,10 @@ def install(root, plugin, python):
              launcher: native.encode("utf-8-sig" if windows else "utf-8"),
              "p-setup-teardown" + (ext if windows else ""): teardown.replace("'__POLSTOOLS_PIN__'", literal).encode(
                  "utf-8-sig" if windows else "utf-8")}
+    # An upgraded archive must already be able to serve existing hooks.
+    if not (root / "dispatch.json").exists():
+        _, journal = load(root)
+        publish_dispatch(root / "dispatch.json", None, dispatch_records(journal))
     publish_assets(root, files)
     subprocess.run([python, "-I", "-S", "-B", root / "setup.pyz", "verify"],
                    cwd=root, check=True, capture_output=True, timeout=5)

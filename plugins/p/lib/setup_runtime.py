@@ -15,11 +15,9 @@ def dispatch(root, harness, key, payload):
     event_name = "hookEventName" if harness == "antigravity" else "hook_event_name"
     if not isinstance(event, dict) or event.get(event_name) != "SessionStart":
         raise ValueError("invalid hook payload")
-    record = document(root / "ownership.json")["installations"][key]
-    if record["harness"] != harness or "session-hook" not in record["items"]:
+    record = document(root / "dispatch.json")["installations"][key]
+    if record["harness"] != harness:
         raise ValueError("unknown registration")
-    if record.get("teardown_requested") or record["items"]["session-hook"].get("operation"):
-        raise ValueError("pending hook edit")
     if recorded_install(record) != record["identity"]:
         raise ValueError("installation changed")
     pointer = Path(record["pointer"])
