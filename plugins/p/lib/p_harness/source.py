@@ -14,6 +14,7 @@ session that loads from one keeps valid files after later updates.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 from urllib.parse import urlsplit, urlunsplit
 import re
@@ -238,6 +239,27 @@ def obtain(root, remote, ref, run=common.run_utf8):
     return Source(snapshot, plugin_dir, marketplace, version, commit)
 
 
+def _publish_lock(name, path, marker):
+    try:
+        os.link(name, _external(path))
+        return
+    except OSError as error:
+        unsupported = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV}
+        if error.errno not in unsupported and getattr(error, "winerror", None) not in {1, 50, 1175}:
+            raise
+
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(_external(path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(marker)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        _external(path).unlink()
+        raise
+
+
 @contextlib.contextmanager
 def lock(root):
     """Serialize new updaters and retain the exclusive sentinel understood by v1."""
@@ -263,7 +285,7 @@ def lock(root):
                     handle.flush()
                     os.fsync(handle.fileno())
                 try:
-                    os.link(name, _external(path))
+                    _publish_lock(name, path, marker)
                 except FileExistsError as error:
                     raise LockHeld("another p update is running") from error
                 except OSError as error:
