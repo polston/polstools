@@ -2935,9 +2935,9 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertNotIn("0 -&gt; 0 total", prec_svg)
         self.assertNotIn("0.000/run", prec_svg)
         self.assertIn("Unseen (Held-out) FP / Trial", prec_svg)
-        self.assertIn("0.500/trial (6)", prec_svg)
-        self.assertIn("0.667/trial (4)", prec_svg)
-        # Arm B rate regressed (0.667 > 0.500) despite lower raw count (4 < 6) -> red fill on Arm B bar
+        self.assertIn("0.250/trial (6)", prec_svg)
+        self.assertIn("0.333/trial (4)", prec_svg)
+        # Arm B rate regressed (0.333 > 0.250) despite lower raw count (4 < 6) -> red fill on Arm B bar
         self.assertIn('fill="#f43f5e" fill-opacity="0.9"/><text', prec_svg)
         html_rep = eval_report.render_html_report(
             sc_rep,
@@ -2945,6 +2945,70 @@ class BuildingEvalsTests(unittest.TestCase):
         )
         self.assertIn("FP/run: n/a (incomplete)", html_rep)
         self.assertIn("Total false positives: <strong>n/a (incomplete)</strong>", html_rep)
+
+        # 7. Passing clean_cases without redundant 0/0 arm_*_fp match explicit 0/0 annotations in fp_sign_flip_heldout & per_case_fp_diffs
+        implicit_clean = {
+            "defects": [
+                {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
+                {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 3, "arm_b_fp": 0},
+                {"case": "h2", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 3, "arm_b_fp": 0},
+            ],
+            "clean_cases": [
+                {"case": f"cn{i}", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6}
+                for i in range(1, 5)
+            ],
+        }
+        explicit_clean = json.loads(json.dumps(implicit_clean))
+        for crow in explicit_clean["clean_cases"]:
+            crow["arm_a_fp"] = 0
+            crow["arm_b_fp"] = 0
+        sc_imp = self.bench.score_ab(implicit_clean, min_replicates=6, suite_role="release_gate")
+        sc_exp = self.bench.score_ab(explicit_clean, min_replicates=6, suite_role="release_gate")
+        self.assertEqual(sc_exp["precision"]["fp_sign_flip_heldout"], sc_imp["precision"]["fp_sign_flip_heldout"])
+        self.assertEqual(sc_exp["precision"]["per_case_fp_diffs"], sc_imp["precision"]["per_case_fp_diffs"])
+        self.assertEqual(6, sc_imp["precision"]["fp_sign_flip_heldout"]["n_units"])
+
+        # 8. sequential_check honors release_gate >= 2 held-out cases and clean-negative floors (library + CLI --suite-role)
+        seq_1ho = {
+            "defects": [
+                {"case": f"d{i}", "defect": "o", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6}
+                for i in range(12)
+            ] + [
+                {"case": "h0", "defect": "o", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6},
+            ],
+        }
+        self.assertEqual("stop_supported", self.bench.sequential_check(seq_1ho, split="all")["recommended_action"])
+        seq_rg_blocked = self.bench.sequential_check(seq_1ho, split="all", suite_role="release_gate")
+        self.assertEqual("continue", seq_rg_blocked["recommended_action"])
+        self.assertIn(">= 2 held-out independent cases", seq_rg_blocked["reason"])
+        self.assertIn("clean-negative trials in both arms", seq_rg_blocked["reason"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "seq_rg.json"
+            p.write_text(json.dumps(seq_1ho), encoding="utf-8")
+            r_blk = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "sequential-check", "--results", str(p), "--suite-role", "release_gate"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(1, r_blk.returncode, r_blk.stderr)
+            self.assertEqual("continue", json.loads(r_blk.stdout)["recommended_action"])
+
+            seq_2ho_clean = json.loads(json.dumps(seq_1ho))
+            seq_2ho_clean["suite_role"] = "release_gate"
+            seq_2ho_clean["defects"].append(
+                {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6}
+            )
+            seq_2ho_clean["clean_cases"] = [
+                {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+                {"case": "cn2", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+            ]
+            p.write_text(json.dumps(seq_2ho_clean), encoding="utf-8")
+            r_ok = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "sequential-check", "--results", str(p)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_ok.returncode, r_ok.stderr)
+            self.assertEqual("stop_supported", json.loads(r_ok.stdout)["recommended_action"])
 
     def test_mine_history_wave1_review_regressions(self):
         # 1. _cleanup_worktree only runs git worktree prune when git worktree remove --force fails
@@ -3064,6 +3128,58 @@ class BuildingEvalsTests(unittest.TestCase):
                 ver = pair["verification"]
                 self.assertEqual("fail_to_pass", ver["status"])
                 self.assertEqual(["tests/test_app.py"], ver["overlaid_test_files"])
+
+        # 4. _parse_diff_path strips trailing tab and decodes C-quoted headers; mine_history & -W handle paths with spaces
+        self.assertEqual("my app/calc.py", self.bench._parse_diff_path("a/my app/calc.py\t", "a/"))
+        self.assertEqual("dir\tname/café.py", self.bench._parse_diff_path('"a/dir\\tname/caf\\303\\251.py"\t', "a/"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+            (repo / "my app").mkdir()
+            (repo / "my app" / "calc.py").write_text("def f(x):\n    return x + 1\n", encoding="utf-8")
+            (repo / "my app" / "calc.js").write_text("function div(a, b) {\n  return a / b;\n}\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add spaced files")
+
+            # Modification hunk on Python file with spaces
+            (repo / "my app" / "calc.py").write_text("def f(x):\n    return x + 2\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: patch spaced python file")
+
+            # Pure-addition hunk on JS file with spaces (exercises diff -W header match)
+            (repo / "my app" / "calc.js").write_text("function div(a, b) {\n  if (b === 0) return 0;\n  return a / b;\n}\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: guard zero in spaced js file")
+
+            mined_sp = self.bench.mine_history(repo, limit=10)
+            self.assertEqual(2, len(mined_sp["pairs"]))
+            fix_files = {p["fix_subject"]: p["code_files"] for p in mined_sp["pairs"]}
+            self.assertEqual(["my app/calc.py"], fix_files["fix: patch spaced python file"])
+            self.assertEqual(["my app/calc.js"], fix_files["fix: guard zero in spaced js file"])
+
+        # 5. mine_history passes -M to git show so renames are preserved even under git config diff.renames=false
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+            _git(repo, "config", "diff.renames", "false")
+            (repo / "old_mod.py").write_text("def fn(x):\n    y = x + 1\n    return y\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: add old_mod")
+            intro_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()[:7]
+
+            (repo / "old_mod.py").unlink()
+            (repo / "new_mod.py").write_text("def fn(x):\n    y = x + 2\n    return y\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix: rename and patch mod")
+
+            mined_ren = self.bench.mine_history(repo, limit=10)
+            self.assertEqual(1, len(mined_ren["pairs"]))
+            self.assertTrue(mined_ren["pairs"][0]["intro_sha"].startswith(intro_sha))
 
 
 if __name__ == "__main__":
