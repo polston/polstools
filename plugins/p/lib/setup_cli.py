@@ -19,7 +19,8 @@ import setup_bundle
 from setup_edits import digest, restore_edit
 from setup_inventory import config_root, document, enabled_install, recorded_install
 import setup_journal
-from setup_state import file_lock, replace, dispatch_records, load, read_bytes, save, setup_lock, setup_root as default_setup_root, windows_local_appdata
+from setup_runtime import registered_roots, registry_lock, registry_path, setup_directory, update_registry
+from setup_state import dispatch_records, load, read_bytes, save, setup_lock, setup_root as default_setup_root, windows_local_appdata
 from workflow_badge import workflow_root
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -89,45 +90,41 @@ def setup_root(override=None):
     explicit_root = override or os.environ.get("POLSTOOLS_STATE_DIR")
     if explicit_root and not Path(explicit_root).is_absolute():
         raise ValueError("setup state root must be absolute")
-    return external_path(explicit_root) if explicit_root else default_setup_root()
-
-
-def registry_path():
-    return default_setup_root().parent / "known-setup-roots.json"
-
-
-def registry_lock():
-    return file_lock(registry_path().with_suffix(".lock"), 15)
-
-
-def registered_roots():
-    path = registry_path()
-    if external_path(path) != path:
-        raise ValueError("setup registry moved")
-    raw = read_bytes(path)
-    values = json.loads(raw) if raw is not None else []
-    if not isinstance(values, list):
-        raise ValueError("invalid setup registry")
-    roots = set()
-    for value in values:
-        if not isinstance(value, str) or not Path(value).is_absolute() or external_path(value) != Path(value):
-            raise ValueError("invalid registered setup directory")
-        roots.add(Path(value))
-    return raw, roots
-
-
-def update_registry(root, include):
-    raw, roots = registered_roots()
-    if include:
-        roots.add(root)
-    else:
-        roots.discard(root)
-    data = json.dumps(sorted(map(str, roots))).encode() if roots else None
-    replace(registry_path(), raw, data)
+    return setup_directory(external_path(explicit_root) if explicit_root else default_setup_root())
 
 
 def known_roots(selected):
-    return sorted(registered_roots()[1] | {default_setup_root(), selected})
+    roots = registered_roots()[1] | {default_setup_root(), selected}
+    if os.environ.get("POLSTOOLS_STATE_DIR"):
+        roots.add(setup_root())
+    return sorted(roots)
+
+
+def profile_records(journal, harness, config):
+    return [(key, record) for key, record in journal["installations"].items()
+            if record["harness"] == harness and Path(record["config_root"]) == config]
+
+
+def owner_for(root, harness, config, target=None):
+    """Resolve journal claims while the caller holds the registry lock."""
+    owners = set()
+    for directory in known_roots(root):
+        _, journal = load(directory)
+        if profile_records(journal, harness, config):
+            owners.add(directory)
+        if target is not None and any(
+            Path(item["target"]) == target
+            for record in journal["installations"].values() for item in record["items"].values()
+        ):
+            owners.add(directory)
+        if target is not None and any(
+            Path(receipt["target"]) == target
+            for receipts in journal.get("legacy_imports", {}).values() for receipt in receipts.values()
+        ):
+            owners.add(directory)
+    if len(owners) > 1:
+        raise ValueError("conflicting setup owners: " + ", ".join(map(str, sorted(owners))))
+    return next(iter(owners), None)
 
 
 def diagnostics(root, journal):
@@ -187,8 +184,7 @@ def handler_digest(pointer):
 
 
 def record_for(journal, harness, config):
-    matches = [(key, record) for key, record in journal["installations"].items()
-               if record["harness"] == harness and Path(record["config_root"]) == config]
+    matches = profile_records(journal, harness, config)
     if len(matches) > 1:
         raise ValueError("multiple setup identities match this harness root")
     return matches[0] if matches else (uuid.uuid4().hex, None)
@@ -261,6 +257,8 @@ def apply_selected(args, root):
     if not any((args.statusline, args.hook, args.terminal)):
         if args.store:
             raise ValueError("--store requires a selected setup feature")
+        if root != default_setup_root():
+            update_registry(root, True)
         return import_legacy(root, args.legacy_target)
     store = selected_store(args.store)
     if args.hook and (sys.platform, args.harness) not in HOOKS:
@@ -284,8 +282,13 @@ def apply_selected(args, root):
                 external_path(ctl.ccstatusline_config_path(current, ctl.paths()))
         else:
             external_path(config / "config.toml")
+    owner = owner_for(root, args.harness, config)
+    if owner is not None and owner != root:
+        raise ValueError(f"{args.harness} profile already owned by setup root {owner}")
     identity = enabled_install(args.harness, config)
     pin = setup_bundle.pin_python()
+    if root != default_setup_root():
+        update_registry(root, True)
     with setup_lock(root):
         if selected_store(args.store) != store:
             raise ValueError("workflow store moved during setup")
@@ -442,18 +445,21 @@ def main(argv=None):
             print(f"{message}: {detail}")
         return int(bool(issues))
     with registry_lock():
-        if root != default_setup_root():
+        if args.operation == "apply":
+            return apply_selected(args, root)
+        custom = root != default_setup_root()
+        if custom and args.operation == "reconcile":
+            # A standalone teardown may have finished since update discovered this directory.
+            if args.scope is not None and not load(root)[1]["installations"]:
+                return 0
             update_registry(root, True)
-            result = mutate(args, root)
-            if args.operation == "teardown" and not result and not load(root)[1]["installations"]:
-                update_registry(root, False)
-            return result
-        return mutate(args, root)
+        result = mutate(args, root)
+        if custom and not result and not load(root)[1]["installations"]:
+            update_registry(root, False)
+        return result
 
 
 def mutate(args, root):
-    if args.operation == "apply":
-        return apply_selected(args, root)
     if args.operation == "reconcile":
         return reconcile(root, json.loads(args.scope) if args.scope is not None else None)
     if not (root / "ownership.json").exists():

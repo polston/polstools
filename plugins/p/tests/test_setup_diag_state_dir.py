@@ -27,6 +27,7 @@ class SetupConsumersTests(unittest.TestCase):
                                       "CLAUDE_CONFIG_DIR": str(self.config),
                                       "RETRO_HOME": str(self.base / "retro"),
                                       "CODEX_HOME": str(self.base / "codex"),
+                                      "XDG_STATE_HOME": str(self.base / "state"),
                                       "LOCALAPPDATA": str(self.base / "local"),
                                       "STATUSLINE_STATE_DIR": str(self.base / "statusline"),
                                       **home_vars(self.base)})
@@ -39,6 +40,7 @@ class SetupConsumersTests(unittest.TestCase):
 
     def test_interactive_hook_forwards_setup_root(self):
         root = self.base / "interactive"
+        self.assertEqual(0, setup_cli.main(["teardown"]))
         with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="hook"):
             self.assertEqual(0, setup_cli.main(["--setup-root", str(root)]))
         records = json.loads((root / "dispatch.json").read_bytes())["installations"]

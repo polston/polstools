@@ -42,8 +42,8 @@ def import_owned(root, ctl, identified=None, scope=None):
             raise ValueError("identified target contradicts recorded legacy path")
         historical[name] = str(target)
         targets[name] = target
-    from setup_cli import handler_digest, record_for
-    from setup_inventory import config_root, enabled_install
+    from setup_cli import default_setup_root, handler_digest, owner_for, record_for
+    from setup_inventory import enabled_install
     import setup_bundle
     from workflow_badge import workflow_root
     unresolved = []
@@ -63,11 +63,17 @@ def import_owned(root, ctl, identified=None, scope=None):
                 entry["harness"] == h and Path(entry["config_root"]) == config for entry in scope
             ):
                 continue
+            bound = historical.get(harness)
+            target = Path(bound) if bound and Path(bound).is_absolute() else None
+            owner = owner_for(root, h, config, target)
+            if owner is None:
+                owner = default_setup_root() if scope is not None else root
+            if owner != root:
+                continue
             if harness in imported:
                 if harness in historical and imported[harness]["target"] != historical[harness]:
                     raise ValueError("legacy target contradicts its durable import")
                 continue
-            bound = historical.get(harness)
             if not bound or not Path(bound).is_absolute():
                 unresolved.append(harness)
                 continue

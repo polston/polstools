@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-from external_state import UnsafePath, fixed_external
+from external_state import UnsafePath, external_path, fixed_external
 from setup_inventory import bounded, document, recorded_install, strict_json
 
 
@@ -52,6 +52,52 @@ def dispatch(root, harness, key, payload):
     return encoded
 
 
+def setup_directory(path):
+    if path.exists() and not path.is_dir():
+        raise ValueError("setup root must be a directory")
+    return path
+
+
+def registry_path():
+    from setup_state import setup_root as default_setup_root
+    return default_setup_root().parent / "known-setup-roots.json"
+
+
+def registry_lock():
+    from setup_state import file_lock
+    return file_lock(registry_path().with_suffix(".lock"), 15)
+
+
+def registered_roots():
+    from setup_state import read_bytes
+    path = registry_path()
+    if external_path(path) != path:
+        raise ValueError("setup registry moved")
+    raw = read_bytes(path)
+    values = json.loads(raw) if raw is not None else []
+    if not isinstance(values, list):
+        raise ValueError("invalid setup registry")
+    roots = set()
+    for value in values:
+        if not isinstance(value, str) or not Path(value).is_absolute() or external_path(value) != Path(value):
+            raise ValueError("invalid registered setup directory")
+        roots.add(setup_directory(Path(value)))
+    return raw, roots
+
+
+def update_registry(root, include):
+    from setup_state import replace
+    raw, roots = registered_roots()
+    if include:
+        if external_path(root) != root:
+            raise ValueError("setup directory moved")
+        roots.add(setup_directory(root))
+    else:
+        roots.discard(root)
+    data = json.dumps(sorted(map(str, roots))).encode() if roots else None
+    replace(registry_path(), raw, data)
+
+
 def entry():
     root = Path(sys.argv[0]).resolve().parent
     args = sys.argv[1:]
@@ -66,9 +112,11 @@ def entry():
         from setup_state import load, setup_lock
         if len(args) > 2:
             return 2
-        with setup_lock(root):
+        with registry_lock(), setup_lock(root):
             raw, journal = load(root)
             errors = restore_all(root, raw, journal, args[1] if len(args) == 2 else None)
+            if not errors and not load(root)[1]["installations"]:
+                update_registry(root, False)
         for issue in errors:
             print(issue, file=sys.stderr)
         return int(bool(errors))
