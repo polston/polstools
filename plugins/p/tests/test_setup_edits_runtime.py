@@ -1,6 +1,7 @@
 """Byte preservation and bounded standalone dispatch regressions."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -61,6 +62,39 @@ class SettingsTests(unittest.TestCase):
                 setup_state.save(root, raw, state)
             self.assertEqual(raw, (root / "ownership.json").read_bytes())
             self.assertEqual(prior, (root / "dispatch.json").read_bytes())
+
+    def test_relocated_store_stops_before_handler_reads_mirror(self):
+        import setup_cli
+        import setup_runtime
+        from workflow_badge import mirror_bytes
+
+        fixture = test_setup.LauncherTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.handler.write_text("def handle(event, store, harness):\n"
+                                   "    from workflow_badge import read_nudge\n"
+                                   "    return read_nudge(store)\n")
+        store = fixture.base / "external"
+        store.mkdir()
+        root = fixture.base / "applied"
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(fixture.config)}):
+            self.assertEqual(0, setup_cli.main(["apply", "--hook", "--store", str(store),
+                                               "--setup-root", str(root)]))
+        key, = json.loads((root / "dispatch.json").read_bytes())["installations"]
+        checkout = fixture.base / "checkout"
+        store.rename(checkout)
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        (checkout / "nudge-state-v2.json").write_text(json.dumps({
+            "schema_version": 2, "due_timestamps": [], "pilot_timestamps": [],
+            "last_retro_at": None, "generation": "sample"}))
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(store), str(checkout)], check=True)
+        else:
+            store.symlink_to(checkout, target_is_directory=True)
+        with patch("workflow_badge.mirror_bytes", wraps=mirror_bytes) as read:
+            result = setup_runtime.dispatch(root, "claude", key, b'{"hook_event_name":"SessionStart"}')
+            self.assertEqual(b"", result)
+            read.assert_not_called()
 
     def test_large_journal_dispatch_and_keyed_teardown_from_archive(self):
         launcher = test_setup.LauncherTests()

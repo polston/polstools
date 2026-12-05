@@ -272,7 +272,7 @@ def apply_selected(args, root):
             raise ValueError("installation changed during setup")
         setup_journal.prepare(root, raw, journal, record, surfaces)
     print("Setup verified for", args.harness, key)
-    print("Standalone teardown:", root / ("p-setup-teardown.ps1" if os.name == "nt" else "p-setup-teardown"))
+    print("Standalone teardown:", root / ("p-setup-teardown.cmd" if os.name == "nt" else "p-setup-teardown"))
     return 0
 
 
@@ -368,8 +368,8 @@ def main(argv=None):
         if not selections:
             return 0
         options = ["apply", "--harness", args.harness]
-        if explicit_root:
-            options.extend(("--setup-root", explicit_root))
+        if args.setup_root:
+            options.extend(("--setup-root", args.setup_root))
         if args.store:
             options.extend(("--store", str(args.store)))
         for target in args.legacy_target:
