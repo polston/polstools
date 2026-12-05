@@ -1,5 +1,6 @@
 """Linux wrapper discovery pins an external executable without running a launcher."""
 
+import contextlib
 import os
 from pathlib import Path
 import sys
@@ -36,8 +37,6 @@ class WrapperTests(unittest.TestCase):
         return target
 
     def test_project_binary_and_wrapper_target_are_skipped(self):
-        import contextlib
-
         project = self.root / "project"
         local = self.native(project / "tools/codex")
         trusted = self.native(self.root / "bin/codex")
@@ -47,6 +46,29 @@ class WrapperTests(unittest.TestCase):
                                            self.wrapper.parent, trusted.parent)))
         with contextlib.chdir(project), patch.dict(os.environ, PATH=search):
             self.assertEqual(setup_inventory.codex_inventory_reader(), str(trusted))
+
+    def test_home_accepts_trusted_native_reader(self):
+        trusted = self.native(self.root / "bin/codex")
+        local = self.native(self.root.parent / "tools/codex")
+        with contextlib.chdir(self.root.parent):
+            search = os.pathsep.join(map(str, (local.parent, trusted.parent)))
+            with patch.dict(os.environ, PATH=search):
+                self.assertEqual(setup_inventory.codex_inventory_reader(), str(trusted))
+            with patch.dict(os.environ, PATH="", P_UPDATE_CODEX=str(trusted)):
+                self.assertEqual(setup_inventory.codex_inventory_reader(), str(trusted))
+                (trusted.parent / ".git").mkdir()
+                with self.assertRaises(ValueError):
+                    setup_inventory.codex_inventory_reader()
+
+    def test_unpacked_project_reader_is_rejected(self):
+        project = self.root.parent / "unpacked"
+        local = self.native(project / "tools/codex")
+        with contextlib.chdir(project), patch.dict(os.environ, PATH=str(local.parent)):
+            with self.assertRaises(ValueError):
+                setup_inventory.codex_inventory_reader()
+        with contextlib.chdir(self.root.parent), patch.dict(os.environ, P_UPDATE_CODEX=str(local)):
+            with self.assertRaises(ValueError):
+                setup_inventory.codex_inventory_reader()
 
     def test_node_layouts(self):
         self.write_wrapper("#!/usr/bin/env node\nthrow Error('wrapper executed');\n")
