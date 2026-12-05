@@ -1,6 +1,8 @@
 import json
 import os
 from pathlib import Path
+import subprocess
+import shutil
 import tempfile
 import tomllib
 import unittest
@@ -10,6 +12,16 @@ from test_statusline import PLUGIN_ROOT, load_ctl
 
 
 class CodexMigrationTests(unittest.TestCase):
+    def test_posix_renderer_preserves_dollar_in_path(self):
+        ctl = load_ctl()
+        path = Path(tempfile.gettempdir()) / "$archive" / "renderer.py"
+        with patch.object(ctl, "IS_WINDOWS", False):
+            command = ctl.renderer_command(path)
+        shell = shutil.which("sh") or shutil.which("sh", path=r"C:\Program Files\Git\bin")
+        result = subprocess.check_output([shell, "-c", "python3() { printf '%s' \"$1\"; }; " + command],
+                                         env={**os.environ, "archive": "expanded"}, text=True)
+        self.assertEqual(path.resolve().as_posix(), result)
+
     def test_status_line_before_array_tables_round_trips(self):
         ctl = load_ctl()
         original = '[tui]\ntheme = "dark"\n[[skills.config]]\nname = "one"\n[[skills.config]]\nname = "two"\n'

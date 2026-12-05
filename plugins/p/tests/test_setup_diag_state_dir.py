@@ -32,7 +32,7 @@ class SetupConsumersTests(unittest.TestCase):
                                       **home_vars(self.base)})
         env.start()
         self.addCleanup(env.stop)
-        self.apply_hook()
+        self.assertEqual(0, setup_cli.main(["apply", "--hook", "--setup-root", str(self.root)]))
 
     def apply_hook(self):
         self.assertEqual(0, setup_cli.main(["apply", "--harness", "claude", "--hook"]))
@@ -88,7 +88,21 @@ class SetupConsumersTests(unittest.TestCase):
                 record["pointer"] = str(pointer)
         setup_state.save(self.root, raw, journal)
         source.prune(store, [], now=1)
+        del os.environ["POLSTOOLS_STATE_DIR"]
         update = load_update()
+        identity = setup_cli.enabled_install("claude", self.config)
+        copy = SimpleNamespace(root=identity["root"], version=identity["version"])
+        passed = [(SimpleNamespace(setup_harness="claude"), None, None, [copy])]
+        obtained = self.base / "obtained"
+        active_install = self.config / "plugins/cache/polstools/p/2"
+        shutil.copytree(setup_cli.PLUGIN, active_install, dirs_exist_ok=True)
+        for manifest in ("plugin.json", ".claude-plugin/plugin.json"):
+            shutil.copy2(installed / manifest, active_install / manifest)
+        shutil.copytree(active_install, obtained)
+        self.assertFalse(update.scoped_reconcile(SimpleNamespace(plugin_dir=obtained), passed))
+        records = setup_state.load(self.root)[1]["installations"].values()
+        active = next(record for record in records if record["config_root"] == str(self.config))
+        self.assertEqual(str(obtained), active["pointer"])
         self.assertFalse(update.locked_prune(store, SimpleNamespace(repo_root=self.base / "current"), set(), []))
         self.assertTrue(pointer.exists())
         self.assertFalse(obsolete.exists())
