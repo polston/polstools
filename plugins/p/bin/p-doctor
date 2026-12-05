@@ -290,8 +290,8 @@ def _run_plugin_tool(argv, runner):
 
 
 def setup_checks():
-    from setup_cli import agy_status, diagnostics
-    from setup_state import load, setup_root
+    from setup_cli import agy_status, diagnostics, setup_root
+    from setup_state import load
     try:
         root = setup_root()
         _, journal = load(root)

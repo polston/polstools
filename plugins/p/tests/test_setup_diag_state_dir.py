@@ -1,0 +1,87 @@
+"""Exercise setup consumers against the same external state directory."""
+import json
+import os
+from home_env import home_vars
+import shutil
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import test_setup
+from test_doctor import load_doctor
+from test_update import load_update
+import setup_cli
+import setup_state
+from p_harness import source
+
+
+class SetupConsumersTests(unittest.TestCase):
+    def setUp(self):
+        fixture = test_setup.LauncherTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.base = fixture.base
+        self.config = fixture.config
+        self.root = self.base / "custom"
+        env = patch.dict(os.environ, {"POLSTOOLS_STATE_DIR": str(self.root),
+                                      "CLAUDE_CONFIG_DIR": str(self.config),
+                                      "RETRO_HOME": str(self.base / "retro"),
+                                      "CODEX_HOME": str(self.base / "codex"),
+                                      "LOCALAPPDATA": str(self.base / "local"),
+                                      "STATUSLINE_STATE_DIR": str(self.base / "statusline"),
+                                      **home_vars(self.base)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.apply_hook()
+
+    def apply_hook(self):
+        self.assertEqual(0, setup_cli.main(["apply", "--harness", "claude", "--hook"]))
+
+    def test_stale_dispatch_is_reported_and_repaired(self):
+        path = self.root / "dispatch.json"
+        expected = path.read_bytes()
+        doctor = load_doctor()
+        for data in (None, b"invalid", b'{"installations":{}}'):
+            with self.subTest(data=data):
+                if data is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(data)
+                self.assertEqual(1, setup_cli.main(["check"]))
+                check = doctor.setup_checks()[0]
+                self.assertEqual("FAIL", check.status)
+                self.assertIn("dispatch", check.summary)
+        self.assertEqual(0, setup_cli.main(["reconcile"]))
+        self.assertEqual(expected, path.read_bytes())
+        self.assertEqual(0, setup_cli.main(["check"]))
+        self.assertEqual("PASS", doctor.setup_checks()[0].status)
+
+    def test_prune_keeps_sibling_snapshot_after_retention(self):
+        sibling = self.base / "sibling"
+        shutil.copytree(self.config, sibling)
+        settings = sibling / "settings.json"
+        settings.write_text('{"enabledPlugins":{"p@polstools":true}}')
+        inventory = sibling / "plugins/installed_plugins.json"
+        doc = json.loads(inventory.read_bytes())
+        installed = sibling / "plugins/cache/polstools/p/2"
+        doc["plugins"]["p@polstools"][0]["installPath"] = str(installed)
+        inventory.write_text(json.dumps(doc))
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(sibling)}):
+            self.apply_hook()
+        store = self.base / "store"
+        snapshots = store / "marketplace/snapshots"
+        snapshot = snapshots / ("a" * 40)
+        pointer = snapshot / "plugins/p"
+        shutil.copytree(installed, pointer)
+        obsolete = snapshots / ("b" * 40)
+        obsolete.mkdir()
+        raw, journal = setup_state.load(self.root)
+        for record in journal["installations"].values():
+            if record["config_root"] == str(sibling):
+                record["pointer"] = str(pointer)
+        setup_state.save(self.root, raw, journal)
+        source.prune(store, [], now=1)
+        update = load_update()
+        self.assertFalse(update.locked_prune(store, SimpleNamespace(repo_root=self.base / "current"), set(), []))
+        self.assertTrue(pointer.exists())
+        self.assertFalse(obsolete.exists())
