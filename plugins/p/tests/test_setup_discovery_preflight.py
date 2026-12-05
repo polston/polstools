@@ -165,23 +165,26 @@ class DiscoveryTests(unittest.TestCase):
         roots = ("APPDATA", "LOCALAPPDATA") if os.name == "nt" else ("HOME",)
         executable = "python.exe" if os.name == "nt" else "bin/python3"
         layout = Path("uv/python") if os.name == "nt" else Path(".local/share/uv/python")
-        env = dict(os.environ, APPDATA="", LOCALAPPDATA="", HOME=str(self.base),
+        env = dict(os.environ, APPDATA=str(self.base / "roaming"), LOCALAPPDATA=str(self.base / "local"),
+                   HOME=str(self.base),
                    USERPROFILE=str(self.base), POLSTOOLS_PYTHON="", POLSTOOLS_STATE_DIR=str(self.setup),
                    CLAUDE_CONFIG_DIR=str(self.base / "claude"), MARKER=marker.as_posix())
         for key in roots:
             for root, cwd, trusted in ((self.base / key, self.repo, True),
                                        (self.repo, self.base / key, False),
-                                       (self.base / key, self.base / key, False)):
+                                       (self.base / key, self.base if os.name == "nt" else self.base / key, True)):
                 with self.subTest(key=key, root=root, cwd=cwd):
+                    marker.unlink(missing_ok=True)
                     candidate = root / layout / "cpython-3.12" / executable
                     candidate.parent.mkdir(parents=True, exist_ok=True)
-                    candidate.write_bytes(b'#!/bin/sh\necho "$1 $2 $3 $4" >> "$MARKER"\necho 1\n')
+                    candidate.write_bytes(b'#!/bin/sh\necho "$1 $2 $3 $4" >> "$MARKER"\nexec "$TEST_PYTHON" "$@"\n')
                     candidate.chmod(0o700)
-                    result = self.launcher(["check"], dict(env, **{key: str(root)}), cwd)
+                    result = self.launcher(["check"], dict(env, TEST_PYTHON=Path(sys.executable).as_posix(),
+                                                           **{key: str(root)}), cwd)
                     if trusted:
                         self.assertEqual(0, result.returncode, result.stderr)
+                        self.assertIn(b"Owned installations:", result.stdout)
                         self.assertEqual(["-I -S -B -c", "-I -S -B -B"], marker.read_text().splitlines())
-                        marker.unlink()
                     else:
                         self.assertFalse(marker.exists())
 
