@@ -52,11 +52,11 @@ class DiscoveryTests(unittest.TestCase):
             self.assertFalse(registry.exists())
             self.assertFalse(self.setup.exists())
 
-    def launcher(self, options, env, cwd=None):
+    def launcher(self, options, env, cwd=None, trace=False):
         shell = shutil.which("sh")
         if not shell and os.name == "nt":
             shell = str(Path(shutil.which("git")).parents[1] / "bin/sh.exe")
-        return subprocess.run([shell, str(PLUGIN / "bin/python-launcher"), "-B",
+        return subprocess.run([shell, *(["-x"] if trace else []), str(PLUGIN / "bin/python-launcher"), "-B",
                                (PLUGIN / "bin/p-setup").as_posix(), *options],
                               cwd=cwd, env=env, capture_output=True, timeout=30)
 
@@ -97,7 +97,13 @@ class DiscoveryTests(unittest.TestCase):
         def run(options, **overrides):
             return self.launcher(options, dict(env, **overrides))
 
-        self.assertEqual(0, run(["check"]).returncode)
+        # All missing destinations have the same existing ancestor. The
+        # interpreter has its own check after preflight completes.
+        result = self.launcher(["check"], env, trace=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn(b"//HEAD", result.stderr)
+        self.assertEqual(2, sum(line.endswith(b" rev-parse --git-dir")
+                                for line in result.stderr.splitlines()))
         self.assertGreaterEqual(len(marker.read_text().splitlines()), 1)
         marker.unlink()
         bare = self.base / "bare"
@@ -164,14 +170,18 @@ class DiscoveryTests(unittest.TestCase):
                 try:
                     host_file.symlink_to(target)
                 except OSError as error:
-                    if getattr(error, "winerror", None) == 1314:
-                        self.skipTest("creating a file symlink requires Windows Developer Mode or privilege")
-                    raise
+                    if getattr(error, "winerror", None) != 1314:
+                        raise
+                    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", host_file, target.parent],
+                                   capture_output=True, check=True)
                 result = self.launcher(["apply", "--harness", harness], env)
                 self.assertEqual(2, result.returncode, result.stderr)
                 self.assertIn(b"requires external state and target paths", result.stderr)
                 self.assertFalse(marker.exists())
-                host_file.unlink()
+                if host_file.is_junction():
+                    host_file.rmdir()
+                else:
+                    host_file.unlink()
 
     def test_setup_discovers_only_external_uv_python(self):
         marker = self.base / "calls"

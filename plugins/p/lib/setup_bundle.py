@@ -178,18 +178,27 @@ def publish_assets(root, files):
     replace(path, pending, json.dumps({"applied": desired, "pending": {}}, sort_keys=True).encode())
 
 
-def posix_teardown(utility):
+def posix_teardown(utility, root, python):
     script = """#!/bin/sh
 set -eu
-dir=${0%/*}
+case $0 in
+    /*) entry=$0 ;;
+    *) physical=$(pwd -P) || exit 2
+       [ "$physical" = "$(pwd -L)" ] || exit 2
+       entry=$physical/$0 ;;
+esac
+dir=${entry%/*}
+logical=$(__REALPATH__ -es -- "$dir") || exit 2
+dir=$(__REALPATH__ -e -- "$dir") || exit 2
+[ "$dir" = "$logical" ] && [ "$dir" = '__POLSTOOLS_ROOT__' ] || exit 2
 expected='__POLSTOOLS_PIN__'
 external_directory() {
     cursor=$(__REALPATH__ -e -- "$1") || return 1
     [ "$cursor" = "$1" ] || return 1
     while :; do
         case $cursor in */.[gG][iI][tT]) return 1 ;; esac
-        [ ! -e "$cursor/.git" ] && [ ! -L "$cursor/.git" ] || return 1
-        if [ -f "$cursor/HEAD" ] && { [ -d "$cursor/objects" ] || [ -f "$cursor/commondir" ]; }; then
+        [ ! -e "${cursor%/}/.git" ] && [ ! -L "${cursor%/}/.git" ] || return 1
+        if [ -f "${cursor%/}/HEAD" ] && { [ -d "${cursor%/}/objects" ] || [ -f "${cursor%/}/commondir" ]; }; then
             return 1
         fi
         [ "$cursor" != / ] || break
@@ -210,15 +219,16 @@ done
 [ -x "$expected" ] && printf %s "$expected" | __CMP__ -s - "$dir/python.pin" || exit 2
 exec "$expected" -I -S -B "$dir/setup.pyz" teardown "$@"
 """
-    for name in ("realpath", "git", "env", "cmp"):
-        script = script.replace(f"__{name.upper()}__", shlex.quote(str(utility(name))))
-    return script
+    literals = {f"__{name.upper()}__": utility(name) for name in ("realpath", "git", "env", "cmp")}
+    literals.update({"'__POLSTOOLS_ROOT__'": root, "'__POLSTOOLS_PIN__'": python})
+    return re.sub("|".join(literals), lambda match: shlex.quote(str(literals[match[0]])), script)
 
 
 def install(root, plugin, python, include_hook=True):
     windows = os.name == "nt"
     ext = ".ps1" if windows else ".sh"
     launcher = "session-start" + ext
+    literal = ("'" + str(python).replace("'", "''") + "'") if windows else shlex.quote(str(python))
     if windows:
         teardown = """$ErrorActionPreference = 'Stop'
 $pinFile = Join-Path $PSScriptRoot 'python.pin'
@@ -242,12 +252,11 @@ foreach ($root in $PSScriptRoot, [IO.Path]::GetDirectoryName($pin)) {
 if ([IO.File]::ReadAllText($pinFile) -cne $pin) { exit 2 }
 & $pin -I -S -B $archive teardown @args
 exit $LASTEXITCODE
-"""
+""".replace("'__POLSTOOLS_PIN__'", literal)
     else:
-        teardown = posix_teardown(system_utility)
-    literal = ("'" + str(python).replace("'", "''") + "'") if windows else shlex.quote(str(python))
+        teardown = posix_teardown(system_utility, root, python)
     files = {"setup.pyz": archive(plugin), "python.pin": str(python).encode(),
-             "p-setup-teardown" + (ext if windows else ""): teardown.replace("'__POLSTOOLS_PIN__'", literal).encode(
+             "p-setup-teardown" + (ext if windows else ""): teardown.encode(
                  "utf-8-sig" if windows else "utf-8")}
     if include_hook:
         template = (plugin / "renderer" / launcher).read_text(encoding="utf-8")
