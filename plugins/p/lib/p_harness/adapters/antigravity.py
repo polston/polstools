@@ -145,6 +145,7 @@ def list_plugins(ctx, executable):
 
 
 class AntigravityAdapter(HarnessAdapter):
+    setup_harness = "antigravity"
     name = "agy"
     label = "Antigravity"
     doctor_order = 30

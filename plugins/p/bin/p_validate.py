@@ -329,6 +329,10 @@ def validate_package(plugin_root):
         "Antigravity plugin manifest",
         errors,
     )
+    if any(manifest is not None and "hooks" in manifest for manifest in (claude, codex, agy)) or (
+        plugin_root / "hooks" / "hooks.json"
+    ).exists():
+        errors.append("SessionStart registration must require explicit setup")
     if claude is not None:
         for field in ("name", "version", "description"):
             if not _non_empty(claude.get(field)):
@@ -605,7 +609,11 @@ def smoke_relocated_copy(plugin_root):
             "P_SKILL_SKIP_STATUS_SYNC": "1",
             "CODEX_THREAD_ID": "p-validate-smoke",
         })
+        for name in ("HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_STATE_HOME", "RETRO_HOME",
+                     "CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+            env[name] = str(Path(tmp) / "profile" / name)
         commands = (
+            [sys.executable, "-I", "-S", "-B", str(copy_root / "bin" / "p-setup"), "check"],
             [sys.executable, "-B", str(copy_root / "bin" / "skill-profile-ctl"), "validate"],
         )
         for command in commands:
@@ -618,9 +626,9 @@ def smoke_relocated_copy(plugin_root):
                 capture_output=True,
             )
             if result.returncode != 0:
-                errors.append(
-                    "relocated-copy command failed: " + Path(command[2]).name
-                )
+                errors.append("relocated-copy command failed: " + Path(command[-2]).name)
+            if command[-1] == "check" and (Path(tmp) / "profile").exists():
+                errors.append("read-only setup check created profile state")
         return errors
 
 

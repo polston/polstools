@@ -41,6 +41,25 @@ agy plugin install ./plugins/p
 
 Start a new session after installing or updating. Invoke skills explicitly as `/p:<skill>` in Claude Code and Antigravity, or `$p:<skill>` in Codex. On Antigravity, prefer `/p:<skill>` over `/<skill>` because seven legacy names exist as both commands and skills.
 
+## Configure and recover host settings
+
+Installation leaves host settings alone. From this checkout, run the read-only check or start the interactive selector with no arguments.
+
+```sh
+sh plugins/p/bin/python-launcher -B plugins/p/bin/p-setup check
+sh plugins/p/bin/python-launcher -B plugins/p/bin/p-setup
+```
+
+Choose a harness and its settings explicitly. For example, this command opts the current Codex installation into the status line.
+
+```sh
+sh plugins/p/bin/python-launcher -B plugins/p/bin/p-setup apply --harness codex --statusline
+```
+
+The selector lists the SessionStart and terminal options available on that host. Codex prompts for native hook review before its first run. Antigravity manages its own status line. With no selections, `apply` only examines a legacy rollback. Identify ambiguous original paths with `--legacy-target codex=PATH`, `--legacy-target claude=PATH` or `--legacy-target ccstatusline=PATH`, using an absolute path for each.
+
+`reconcile` verifies existing selections. `teardown --installation-key KEY` restores one installation. Omitting the key restores every recorded installation. Setup reports conflicts and keeps the original settings available for recovery. After native uninstall, use `p-setup-teardown.ps1` under `%LOCALAPPDATA%\polstools\setup` on Windows or `p-setup-teardown` under `${XDG_STATE_HOME:-$HOME/.local/state}/polstools/setup` on Linux. Pass the installation key as its sole argument to recover one installation.
+
 ## Diagnose
 
 Run `/p:doctor` (Claude Code, Antigravity) or `$p:doctor` (Codex). From a checkout, compare live installations directly against your working tree:

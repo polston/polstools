@@ -6,11 +6,15 @@ evaluates stored due timestamps on read.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import stat
 import tempfile
+
+from lib.external_state import external_path
+from lib.workflow_badge import mirror_bytes
 
 from .pilot_followup import followups as pilot_followups
 from .records import canonical, strict_loads, timestamp, utc_now
@@ -175,41 +179,86 @@ def nudge_state(
     }
 
 
-def write_nudge_cache(store, *, now=None):
-    """Atomically write the lightweight, content-free nudge cache beside the store."""
+def _encode(payload):
+    return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _generation(path):
     try:
-        state = nudge_state(store, now=now)
-        cache_path = Path(store.root) / NUDGE_FILENAME
-        if cache_path.is_symlink():
-            return None
-        payload = {
-            "schema_version": 1,
-            "updated_at": state["checked_at"],
-            "due_timestamps": state["due_timestamps"],
-            "noisy_categories": state["noisy_categories"],
-        }
-        encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        fd, temp_name = tempfile.mkstemp(
-            prefix="." + NUDGE_FILENAME + ".", suffix=".tmp", dir=cache_path.parent
-        )
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(encoded)
-                handle.flush()
-            try:
-                os.chmod(temp_name, 0o600)
-            except OSError:
-                pass
-            if cache_path.is_symlink():
-                os.unlink(temp_name)
-                return None
-            os.replace(temp_name, cache_path)
-        except Exception:
-            try:
-                os.unlink(temp_name)
-            except OSError:
-                pass
-            raise
-        return cache_path
-    except Exception:
+        return mirror_bytes(path)[1]
+    except FileNotFoundError:
         return None
+
+
+def _publish(path, payload, expected):
+    external_path(path)
+    if path.is_symlink():
+        raise ValueError("mirror cannot be a link")
+    fd, name = tempfile.mkstemp(prefix=".nudge-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(_encode(payload))
+            handle.flush()
+            os.fsync(handle.fileno())
+        staged = Path(name)
+        identity = staged.stat()
+        if external_path(path) != path or _generation(path) != expected:
+            raise ValueError("mirror changed before replacement")
+        os.replace(staged, path)
+        generation = _generation(path)
+        if not generation or generation[:2] != [identity.st_dev, identity.st_ino]:
+            raise ValueError("published mirror was replaced")
+        return generation
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def last_retro_completion(store):
+    rows = store.db.execute("SELECT plan, receipt FROM runs WHERE state='completed'")
+    latest = None
+    for plan_bytes, receipt_bytes in rows:
+        plan = strict_loads(plan_bytes)
+        if plan.get("plan_format") != 1 or not all(
+            field in plan for field in ("inventory_digest", "window", "selected_files", "policy_version")
+        ):
+            continue
+        finished = strict_loads(receipt_bytes).get("finished_at")
+        if type(finished) in (float, int) and (latest is None or finished > latest):
+            latest = finished
+    return datetime.fromtimestamp(latest, timezone.utc).isoformat() if latest is not None else None
+
+
+def write_nudge_cache(store, *, now=None):
+    """Publish both mirrors from a single view, retrying a racing legacy writer."""
+    cache = store.root / NUDGE_FILENAME
+    companion = store.root / "nudge-state-v2.json"
+    for attempt in range(3):
+        try:
+            with store.transaction():
+                old = _generation(cache)
+                previous = _generation(companion)
+                now_iso = now or utc_now()
+                recurring = recurring_followups(store, now=now_iso)
+                pilots = pilot_followups(store, now=now_iso)
+                audit = audit_detectors(store)
+                state = nudge_state(store, now=now_iso, rec_items=recurring,
+                                    pil_items=pilots, audit=audit)
+                pilot_state = nudge_state(store, now=now_iso, rec_items=[],
+                                          pil_items=pilots, audit=audit)
+                last = last_retro_completion(store)
+                legacy = {"schema_version": 1, "updated_at": state["checked_at"],
+                          "due_timestamps": state["due_timestamps"],
+                          "noisy_categories": state["noisy_categories"]}
+                generation = _publish(cache, legacy, old)
+                if generation != _generation(cache):
+                    continue
+                _publish(companion, {"schema_version": 2, "generation": generation,
+                                     "last_retro_at": last, "due_timestamps": state["due_timestamps"],
+                                     "pilot_timestamps": pilot_state["due_timestamps"]}, previous)
+                if _generation(cache) == generation:
+                    return cache
+        except ValueError:
+            continue
+        except Exception:
+            return None
+    return None

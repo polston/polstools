@@ -611,10 +611,14 @@ class FinishTests(Base):
             encoding="utf-8")
 
     def test_old_superseded_snapshots_are_pruned(self):
-        lines = ADAPTER.finish(self.ctx(), self.exe, self.source, [self.copy])
+        lines = ADAPTER.prune(self.ctx(), [self.copy], set())
         self.assertEqual(["PASS pruned Codex snapshots superseded over 30 days ago: 1.7.0"], lines)
         self.assertFalse((self.cache / "1.7.0").exists())
         self.assertTrue((self.cache / "2.0.0").exists())
+
+    def test_held_pointer_inside_old_snapshot_prevents_pruning(self):
+        self.assertEqual([], ADAPTER.prune(self.ctx(), [self.copy], {self.cache / "1.7.0" / "lib"}))
+        self.assertTrue((self.cache / "1.7.0").is_dir())
 
     def test_sync_native_runs_from_the_codex_copy_when_a_region_exists(self):
         self.region()

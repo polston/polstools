@@ -38,6 +38,65 @@ launch() {
   exec "$@"
 }
 
+# Setup bootstraps from a local interpreter only. Check the resolved executable
+# and all its ancestors with system utilities before its first version probe.
+setup_python() {
+  candidate=$1
+  shift
+  case $candidate in
+    [A-Za-z]:* ) [ -x /usr/bin/cygpath ] || return 0
+                 candidate=$(/usr/bin/cygpath -u "$candidate") || return 0 ;;
+    /*) ;;
+    *) return 0 ;;
+  esac
+  [ -f "$candidate" ] && [ -x "$candidate" ] || return 0
+  candidate=$(/usr/bin/realpath -e -- "$candidate") || return 0
+  dir=${candidate%/*}
+  cursor=$dir
+  while [ -n "$cursor" ]; do
+    case $cursor in */.[gG][iI][tT]) return 0 ;; esac
+    if [ -e "$cursor/.git" ] || [ -L "$cursor/.git" ] ||
+       { [ -f "$cursor/HEAD" ] && { [ -d "$cursor/objects" ] || [ -f "$cursor/commondir" ]; }; }; then
+      return 0
+    fi
+    cursor=${cursor%/*}
+  done
+  system_git=/usr/bin/git
+  [ -x "$system_git" ] || system_git=/mingw64/bin/git.exe
+  [ -x "$system_git" ] || return 0
+  status=0
+  answer=$(/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C SystemRoot="${SYSTEMROOT:-}" \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 \
+    GIT_DISCOVERY_ACROSS_FILESYSTEM=1 "$system_git" -C "$dir" rev-parse --git-dir 2>&1) || status=$?
+  [ "$status" -eq 128 ] || return 0
+  case $answer in 'fatal: not a git repository (or any'*) ;; *) return 0 ;; esac
+  if [ "$("$candidate" -I -S -B -c 'import sys; print(int(sys.version_info >= (3,12)))' 2>/dev/null)" = 1 ]; then
+    exec "$candidate" -I -S -B "$@"
+  fi
+}
+
+for argument in "$@"; do
+  case $argument in
+    -B|-I|-S|-E) continue ;;
+    */bin/p-setup|p-setup)
+      setup_python "${POLSTOOLS_PYTHON:-}" "$@"
+      old_ifs=$IFS
+      IFS=:
+      set -f
+      for entry in $PATH; do
+        case $entry in /*) ;; *) continue ;; esac
+        for name in python3 python python3.exe python.exe; do
+          setup_python "$entry/$name" "$@"
+        done
+      done
+      IFS=$old_ifs
+      set +f
+      echo "p-setup requires an absolute external Python 3.12 or newer" >&2
+      exit 2 ;;
+  esac
+  break
+done
+
 python_override=$(shell_path "${POLSTOOLS_PYTHON:-}")
 if [ -n "$python_override" ]; then
   if [ -x "$python_override" ]; then

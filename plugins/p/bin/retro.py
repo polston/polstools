@@ -118,12 +118,15 @@ def transcript_roots():
     return tuple((h, _TRANSCRIPT_ROOT_DIRS[h]()) for h in HARNESSES)
 
 
-WORK_DIR = Path(os.environ.get("RETRO_HOME", HOME / ".retro"))
-METRICS_FILE = WORK_DIR / "metrics.jsonl"
-STATE_FILE = WORK_DIR / "state.json"
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
+from lib.workflow_badge import workflow_root
+
+WORK_DIR = workflow_root(home=HOME)
+METRICS_FILE = WORK_DIR / "metrics.jsonl"
+STATE_FILE = WORK_DIR / "state.json"
+
 
 sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
 import skill_activation  # noqa: E402
@@ -2174,11 +2177,12 @@ def refuse_inside_repo(path):
     categories of the privacy audit and cannot recognise what a project is
     called, so the file carries identifiers redaction will not catch. It lives
     in the work directory and never inside a repository."""
-    for parent in [path] + list(path.parents):
-        if (parent / ".git").exists():
-            print(f"refusing to write {path.name}: {parent} is a repository - "
-                  "point RETRO_HOME outside every repo", file=sys.stderr)
-            sys.exit(EXIT_CANNOT_RUN)
+    from lib.external_state import external_path, UnsafePath
+    try:
+        external_path(path)
+    except UnsafePath:
+        print("refusing to write workflow data: point RETRO_HOME outside every repo", file=sys.stderr)
+        sys.exit(EXIT_CANNOT_RUN)
 
 
 def _rank(sample_id):

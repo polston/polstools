@@ -17,14 +17,14 @@ from .sources import default_roots, resolve_source_path
 
 
 def _root_default():
-    base = os.environ.get('RETRO_HOME')
-    return Path(base) / 'workflow' if base else Path.home() / '.local' / 'share' / 'retro' / 'workflow'
+    from lib.workflow_badge import workflow_root
+    return workflow_root() / "workflow"
 
 
 @command
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--store', type=Path, default=_root_default())
+    parser.add_argument('--store', type=Path)
     commands = parser.add_subparsers(dest='command', required=True)
     run = commands.add_parser('run', help='Choose a bounded plan and mine authorized local history')
     run.add_argument('--source', action='append', default=[], metavar='NAME=ROOT')
@@ -76,6 +76,8 @@ def main(argv=None):
     action.add_argument('--reason', required=True)
     action.add_argument('--due-at')
     args = parser.parse_args(argv)
+    if args.store is None:
+        args.store = _root_default()
     if args.command == 'fragment':
         from .fragments import write_fragment
         result = write_fragment(args.source_root, args.file, args.output,

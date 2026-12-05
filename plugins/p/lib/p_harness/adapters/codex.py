@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 
+from external_state import external_path
 from p_harness import base, common
 from p_harness.common import PARTIAL_SUFFIX, SNAPSHOT_RETENTION_SECONDS  # noqa: F401
 
@@ -93,7 +94,7 @@ def reconcile_cache_versions(cache, backup):
     restored = []
     if not backup.is_dir():
         return restored
-    cache.mkdir(parents=True, exist_ok=True)
+    external_path(cache).mkdir(parents=True, exist_ok=True)
     common._snapshots(cache)
     for source in common._snapshots(backup):
         target = cache / source.name
@@ -107,7 +108,7 @@ def reconcile_cache_versions(cache, backup):
 def preserve_cache_versions(cache, backup):
     cache, backup = Path(cache), Path(backup)
     reconcile_cache_versions(cache, backup)
-    backup.mkdir(parents=True, exist_ok=True)
+    external_path(backup).mkdir(parents=True, exist_ok=True)
     for source in common._snapshots(cache):
         target = backup / source.name
         if not target.exists():
@@ -238,6 +239,7 @@ def codex_config_checks(path):
 # ---- the adapter ---------------------------------------------------------
 
 class CodexAdapter(base.HarnessAdapter):
+    setup_harness = "codex"
     name = "codex"
     label = "Codex"
     doctor_order = 20
@@ -349,23 +351,33 @@ class CodexAdapter(base.HarnessAdapter):
             self._readd(ctx, exe, apply_marketplace, marker)
             return
         with preserve_cache_versions(cache, backup):
+            external_path(marker)
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text("pending\n", encoding="utf-8")
             _run(ctx, [exe, "plugin", "remove", PLUGIN_ID], mutates=True)
             self._readd(ctx, exe, apply_marketplace, marker)
+
+    def prune(self, ctx, copies, held):
+        if ctx.dry_run or not copies:
+            return []
+        cache, backup = cache_root(ctx.env), backup_root(ctx.env)
+        keep = {copy.version for copy in copies if copy.version}
+        for path in held:
+            for directory in (cache, backup):
+                try:
+                    relative = Path(path).resolve().relative_to(directory.resolve())
+                except ValueError:
+                    continue
+                if relative.parts:
+                    keep.add(relative.parts[0])
+        removed = prune_superseded_snapshots(cache, backup, keep)
+        return ["PASS pruned Codex snapshots superseded over 30 days ago: " + ", ".join(removed)] if removed else []
 
     def finish(self, ctx, exe, source, copies):
         lines = []
         if not copies:
             return lines
         env = ctx.env
-        if not ctx.dry_run:
-            keep = {c.version for c in copies if c.version}
-            pruned = prune_superseded_snapshots(cache_root(env), backup_root(env), keep)
-            if pruned:
-                lines.append(
-                    "PASS pruned Codex snapshots superseded over 30 days ago: " + ", ".join(pruned)
-                )
         if native_region_present(env):
             argv = [
                 sys.executable, "-B",

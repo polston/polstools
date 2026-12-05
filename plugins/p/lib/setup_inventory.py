@@ -1,0 +1,165 @@
+"""Read installation identity from the specific harness root named at setup."""
+
+import subprocess
+import json
+import os
+from pathlib import Path
+import tomllib
+
+LIMIT = 1024 * 1024
+
+
+def bounded(path, cap=LIMIT):
+    with path.open("rb") as handle:
+        data = handle.read(cap + 1)
+    if len(data) > cap:
+        raise ValueError("configuration exceeds size limit")
+    return data
+
+
+def config_root(harness):
+    if harness == "claude":
+        root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    elif harness == "codex":
+        root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    elif harness == "antigravity":
+        from p_harness.adapters.antigravity import agy_config_root
+        root = agy_config_root()
+    else:
+        raise ValueError("unknown harness")
+    if not root.is_absolute():
+        raise ValueError("harness root must be absolute")
+    return root.resolve()
+
+
+def strict_json(data):
+    def invalid_number(value):
+        raise ValueError("invalid JSON number")
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate inventory keys")
+        return result
+    return json.loads(data, object_pairs_hook=unique, parse_constant=invalid_number)
+
+
+def document(path):
+    return strict_json(bounded(path))
+
+
+def codex_inventory_reader():
+    from external_state import external_path
+    executable = "codex.exe" if os.name == "nt" else "codex"
+    candidates = [os.environ.get("P_UPDATE_CODEX")]
+    candidates.extend(Path(entry) / executable for entry in os.get_exec_path()
+                      if entry and Path(entry).is_absolute())
+    for path in candidates:
+        if not path or not Path(path).is_absolute():
+            continue
+        try:
+            candidate = external_path(path)
+            with candidate.open("rb") as file:
+                header = file.read(4)
+            if header.startswith((b"MZ", b"\x7fELF")):
+                return str(candidate)
+        except (ValueError, OSError):
+            continue
+    raise ValueError("absolute native Codex inventory reader unavailable")
+
+
+def codex_install(root, reader):
+    settings = tomllib.loads(bounded(root / "config.toml").decode("utf-8-sig"))
+    if settings.get("plugins", {}).get("p@polstools", {}).get("enabled") is not True:
+        raise ValueError("Codex plugin is disabled")
+    if not reader or not Path(reader).is_absolute() or Path(reader).resolve(strict=True) != Path(reader):
+        raise ValueError("Codex inventory reader moved")
+    env = dict(os.environ, CODEX_HOME=str(root))
+    result = subprocess.run([reader, "plugin", "list", "--marketplace", "polstools", "--json"],
+                            cwd=root, env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=1, check=False)
+    if result.returncode or len(result.stdout) > LIMIT:
+        raise ValueError("unreadable Codex inventory")
+    rows = json.loads(result.stdout)["installed"]
+    entries = [row for row in rows if row.get("pluginId") == "p@polstools"]
+    if len(entries) != 1 or not all(entries[0].get(k) is True for k in ("installed", "enabled")):
+        raise ValueError("Codex enabled installation is ambiguous")
+    version = entries[0].get("version")
+    if not isinstance(version, str) or not version or version in (".", "..") or Path(version).name != version:
+        raise ValueError("invalid Codex installation version")
+    location = root / "plugins/cache/polstools/p" / version
+    if entries[0].get("installedPath") and Path(entries[0]["installedPath"]).resolve() != location.resolve():
+        raise ValueError("unexpected native Codex installation path")
+    return location, version
+
+
+def enabled_install(harness, root, reader=None):
+    if harness == "claude":
+        settings = document(root / "settings.json")
+        if settings.get("enabledPlugins", {}).get("p@polstools") is not True:
+            raise ValueError("Claude plugin is disabled")
+        data = document(root / "plugins" / "installed_plugins.json")
+        records = data["plugins"].get("p@polstools", [])
+        if data.get("version") != 2 or len(records) != 1 or records[0].get("scope") != "user":
+            raise ValueError("Claude enabled installation is ambiguous")
+        version = records[0]["version"]
+        location = Path(records[0]["installPath"])
+        if not isinstance(version, str) or not version or version in (".", "..") or Path(version).name != version:
+            raise ValueError("invalid Claude plugin version")
+        if not location.is_absolute() or location.resolve() != (
+            root / "plugins/cache/polstools/p" / version
+        ).resolve():
+            raise ValueError("unrecognized Claude install path")
+        marketplace = document(root / "plugins/known_marketplaces.json")["polstools"]
+        if marketplace["source"]["source"] == "directory":
+            market = Path(marketplace["installLocation"]).resolve(strict=True)
+            if not Path(marketplace["source"]["path"]).is_absolute() or (
+                Path(marketplace["source"]["path"]).resolve(strict=True) != market
+            ):
+                raise ValueError("Claude marketplace identity changed")
+            catalog = document(market / ".claude-plugin/marketplace.json")
+            entries = [row for row in catalog["plugins"] if row["name"] == "p"]
+            if len(entries) != 1 or not isinstance(entries[0]["source"], str):
+                raise ValueError("ambiguous Claude marketplace entry")
+            location = (market / entries[0]["source"]).resolve(strict=True)
+            if not location.is_relative_to(market):
+                raise ValueError("plugin is outside its declared marketplace")
+    elif harness == "codex":
+        reader = reader or codex_inventory_reader()
+        location, version = codex_install(root, reader)
+    elif harness == "antigravity":
+        imports = document(root / "import_manifest.json")["imports"]
+        if not isinstance(imports, list):
+            raise ValueError("invalid Antigravity import inventory")
+        matches = [entry for entry in imports if entry.get("name") == "p"]
+        if len(matches) != 1 or matches[0].get("source") != "antigravity":
+            raise ValueError("Antigravity installation is missing or ambiguous")
+        settings = root / "config.json"
+        if settings.exists():
+            entry = document(settings).get("plugins", {}).get("p", {})
+            if not isinstance(entry, dict) or entry.get("enabled", True) is not True:
+                raise ValueError("Antigravity plugin is disabled")
+        location = root / "plugins" / "p"
+        version = document(location / "plugin.json")["version"]
+    else:
+        raise ValueError("enabled-install proof unavailable for this harness")
+    manifest = document(location / "plugin.json")
+    if manifest.get("name") != "p" or manifest.get("version") != version:
+        raise ValueError("plugin manifest does not match inventory")
+    if harness in ("claude", "codex"):
+        native = document(location / ("." + harness + "-plugin") / "plugin.json")
+        if native.get("name") != "p" or native.get("version") != version:
+            raise ValueError("native plugin manifest does not match inventory")
+    identity = {"id": "p@polstools", "root": str(location.resolve(strict=True)), "version": version}
+    if harness == "codex":
+        identity["inventory_reader"] = reader
+    return identity
+
+
+def recorded_install(record):
+    root = Path(record["config_root"])
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise ValueError("recorded harness root moved")
+    reader = record["identity"].get("inventory_reader")
+    if record["harness"] == "codex" and not reader:
+        raise ValueError("native Codex inventory reader needs explicit setup")
+    return enabled_install(record["harness"], root, reader)
