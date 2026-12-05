@@ -26,6 +26,8 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
 
 from setup_state import load as load_setup, setup_lock
+from external_state import external_path
+from setup_runtime import registry_path
 from setup_inventory import config_root
 from contextlib import ExitStack
 from setup_cli import diagnostics, setup_root, known_roots, registry_lock
@@ -196,6 +198,14 @@ def prune_source(root, source, held):
     return False
 
 
+def validated_setup_root():
+    selected = setup_root()
+    path = registry_path()
+    if external_path(path) != path:
+        raise ValueError("setup registry moved")
+    return selected
+
+
 def scoped_reconcile(source, passed):
     script = Path(source.plugin_dir) / "bin" / "p-setup"
     if not script.is_file():
@@ -211,8 +221,9 @@ def scoped_reconcile(source, passed):
                           "root": str(Path(copy.root).resolve()), "version": copy.version})
     try:
         failed = False
+        selected = validated_setup_root()
         with registry_lock():
-            directories = known_roots(setup_root())
+            directories = known_roots(selected)
         for directory in directories:
             completed = RUN([sys.executable, "-I", "-S", "-B", str(script), "reconcile",
                              "--setup-root", str(directory), "--scope", json.dumps(scope)],
@@ -229,8 +240,9 @@ def scoped_reconcile(source, passed):
 
 def locked_prune(root, source, held, observed):
     try:
+        selected = validated_setup_root()
         with registry_lock(), ExitStack() as locks:
-            for directory in known_roots(setup_root()):
+            for directory in known_roots(selected):
                 try:
                     directory.stat()
                 except FileNotFoundError:
