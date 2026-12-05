@@ -20,11 +20,13 @@ _BASIC_ESCAPES = {
 }
 
 
-def _skip_array_space(source, index):
+def _skip_array_space(source, index, reject_comments=False):
     while index < len(source):
         if source[index] in " \t\r\n":
             index += 1
         elif source[index] == "#":
+            if reject_comments:
+                raise ValueError("cannot replace Codex tui.status_line without losing array comments")
             newline = source.find("\n", index)
             index = len(source) if newline < 0 else newline + 1
         else:
@@ -81,13 +83,13 @@ def _parse_literal_string(source, index):
     return value, end + 1
 
 
-def _parse_status_array(source):
+def _parse_status_array(source, reject_comments=False):
     """Parse the TOML string-array subset accepted by Codex status_line."""
     index = _skip_array_space(source, 0)
     if index >= len(source) or source[index] != "[":
         raise ValueError("Codex tui.status_line must be a string array or null")
     start = index
-    index = _skip_array_space(source, index + 1)
+    index = _skip_array_space(source, index + 1, reject_comments)
     values = []
     while index < len(source) and source[index] != "]":
         if source[index] == '"':
@@ -97,9 +99,9 @@ def _parse_status_array(source):
         else:
             raise ValueError("Codex tui.status_line must contain only strings")
         values.append(value)
-        index = _skip_array_space(source, index)
+        index = _skip_array_space(source, index, reject_comments)
         if index < len(source) and source[index] == ",":
-            index = _skip_array_space(source, index + 1)
+            index = _skip_array_space(source, index + 1, reject_comments)
             continue
         if index >= len(source) or source[index] != "]":
             raise ValueError("invalid Codex tui.status_line string array")
@@ -217,7 +219,11 @@ def set_codex_status(text, items):
     value = "[" + ", ".join(json.dumps(item) for item in items) + "]"
     literal = "status_line = " + value + newline
     if bounds:
-        _, prefix, _, suffix = _assignment_parts(previous["raw"])
+        old_items, prefix, array, suffix = _assignment_parts(previous["raw"])
+        if old_items == tuple(items):
+            value = array
+        else:
+            _parse_status_array(array, reject_comments=True)
         lines[bounds[0]:bounds[1]] = [prefix + value + suffix]
     elif section:
         insert_at = section[1]
@@ -256,7 +262,8 @@ def restore_codex_status(text, previous):
             section = _tui_bounds(lines)
             if section:
                 body = lines[section[0] + 1:section[1]]
-                if all(not line.strip() for line in body):
+                header = lines[section[0]]
+                if re.fullmatch(r"\s*\[\s*tui\s*\]\s*", header) and all(not line.strip() for line in body):
                     del lines[section[0]:section[1]]
     restored = "".join(lines)
     _validate_toml(restored)
