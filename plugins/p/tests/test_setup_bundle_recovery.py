@@ -3,6 +3,7 @@
 from contextlib import chdir
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -18,14 +19,83 @@ import setup_cli
 
 
 class RecoveryTests(unittest.TestCase):
+    def assert_teardown_refused(self, root, marker):
+        commands = ([[bundle.windows_shell(), *bundle.WINDOWS_FLAGS, root / "p-setup-teardown.ps1"],
+                     [root / "p-setup-teardown.cmd"]] if os.name == "nt"
+                    else [["/bin/sh", root / "p-setup-teardown"]])
+        for command in commands:
+            with self.subTest(entry=command[-1]):
+                result = subprocess.run([*command, "--verify"], capture_output=True, timeout=8)
+                self.assertNotEqual(0, result.returncode)
+                self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "POSIX entry already covered on native hosts")
+    def test_git_bash_teardown_rejects_junctions(self):
+        git = Path(shutil.which("git")).resolve()
+        shell = next((parent / "bin/sh.exe" for parent in git.parents
+                      if (parent / "bin/sh.exe").is_file()))
+        for relocated in ("setup", "runtime"):
+            with self.subTest(relocated=relocated), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp).resolve()
+                setup, runtime = base / "setup", base / "runtime"
+                setup.mkdir()
+                runtime.mkdir()
+                prefix = subprocess.check_output([shell, "-c", 'cygpath -u "$1"', "sh", base],
+                                                 text=True).strip()
+                pin = prefix + "/runtime/python"
+                (runtime / "python").write_bytes(b"#!/bin/sh\ntouch called\n")
+                (setup / "python.pin").write_bytes(pin.encode())
+                (setup / "setup.pyz").touch()
+                script = bundle.posix_teardown(lambda name: "/mingw64/bin/git" if name == "git"
+                                               else "/usr/bin/" + name)
+                (setup / "p-setup-teardown").write_bytes(script.replace("'__POLSTOOLS_PIN__'",
+                                                                       shlex.quote(pin)).encode())
+                command = [shell, prefix + "/setup/p-setup-teardown"]
+                subprocess.run(command, cwd=base, check=True)
+                marker = base / "called"
+                self.assertTrue(marker.is_file())
+                marker.unlink()
+                repo = base / "checkout"
+                subprocess.run([git, "init", "-q", repo], check=True)
+                original = base / relocated
+                moved = original.rename(repo / relocated)
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", original, moved],
+                               capture_output=True, check=True)
+                self.assertNotEqual(0, subprocess.run(command, cwd=base).returncode)
+                self.assertFalse(marker.exists())
+
+    @unittest.skipUnless((sys.platform, "claude") in setup_cli.HOOKS, "native hook unsupported")
+    def test_dormant_hook_still_verified(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            root = base / "setup"
+            common = ["--setup-root", str(root), "--store", str(base / "store")]
+            identity = {"id": "p@polstools", "version": "1", "root": str(setup_cli.PLUGIN)}
+            with patch.dict(os.environ, HOME=temp, USERPROFILE=temp, LOCALAPPDATA=str(base / "local"),
+                            XDG_STATE_HOME=str(base / "state"), CLAUDE_CONFIG_DIR=str(base / "claude"),
+                            CODEX_HOME=str(base / "codex")), patch.object(
+                    setup_cli, "enabled_install", return_value=identity), patch.object(
+                    setup_cli, "recorded_install", return_value=identity):
+                self.assertEqual(0, setup_cli.main(["apply", "--hook", *common]))
+                key, = bundle.load(root)[1]["installations"]
+                self.assertEqual(0, setup_cli.main(["apply", "--harness", "codex", "--statusline", *common]))
+                self.assertEqual(0, setup_cli.main(["teardown", "--installation-key", key, *common]))
+                self.assertEqual(0, setup_cli.main(["check", "--harness", "codex", *common]))
+                bundle.verify_assets(root, include_hook=False)
+                launcher, = root.glob("session-start.*")
+                launcher.write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "content changed"):
+                    bundle.verify_assets(root, include_hook=False)
+
     def test_status_only_bundle_skips_hook_dependencies(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(
-            bundle, "system_utility", side_effect=AssertionError("unexpected hook dependency")
-        ):
+            bundle, "system_utility", wraps=bundle.system_utility
+        ) as utilities:
             root = Path(temp).resolve()
             bundle.install(root, setup_cli.PLUGIN, Path(sys.executable).resolve(), include_hook=False)
             bundle.verify_assets(root, include_hook=False)
             self.assertFalse(any(root.glob("session-start.*")))
+            self.assertNotIn(("timeout",), [call.args for call in utilities.call_args_list])
 
     @unittest.skipUnless(sys.platform == "linux", "requires native Linux utilities")
     def test_hook_uses_verified_profile_utilities_and_requires_timeout(self):
@@ -34,7 +104,7 @@ class RecoveryTests(unittest.TestCase):
             profile = root / "run/current-system/sw/bin"
             profile.mkdir(parents=True)
             shutil.copy2(shutil.which("timeout"), profile / "timeout")
-            for name in ("realpath", "git", "env"):
+            for name in ("realpath", "git", "env", "cmp"):
                 (profile / name).symlink_to(shutil.which(name))
             self.assertIn("/run/current-system/sw/bin", external_state.SYSTEM_BIN_DIRS)
             with patch.object(external_state, "SYSTEM_BIN_DIRS", (profile,)):
@@ -101,7 +171,8 @@ class RecoveryTests(unittest.TestCase):
             root, repo = base / "setup", base / "checkout"
             config = base / "claude"
             identity = {"id": "p@polstools", "version": "1", "root": str(setup_cli.PLUGIN)}
-            with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(config)), patch.object(
+            with patch.dict(os.environ, LOCALAPPDATA=str(base / "local"), XDG_STATE_HOME=str(base / "state"),
+                            CLAUDE_CONFIG_DIR=str(config)), patch.object(
                     setup_cli, "enabled_install", return_value=identity):
                 self.assertEqual(0, setup_cli.main(["apply", "--hook", "--setup-root", str(root),
                                                    "--store", str(base / "store")]))
@@ -126,6 +197,7 @@ class RecoveryTests(unittest.TestCase):
                                capture_output=True, check=True)
             else:
                 root.symlink_to(moved, target_is_directory=True)
+            self.assert_teardown_refused(root, marker)
             for harness, expected in (("claude", b""), ("codex", b""), ("antigravity", b"{}")):
                 with self.subTest(harness=harness):
                     self.assertEqual(expected, invoke(harness))
@@ -156,6 +228,7 @@ class RecoveryTests(unittest.TestCase):
                                capture_output=True, check=True)
             else:
                 runtime.symlink_to(moved, target_is_directory=True)
+            self.assert_teardown_refused(root, marker)
             result = subprocess.run(command, capture_output=True, check=True)
             self.assertEqual(b"{}", result.stdout)
             self.assertFalse(marker.exists())

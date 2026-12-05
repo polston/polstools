@@ -139,7 +139,8 @@ def verify_files(root, names):
 
 
 def verify_assets(root, include_hook=True):
-    verify_files(root, asset_names(include_hook))
+    hook = root / ("session-start.ps1" if os.name == "nt" else "session-start.sh")
+    verify_files(root, asset_names(include_hook or os.path.lexists(hook)))
     pin = Path((root / "python.pin").read_text(encoding="utf-8"))
     if not pin.is_absolute() or external_path(pin) != pin or not pin.is_file():
         raise ValueError("pinned interpreter is unavailable")
@@ -177,21 +178,73 @@ def publish_assets(root, files):
     replace(path, pending, json.dumps({"applied": desired, "pending": {}}, sort_keys=True).encode())
 
 
+def posix_teardown(utility):
+    script = """#!/bin/sh
+set -eu
+dir=${0%/*}
+expected='__POLSTOOLS_PIN__'
+external_directory() {
+    cursor=$(__REALPATH__ -e -- "$1") || return 1
+    [ "$cursor" = "$1" ] || return 1
+    while :; do
+        case $cursor in */.[gG][iI][tT]) return 1 ;; esac
+        [ ! -e "$cursor/.git" ] && [ ! -L "$cursor/.git" ] || return 1
+        if [ -f "$cursor/HEAD" ] && { [ -d "$cursor/objects" ] || [ -f "$cursor/commondir" ]; }; then
+            return 1
+        fi
+        [ "$cursor" != / ] || break
+        cursor=${cursor%/*}
+        cursor=${cursor:-/}
+    done
+    status=0
+    answer=$(__ENV__ -i LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        GIT_OPTIONAL_LOCKS=0 GIT_DISCOVERY_ACROSS_FILESYSTEM=1 \
+        __GIT__ -C "$1" rev-parse --git-dir 2>&1) || status=$?
+    [ "$status" -eq 128 ] || return 1
+    case $answer in "fatal: not a git repository (or any"*) return 0 ;; *) return 1 ;; esac
+}
+external_directory "$dir" && external_directory "${expected%/*}" || exit 2
+for file in "$0" "$dir/python.pin" "$dir/setup.pyz" "$expected"; do
+    [ -f "$file" ] && [ ! -L "$file" ] || exit 2
+done
+[ -x "$expected" ] && printf %s "$expected" | __CMP__ -s - "$dir/python.pin" || exit 2
+exec "$expected" -I -S -B "$dir/setup.pyz" teardown "$@"
+"""
+    for name in ("realpath", "git", "env", "cmp"):
+        script = script.replace(f"__{name.upper()}__", shlex.quote(str(utility(name))))
+    return script
+
+
 def install(root, plugin, python, include_hook=True):
     windows = os.name == "nt"
     ext = ".ps1" if windows else ".sh"
     launcher = "session-start" + ext
     if windows:
-        teardown = ("$ErrorActionPreference = 'Stop'\n"
-                    "$pin = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'python.pin'))\n"
-                    "if ($pin -cne '__POLSTOOLS_PIN__') { exit 2 }\n"
-                    "& $pin -I -S -B (Join-Path $PSScriptRoot 'setup.pyz') teardown @args\n"
-                    "exit $LASTEXITCODE\n")
+        teardown = """$ErrorActionPreference = 'Stop'
+$pinFile = Join-Path $PSScriptRoot 'python.pin'
+$archive = Join-Path $PSScriptRoot 'setup.pyz'
+$pin = '__POLSTOOLS_PIN__'
+foreach ($file in $PSCommandPath, $pinFile, $archive, $pin) {
+    if (-not [IO.File]::Exists($file) -or
+        ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint)) { exit 2 }
+}
+foreach ($root in $PSScriptRoot, [IO.Path]::GetDirectoryName($pin)) {
+    $dir = [IO.DirectoryInfo]::new($root)
+    while ($null -ne $dir) {
+        if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $dir.Name -eq '.git' -or (Test-Path -LiteralPath (Join-Path $dir.FullName '.git'))) { exit 2 }
+        if ([IO.File]::Exists((Join-Path $dir.FullName 'HEAD')) -and
+            ([IO.Directory]::Exists((Join-Path $dir.FullName 'objects')) -or
+             [IO.File]::Exists((Join-Path $dir.FullName 'commondir')))) { exit 2 }
+        $dir = $dir.Parent
+    }
+}
+if ([IO.File]::ReadAllText($pinFile) -cne $pin) { exit 2 }
+& $pin -I -S -B $archive teardown @args
+exit $LASTEXITCODE
+"""
     else:
-        teardown = ("#!/bin/sh\nset -eu\ndir=${0%/*}\npin=''\n"
-                    "IFS= read -r pin < \"$dir/python.pin\" || :\n"
-                    "[ \"$pin\" = '__POLSTOOLS_PIN__' ] || exit 2\n"
-                    "exec \"$pin\" -I -S -B \"$dir/setup.pyz\" teardown \"$@\"\n")
+        teardown = posix_teardown(system_utility)
     literal = ("'" + str(python).replace("'", "''") + "'") if windows else shlex.quote(str(python))
     files = {"setup.pyz": archive(plugin), "python.pin": str(python).encode(),
              "p-setup-teardown" + (ext if windows else ""): teardown.replace("'__POLSTOOLS_PIN__'", literal).encode(
@@ -206,7 +259,14 @@ def install(root, plugin, python, include_hook=True):
         files[launcher] = native.encode("utf-8-sig" if windows else "utf-8")
     if windows:
         files["p-setup-teardown.cmd"] = (
-            f'@echo off\r\n"{windows_shell()}" {" ".join(WINDOWS_FLAGS)} '
+            '@echo off\r\nsetlocal DisableDelayedExpansion\r\nset "P_SETUP_SCRIPT=%~dp0p-setup-teardown.ps1"\r\n'
+            f'"{windows_shell()}" -NoProfile -NonInteractive -Command '
+            '"$ErrorActionPreference=\'Stop\'; $p=Get-Item -Force -LiteralPath $env:P_SETUP_SCRIPT; '
+            'if ($p.Attributes -band 1024) {exit 2}; $d=$p.Directory; while ($d) {'
+            'if (($d.Attributes -band 1024) -or $d.Name -eq \'.git\' -or '
+            '(Test-Path -LiteralPath (Join-Path $d.FullName \'.git\'))) {exit 2}; $d=$d.Parent}"\r\n'
+            'if errorlevel 1 exit /b 2\r\n'
+            f'"{windows_shell()}" {" ".join(WINDOWS_FLAGS)} '
             '"%~dp0p-setup-teardown.ps1" %*\r\nexit /b %errorlevel%\r\n'
         ).encode("mbcs")
     # An upgraded archive must already be able to serve existing hooks.
