@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import importlib.machinery
 import importlib.util
 import io
@@ -427,6 +428,34 @@ class UpdateFlowTests(CoreTestCase):
         self.assertIn("p update: nothing was changed", err)
         self.assertEqual([], good.installs)
         self.assertEqual([], good.contexts)
+
+    def test_update_without_hard_links(self):
+        from unittest.mock import patch
+        self.source.lock = real_source.lock
+        path = self.source.state / real_source.LOCK_NAME
+        windows_error = OSError(errno.EINVAL, "unsupported")
+        windows_error.winerror = 50
+        for error in (OSError(errno.EOPNOTSUPP, "operation not supported"), windows_error):
+            with self.subTest(error=error), patch.object(os, "link", side_effect=error):
+                with self.source.lock(self.source.state):
+                    self.assertEqual(b"polstools source update lock v2\n", path.read_bytes())
+                adapter = self.adapter("a", "Alpha")
+                adapter.listings = [[adapter.make_copy("1.0.0")], "after"]
+                code, _, err = self.main()
+                self.assertEqual(0, code, err)
+                self.adapters.clear()
+                self.assertFalse(path.exists())
+                self.assertEqual([], list(path.parent.glob(".update-intent-*")))
+
+        def competing_writer(name, destination):
+            Path(destination).touch(exist_ok=False)
+            raise OSError(errno.EOPNOTSUPP, "operation not supported")
+
+        with patch.object(os, "link", side_effect=competing_writer):
+            with self.assertRaises(real_source.LockHeld), self.source.lock(self.source.state):
+                self.fail("entered a contended lock")
+        self.assertEqual(b"", path.read_bytes())
+        self.assertEqual([], list(path.parent.glob(".update-intent-*")))
 
     def test_the_lock_covers_the_whole_run(self):
         good = self.adapter("a", "Alpha")
