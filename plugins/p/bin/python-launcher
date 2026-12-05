@@ -38,8 +38,106 @@ launch() {
   exec "$@"
 }
 
-# Setup bootstraps from a local interpreter only. Check the resolved executable
-# and all its ancestors with system utilities before its first version probe.
+# Use the same read-only check for destinations and candidate executables.
+# Resolve the existing prefix strictly, even when several leaves are missing.
+external_location() (
+  path=$1
+  case $path in
+    [A-Za-z]:/*|[A-Za-z]:\\*|\\\\*)
+      [ -x /usr/bin/cygpath ] || return 1
+      path=$(/usr/bin/cygpath -u "$path") || return 1 ;;
+    /*) ;;
+    [A-Za-z]:*) return 1 ;;
+    *) [ "${2:-}" = relative ] || return 1
+       path=$PWD/$path ;;
+  esac
+  case /$path/ in */.[gG][iI][tT]/*) return 1 ;; esac
+  missing=false
+  while [ ! -e "$path" ]; do
+    [ ! -L "$path" ] || return 1
+    missing=true
+    case $path in */..|*/.) return 1 ;; esac
+    path=${path%/*}
+    path=${path:-/}
+  done
+  path=$(/usr/bin/realpath -e -- "$path") || return 1
+  if "$missing"; then [ -d "$path" ] || return 1; fi
+  if [ -d "$path" ]; then dir=$path; else dir=${path%/*}; fi
+  dir=${dir:-/}
+  cursor=$dir
+  while :; do
+    case $cursor in */.[gG][iI][tT]) return 1 ;; esac
+    if [ -e "$cursor/.git" ] || [ -L "$cursor/.git" ] ||
+       { [ -f "$cursor/HEAD" ] && { [ -d "$cursor/objects" ] || [ -f "$cursor/commondir" ]; }; }; then
+      return 1
+    fi
+    [ "$cursor" != / ] || break
+    cursor=${cursor%/*}
+    cursor=${cursor:-/}
+  done
+  system_git=/usr/bin/git
+  [ -x "$system_git" ] || system_git=/mingw64/bin/git.exe
+  [ -x "$system_git" ] || return 1
+  status=0
+  answer=$(/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C SystemRoot="${SYSTEMROOT:-}" \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 \
+    GIT_DISCOVERY_ACROSS_FILESYSTEM=1 "$system_git" -C "$dir" rev-parse --git-dir 2>&1) || status=$?
+  [ "$status" -eq 128 ] || return 1
+  case $answer in 'fatal: not a git repository (or any'*) return 0 ;; *) return 1 ;; esac
+)
+
+setup_destinations() (
+  root=${POLSTOOLS_STATE_DIR:-}
+  store=
+  apply=false
+  while [ "$#" -gt 0 ]; do
+    arg=$1
+    shift
+    case $arg in
+      apply|reconcile) apply=true ;;
+      --setup-root|--store|--legacy-target)
+        [ "$#" -gt 0 ] || return 1
+        arg=$arg=$1
+        shift ;;
+    esac
+    case $arg in
+      --setup-root=*) root=${arg#*=}
+                      [ -n "$root" ] || return 1 ;;
+      --store=*) store=${arg#*=}
+                 [ -n "$store" ] && external_location "$store" relative || return 1 ;;
+      --legacy-target=*) target=${arg#*=}
+                         case $target in
+                           claude=*|codex=*|ccstatusline=*) external_location "${target#*=}" || return 1 ;;
+                           *) return 1 ;;
+                         esac ;;
+    esac
+  done
+  if [ -z "$root" ]; then
+    if [ -x /usr/bin/cygpath ]; then
+      base=${LOCALAPPDATA:-$(/usr/bin/cygpath -F 28)} || return 1
+    else
+      base=${XDG_STATE_HOME:-${HOME:?}/.local/state}
+    fi
+    root=$base/polstools/setup
+  fi
+  external_location "$root" || return 1
+  if "$apply" && [ -z "$store" ]; then
+    if [ -n "${RETRO_HOME:-}" ]; then
+      base=$RETRO_HOME
+    else
+      profile=${HOME:?}
+      if [ -x /usr/bin/cygpath ]; then
+        profile=$(/usr/bin/cygpath -u "${USERPROFILE:-$(/usr/bin/cygpath -F 40)}") || return 1
+      fi
+      base=$profile/.local/share/retro
+      if [ -d "$profile/.retro" ] && [ -n "$(/usr/bin/ls -A -- "$profile/.retro")" ]; then
+        base=$profile/.retro
+      fi
+    fi
+    external_location "$base" relative && external_location "$base/workflow" relative || return 1
+  fi
+)
+
 setup_python() {
   candidate=$1
   shift
@@ -50,26 +148,8 @@ setup_python() {
     *) return 0 ;;
   esac
   [ -f "$candidate" ] && [ -x "$candidate" ] || return 0
+  external_location "$candidate" || return 0
   candidate=$(/usr/bin/realpath -e -- "$candidate") || return 0
-  dir=${candidate%/*}
-  cursor=$dir
-  while [ -n "$cursor" ]; do
-    case $cursor in */.[gG][iI][tT]) return 0 ;; esac
-    if [ -e "$cursor/.git" ] || [ -L "$cursor/.git" ] ||
-       { [ -f "$cursor/HEAD" ] && { [ -d "$cursor/objects" ] || [ -f "$cursor/commondir" ]; }; }; then
-      return 0
-    fi
-    cursor=${cursor%/*}
-  done
-  system_git=/usr/bin/git
-  [ -x "$system_git" ] || system_git=/mingw64/bin/git.exe
-  [ -x "$system_git" ] || return 0
-  status=0
-  answer=$(/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C SystemRoot="${SYSTEMROOT:-}" \
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 \
-    GIT_DISCOVERY_ACROSS_FILESYSTEM=1 "$system_git" -C "$dir" rev-parse --git-dir 2>&1) || status=$?
-  [ "$status" -eq 128 ] || return 0
-  case $answer in 'fatal: not a git repository (or any'*) ;; *) return 0 ;; esac
   if [ "$("$candidate" -I -S -B -c 'import sys; print(int(sys.version_info >= (3,12)))' 2>/dev/null)" = 1 ]; then
     exec "$candidate" -I -S -B "$@"
   fi
@@ -78,7 +158,11 @@ setup_python() {
 for argument in "$@"; do
   case $argument in
     -B|-I|-S|-E) continue ;;
-    */bin/p-setup|p-setup)
+    */p-setup|*\\p-setup|p-setup)
+      setup_destinations "$@" || {
+        echo "p-setup requires external state and target paths" >&2
+        exit 2
+      }
       setup_python "${POLSTOOLS_PYTHON:-}" "$@"
       old_ifs=$IFS
       IFS=:
