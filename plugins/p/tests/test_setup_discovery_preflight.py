@@ -41,21 +41,50 @@ class DiscoveryTests(unittest.TestCase):
             self.assertFalse(self.setup.exists())
             self.assertFalse(self.unsafe.parent.exists())
 
-    def test_launcher_preflight_precedes_first_python_invocation(self):
+    def launcher(self, options, env, cwd=None):
         shell = shutil.which("sh")
         if not shell and os.name == "nt":
             shell = str(Path(shutil.which("git")).parents[1] / "bin/sh.exe")
+        return subprocess.run([shell, str(PLUGIN / "bin/python-launcher"), "-B",
+                               (PLUGIN / "bin/p-setup").as_posix(), *options],
+                              cwd=cwd, env=env, capture_output=True, timeout=30)
+
+    def test_archive_local_python_never_runs_during_setup(self):
+        archive = self.base / "archive"
+        bindir = archive / "bin"
+        bindir.mkdir(parents=True)
+        marker = self.base / "calls"
+        for name in ("python", "python3"):
+            candidate = bindir / name
+            candidate.write_bytes(b'#!/bin/sh\necho called >> "$MARKER"\necho 1\n')
+            candidate.chmod(0o700)
+        env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"],
+                   POLSTOOLS_STATE_DIR=str(self.setup), HOME=str(self.base),
+                   USERPROFILE=str(self.base), RETRO_HOME=str(self.base / "retro"),
+                   CLAUDE_CONFIG_DIR=str(self.base / "claude"), CODEX_HOME=str(self.base / "codex"),
+                   MARKER=marker.as_posix())
+        for override in ("", str(bindir / "python")):
+            for options in (["check"], ["apply", "--store", str(self.base / "store")]):
+                with self.subTest(options=options, override=override):
+                    result = self.launcher(options, dict(env, POLSTOOLS_PYTHON=override), archive)
+                    self.assertFalse(marker.exists())
+                    if options == ["check"]:
+                        self.assertIn(b"Owned installations:", result.stdout, result.stderr)
+                    else:
+                        self.assertEqual(2, result.returncode)
+                        self.assertIn(b"--store requires", result.stderr)
+
+    def test_launcher_preflight_precedes_first_python_invocation(self):
         candidate = self.base / "python"
         candidate.write_bytes(b'#!/bin/sh\necho called >> "$MARKER"\necho 1\n')
         candidate.chmod(0o700)
         marker = self.base / "calls"
         env = dict(os.environ, POLSTOOLS_PYTHON=str(candidate), POLSTOOLS_STATE_DIR="",
+                   HOME=str(self.base), USERPROFILE=str(self.base), CLAUDE_CONFIG_DIR="", CODEX_HOME="",
                    LOCALAPPDATA=str(self.base), XDG_STATE_HOME=str(self.base), MARKER=marker.as_posix())
 
         def run(options, **overrides):
-            return subprocess.run([shell, str(PLUGIN / "bin/python-launcher"), "-B",
-                                   (PLUGIN / "bin/p-setup").as_posix(), *options],
-                                  env=dict(env, **overrides), capture_output=True, timeout=15)
+            return self.launcher(options, dict(env, **overrides))
 
         self.assertEqual(0, run(["check"]).returncode)
         self.assertGreaterEqual(len(marker.read_text().splitlines()), 1)
@@ -83,6 +112,7 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertFalse(marker.exists())
                 self.assertFalse(target.parent.exists())
         bad = str(self.unsafe)
+        external = str(self.base / "store")
         for options, overrides in (
             (["check"], {"XDG_STATE_HOME": bad, "LOCALAPPDATA": bad}),
             (["check"], {"POLSTOOLS_STATE_DIR": bad}),
@@ -90,6 +120,10 @@ class DiscoveryTests(unittest.TestCase):
             (["apply", "--hook"], {"RETRO_HOME": bad}),
             (["apply", "--hook", f"--store={bad}"], {}),
             (["apply", "--legacy-target", f"claude={bad}"], {}),
+            (["apply", "--harness", "codex", "--hook"], {"CODEX_HOME": bad, "RETRO_HOME": external}),
+            (["apply", "--harness=claude", "--hook"], {"CLAUDE_CONFIG_DIR": bad, "RETRO_HOME": external}),
+            (["apply", "--harness", "antigravity", "--hook"],
+             {"HOME": bad, "USERPROFILE": bad, "RETRO_HOME": external}),
         ):
             with self.subTest(options=options, overrides=overrides):
                 self.assertEqual(2, run(options, **overrides).returncode)

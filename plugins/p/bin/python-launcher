@@ -89,18 +89,20 @@ external_location() (
 setup_destinations() (
   root=${POLSTOOLS_STATE_DIR:-}
   store=
+  harness=claude
   apply=false
   while [ "$#" -gt 0 ]; do
     arg=$1
     shift
     case $arg in
       apply|reconcile) apply=true ;;
-      --setup-root|--store|--legacy-target)
+      --setup-root|--store|--legacy-target|--harness)
         [ "$#" -gt 0 ] || return 1
         arg=$arg=$1
         shift ;;
     esac
     case $arg in
+      --harness=*) harness=${arg#*=} ;;
       --setup-root=*) root=${arg#*=}
                       [ -n "$root" ] || return 1 ;;
       --store=*) store=${arg#*=}
@@ -121,14 +123,22 @@ setup_destinations() (
     root=$base/polstools/setup
   fi
   external_location "$root" || return 1
+  profile=${HOME:-}
+  if [ -x /usr/bin/cygpath ]; then
+    profile=$(/usr/bin/cygpath -u "${USERPROFILE:-$(/usr/bin/cygpath -F 40)}") || return 1
+  fi
+  [ -n "$profile" ] || return 1
+  case $harness in
+    claude) config=${CLAUDE_CONFIG_DIR:-$profile/.claude} ;;
+    codex) config=${CODEX_HOME:-$profile/.codex} ;;
+    antigravity) config=$profile/.gemini/config ;;
+    *) return 1 ;;
+  esac
+  external_location "$config" || return 1
   if "$apply" && [ -z "$store" ]; then
     if [ -n "${RETRO_HOME:-}" ]; then
       base=$RETRO_HOME
     else
-      profile=${HOME:?}
-      if [ -x /usr/bin/cygpath ]; then
-        profile=$(/usr/bin/cygpath -u "${USERPROFILE:-$(/usr/bin/cygpath -F 40)}") || return 1
-      fi
       base=$profile/.local/share/retro
       if [ -d "$profile/.retro" ] && [ -n "$(/usr/bin/ls -A -- "$profile/.retro")" ]; then
         base=$profile/.retro
@@ -140,16 +150,26 @@ setup_destinations() (
 
 setup_python() {
   candidate=$1
-  shift
+  trusted_root=$2
+  shift 2
   case $candidate in
-    [A-Za-z]:* ) [ -x /usr/bin/cygpath ] || return 0
+    [A-Za-z]:/*|[A-Za-z]:\\*) [ -x /usr/bin/cygpath ] || return 0
                  candidate=$(/usr/bin/cygpath -u "$candidate") || return 0 ;;
     /*) ;;
     *) return 0 ;;
   esac
   [ -f "$candidate" ] && [ -x "$candidate" ] || return 0
-  external_location "$candidate" || return 0
   candidate=$(/usr/bin/realpath -e -- "$candidate") || return 0
+  if [ -n "$trusted_root" ]; then
+    # Follow interpreter links only within the selected installation.
+    case $candidate in "$trusted_root"/*) ;; *) return 0 ;; esac
+  fi
+  dir=${candidate%/*}
+  while [ -n "$dir" ]; do
+    [ ! "$dir" -ef . ] || return 0
+    dir=${dir%/*}
+  done
+  external_location "$candidate" || return 0
   if [ "$("$candidate" -I -S -B -c 'import sys; print(int(sys.version_info >= (3,12)))' 2>/dev/null)" = 1 ]; then
     exec "$candidate" -I -S -B "$@"
   fi
@@ -163,18 +183,22 @@ for argument in "$@"; do
         echo "p-setup requires external state and target paths" >&2
         exit 2
       }
-      setup_python "${POLSTOOLS_PYTHON:-}" "$@"
-      old_ifs=$IFS
-      IFS=:
-      set -f
-      for entry in $PATH; do
-        case $entry in /*) ;; *) continue ;; esac
-        for name in python3 python python3.exe python.exe; do
-          setup_python "$entry/$name" "$@"
+      setup_python "${POLSTOOLS_PYTHON:-}" '' "$@"
+      if [ -x /usr/bin/cygpath ]; then
+        local_apps=$(/usr/bin/cygpath -u -F 28)
+        programs=$(/usr/bin/cygpath -u -F 38)
+        for prefix in "$local_apps"/Programs/Python/Python3* "$programs"/Python3* \
+                      /c/hostedtoolcache/windows/Python/3.*/x64; do
+          setup_python "$prefix/python.exe" "$prefix" "$@"
         done
-      done
-      IFS=$old_ifs
-      set +f
+      else
+        for prefix in /opt/hostedtoolcache/Python/3.*/x64 /opt/hostedtoolcache/Python/3.*/arm64 \
+                      /Library/Frameworks/Python.framework/Versions/3.* \
+                      "${HOME:?}"/.pyenv/versions/3.* /opt/homebrew /usr/local /usr; do
+          setup_python "$prefix/bin/python3" "$prefix" "$@"
+        done
+        setup_python /bin/python3 /bin "$@"
+      fi
       echo "p-setup requires an absolute external Python 3.12 or newer" >&2
       exit 2 ;;
   esac
