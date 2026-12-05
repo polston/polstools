@@ -19,7 +19,7 @@ import setup_bundle
 from setup_edits import digest, restore_edit
 from setup_inventory import config_root, document, enabled_install, recorded_install
 import setup_journal
-from setup_runtime import registered_roots, registry_lock, registry_path, setup_directory, teardown_owned, update_registry
+from setup_runtime import registered_roots, registry_lock, registry_path, setup_directory, teardown_owned, update_registry, verify_empty_dispatch
 from setup_state import dispatch_records, load, read_bytes, save, setup_lock, setup_root as default_setup_root, windows_local_appdata
 from workflow_badge import workflow_root
 
@@ -167,7 +167,7 @@ def diagnostics(root, journal):
                     or handler_digest(pointer) != record["handler_digest"]):
                 issues.append(("dispatch content changed", key))
             if owns_status_bundle(record):
-                status_bundle(root, key, statusline(), verify_only=True)
+                status_bundle(root, key, statusline(), verify_only=True, store=record.get("store"))
             installed = Path(identity["root"])
             if pointer != installed:
                 from p_harness.common import tree_digest
@@ -204,14 +204,19 @@ def owns_status_bundle(record):
                for name, item in record["items"].items())
 
 
-def status_bundle(root, key, ctl, verify_only=False):
+def status_bundle(root, key, ctl, verify_only=False, store=None):
     directory = root / key / "statusline"
     target = {k: directory / Path(v).name for k, v in ctl.paths().items()
               if k in ("renderer", "renderer_py", "renderer_ps1", "profile_label",
                        "profile_lib", "badge_lib", "guard_lib", "profile_policy")}
     files = {path.name: data for path, data in ctl.profile_bundle_changes(target, include_renderer=True)}
+    binding = directory / "workflow-store.txt"
+    if store is not None:
+        files[binding.name] = str(fixed_external(store)).encode("utf-8")
     if verify_only:
         setup_bundle.verify_files(directory, files)
+        if store is not None and read_bytes(fixed_external(binding)) != files[binding.name]:
+            raise ValueError("bundled workflow store differs from ownership")
     else:
         setup_bundle.publish_assets(directory, files)
     return target
@@ -233,7 +238,7 @@ def schedule(args, root, record, key, launcher):
         if args.harness == "codex":
             surfaces.append(("codex-status", "codex-status", config / "config.toml", list(ctl.CODEX_STATUS_LINE)))
         elif args.harness == "claude":
-            target = status_bundle(root, key, ctl)
+            target = status_bundle(root, key, ctl, store=record.get("store"))
             settings = config / "settings.json"
             current = ctl.load_claude(settings).get("statusLine")
             desired = ctl.desired_claude(target["renderer"])
@@ -368,7 +373,10 @@ def reconcile(root, scope, legacy_targets=()):
     profiles = None if scope is None else {(entry["harness"], Path(entry["config_root"])) for entry in scope}
     # Legacy migration can install assets and publish dispatch before the
     # ordinary reconcile loop. Check existing registrations first.
-    for key, record in load(root)[1]["installations"].items():
+    raw, journal = load(root)
+    if raw is None:
+        verify_empty_dispatch(root)
+    for key, record in journal["installations"].items():
         if profiles is not None and (record["harness"], Path(record["config_root"])) not in profiles:
             continue
         if "store" in record:
@@ -420,7 +428,7 @@ def reconcile(root, scope, legacy_targets=()):
                 if handler_digest(Path(identity["root"])) != signature:
                     raise ValueError("verified installation and pointer disagree")
                 if owns_status_bundle(record):
-                    status_bundle(root, key, statusline())
+                    status_bundle(root, key, statusline(), store=record.get("store"))
                 if enabled_install(record["harness"], config) != identity or handler_digest(pointer) != signature:
                     raise ValueError("installation changed before pointer publication")
                 record.update(identity=identity, pointer=str(pointer), handler_digest=signature)
@@ -497,6 +505,8 @@ def main(argv=None):
             print(f"{message}: {detail}")
         return int(bool(issues))
     with registry_lock():
+        if args.operation == "teardown" and args.harness is not None:
+            args.installation_key = teardown_key(root, args.harness, config, args.installation_key)
         custom = root != default_setup_root()
         try:
             if args.operation == "apply":
@@ -505,11 +515,30 @@ def main(argv=None):
                 if load(root)[1]["installations"]:
                     update_registry(root, True)
                 elif args.scope is not None:
+                    if not (root / "ownership.json").exists():
+                        verify_empty_dispatch(root)
                     return 0
             return mutate(args, root)
         finally:
             if custom and not load(root)[1]["installations"]:
                 update_registry(root, False)
+
+
+def teardown_key(root, harness, config, key):
+    _, journal = load(root)
+    if key is not None:
+        record = journal["installations"].get(key)
+        if record is None:
+            raise ValueError("unknown installation key: " + key)
+        if record["harness"] != harness:
+            raise ValueError("installation key does not match selected harness: " + harness)
+        return key
+    matches = profile_records(journal, harness, config)
+    if not matches:
+        raise ValueError(f"no setup installation matches {harness} profile {config}")
+    if len(matches) > 1:
+        raise ValueError(f"multiple setup installations match {harness} profile {config}")
+    return matches[0][0]
 
 
 def mutate(args, root):

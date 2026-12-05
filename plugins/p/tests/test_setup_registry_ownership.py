@@ -196,6 +196,55 @@ class RegistryOwnershipTests(unittest.TestCase):
             install.assert_not_called()
             save.assert_not_called()
 
+    def test_reconcile_refuses_dispatch_without_journal(self):
+        self.apply(self.default)
+        (self.default / "ownership.json").unlink()
+        dispatch = self.default / "dispatch.json"
+        before = (dispatch.read_bytes(), self.settings.read_bytes())
+        result = subprocess.run([sys.executable, "-B", setup_cli.PLUGIN / "bin/p-setup", "reconcile"],
+                                cwd=self.base, capture_output=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn(b"missing ownership.json", result.stderr)
+        self.assertEqual(before, (dispatch.read_bytes(), self.settings.read_bytes()))
+        self.assertFalse((self.default / "ownership.json").exists())
+
+    def test_teardown_selects_only_matching_harness_profile(self):
+        self.apply(self.custom)
+        claude = setup_state.load(self.custom)[1]["installations"]
+        claude_key, = claude
+        registration = self.settings.read_bytes()
+        codex = self.base / "codex"
+        codex.mkdir()
+        identity = {"root": str(self.plugin), "version": "2"}
+        selection = ["--setup-root", str(self.custom), "--harness", "codex"]
+        with patch.object(setup_cli, "enabled_install", return_value=identity):
+            self.assertEqual(0, setup_cli.main(["apply", "--hook", *selection]))
+        journal_path = self.custom / "ownership.json"
+        before = journal_path.read_bytes()
+        hook = codex / "hooks.json"
+        registration_codex = hook.read_bytes()
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            setup_cli.main(["teardown", *selection, "--installation-key", claude_key])
+        with patch.dict(os.environ, CODEX_HOME=str(self.base / "other")), self.assertRaisesRegex(
+            ValueError, "no setup installation"
+        ):
+            setup_cli.main(["teardown", *selection])
+        self.assertEqual(before, journal_path.read_bytes())
+        duplicate = json.loads(before)
+        records = duplicate["installations"]
+        records["f" * 32] = next(r for r in records.values() if r["harness"] == "codex")
+        journal_path.write_text(json.dumps(duplicate))
+        with self.assertRaisesRegex(ValueError, "multiple setup installations"):
+            setup_cli.main(["teardown", *selection])
+        self.assertEqual(duplicate, json.loads(journal_path.read_bytes()))
+        self.assertEqual(registration_codex, hook.read_bytes())
+        journal_path.write_bytes(before)
+        self.assertEqual(0, setup_cli.main(["teardown", *selection]))
+        self.assertFalse(hook.exists())
+        self.assertEqual(claude, setup_state.load(self.custom)[1]["installations"])
+        self.assertEqual(registration, self.settings.read_bytes())
+        self.assertEqual({claude_key}, set(json.loads((self.custom / "dispatch.json").read_bytes())["installations"]))
+
     def test_codex_scoped_update_and_keyed_teardown_ignore_unowned_claude(self):
         codex = self.base / "codex"
         codex.mkdir()
@@ -266,6 +315,30 @@ class RegistryOwnershipTests(unittest.TestCase):
     def test_profile_sync_recognizes_custom_renderer(self):
         self.apply(self.custom, "--statusline")
         self.assertEqual(0, setup_cli.statusline().profile_sync())
+
+    def check_bound_bundle(self, item):
+        store = self.base / "alternate workflow"
+        self.assertEqual(0, setup_cli.main(["apply", "--statusline", "--store", str(store),
+                                            "--setup-root", str(self.custom)]))
+        _, journal = setup_state.load(self.custom)
+        (key, record), = journal["installations"].items()
+        self.assertIn(item, record["items"])
+        binding = self.custom / key / "statusline/workflow-store.txt"
+        self.assertEqual(str(store), binding.read_text(encoding="utf-8"))
+        self.assertFalse(setup_cli.diagnostics(self.custom, journal))
+        binding.write_text(str(self.base / "unowned"), encoding="utf-8")
+        self.assertTrue(any("bundle content changed" in detail
+                            for _, detail in setup_cli.diagnostics(self.custom, journal)))
+
+    def test_statusline_publishes_and_verifies_bound_store(self):
+        self.check_bound_bundle("claude-status")
+
+    def test_widget_publishes_and_verifies_bound_store(self):
+        settings = json.loads(self.settings.read_bytes())
+        settings["statusLine"] = {"type": "command", "command": "ccstatusline"}
+        self.settings.write_text(json.dumps(settings))
+        setup_cli.statusline().paths()["ccstatusline"].write_text('{"lines":[[]]}')
+        self.check_bound_bundle("cc-widget")
 
     def test_archived_teardown_unregisters_before_root_is_repurposed(self):
         remaining = self.sibling()
