@@ -122,10 +122,10 @@ def case_input(case, home):
     return raw.replace("{home}", home.as_posix())
 
 
-def run_python(stdin, env):
+def run_python(stdin, env, cwd=None):
     return subprocess.run(
         [sys.executable, str(RENDERER_DIR / "claude-statusline.py")],
-        input=stdin, text=True, encoding="utf-8", capture_output=True, env=env, timeout=30,
+        input=stdin, text=True, encoding="utf-8", capture_output=True, env=env, cwd=cwd, timeout=30,
     )
 
 
@@ -196,6 +196,20 @@ class RendererContractTests(unittest.TestCase):
 
 
 class RendererProcessTests(unittest.TestCase):
+    def test_relative_temp_renders_model_without_writing_to_working_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            fake = FakeHome(root)
+            cwd = Path(root) / "work"
+            cwd.mkdir()
+            env = fake.env(columns=120)
+            del env["LOCALAPPDATA"], env["XDG_CACHE_HOME"]
+            env.update(TMPDIR="./tmp", TEMP="./tmp", TMP="./tmp")
+            payload = {"model": {"display_name": "Example"}, **RATE_LIMITS}
+            result = run_python(json.dumps(payload), env, cwd=cwd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Example", result.stdout)
+            self.assertEqual(list(cwd.iterdir()), [])
+
     @classmethod
     def setUpClass(cls):
         cls.renderer = load_renderer()
