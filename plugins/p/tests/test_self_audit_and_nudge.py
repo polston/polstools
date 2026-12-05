@@ -168,7 +168,7 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
             self.assertEqual(1, after_json["due_count"])
             self.assertEqual("[1 due, 1 noisy]", after_json["badge"])
 
-            # 4. Verify statusline badge is independent of the activation profile and respects P_STATUSLINE_NUDGE=0
+            # 4. Verify statusline badge honors the activation profile and respects P_STATUSLINE_NUDGE=0
             policy = skill_activation.load_manifest(
                 PLUGIN_ROOT / "profiles" / "skill-activation-v1.json"
             )
@@ -190,7 +190,11 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
                 skill_activation.label_with_nudge(work_res, env=env, now="2026-12-09T00:00:00Z"),
             )
             self.assertEqual(
-                "p:w [1 due, 1 noisy]",
+                "",
+                skill_activation.retro_nudge_badge(work_disabled_res, env=env, now="2026-12-09T00:00:00Z"),
+            )
+            self.assertEqual(
+                "p:w",
                 skill_activation.label_with_nudge(work_disabled_res, env=env, now="2026-12-09T00:00:00Z"),
             )
             self.assertEqual(
@@ -207,11 +211,11 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
             active = home / ".local/share/retro"
             old = home / ".retro"
             self.assertEqual(active, workflow_root({}, home))
-            old.mkdir()
-            (old / "history").touch()
+            (old / "workflow").mkdir(parents=True)
+            (old / "workflow" / "workflow.sqlite").touch()
             self.assertEqual(old, workflow_root({}, home))
-            active.mkdir(parents=True)
-            (active / "history").touch()
+            (active / "workflow").mkdir(parents=True)
+            (active / "workflow" / "workflow.sqlite").touch()
             with self.assertRaisesRegex(ValueError, "select one"):
                 workflow_root({}, home)
             self.assertEqual(active, workflow_root({"RETRO_HOME": str(active)}, home))
