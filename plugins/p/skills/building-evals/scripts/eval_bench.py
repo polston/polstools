@@ -659,8 +659,49 @@ def _is_code_file(path: str) -> bool:
     return p.suffix in CODE_EXTS or (p.parent.name == "bin" and p.suffix == "")
 
 
+def _unquote_git_c_path(raw: str) -> str:
+    """Decode a Git C-quoted header path into UTF-8 text."""
+    inner = raw[1:-1]
+    escapes = {
+        "a": 0x07,
+        "b": 0x08,
+        "t": 0x09,
+        "n": 0x0A,
+        "v": 0x0B,
+        "f": 0x0C,
+        "r": 0x0D,
+        '"': 0x22,
+        "\\": 0x5C,
+    }
+    buf = bytearray()
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt in escapes:
+                buf.append(escapes[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all("0" <= c <= "7" for c in inner[i + 1 : i + 4]):
+                buf.append(int(inner[i + 1 : i + 4], 8))
+                i += 4
+                continue
+            buf.extend(nxt.encode("utf-8"))
+            i += 2
+            continue
+        buf.extend(ch.encode("utf-8"))
+        i += 1
+    return buf.decode("utf-8", errors="replace")
+
+
 def _parse_diff_path(raw: str, prefix: str) -> str | None:
     cleaned = raw.rstrip("\r\n")
+    if cleaned.endswith("\t"):
+        cleaned = cleaned[:-1]
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        cleaned = _unquote_git_c_path(cleaned)
     if cleaned == "/dev/null":
         return None
     if cleaned.startswith(prefix):
@@ -745,7 +786,7 @@ def mine_history(
         if parent_full is None:
             continue
         diff = _git(
-            "show", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
+            "show", "-M", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
             "--unified=0", "--format=", full, cwd=repo_root,
         )
         in_header = False
@@ -3391,15 +3432,17 @@ def score_ab(
     )
     fp_ho_complete = fp_totals_known and ho_defect_fp_complete and ho_clean_fp_complete
 
+    has_any_per_case_fp = bool(case_fps) or any(c["has_explicit_fp"] for c in parsed_clean_cases)
     all_fp_cases: list[tuple[str, str, int, int, int, int]] = [
         (cid, sp, a_fp, case_runs_a[cid], b_fp, case_runs_b[cid])
         for cid, (sp, a_fp, b_fp) in case_fps.items()
     ]
-    for c in parsed_clean_cases:
-        if c["has_explicit_fp"]:
-            all_fp_cases.append(
-                (c["case"], c["split"], c["arm_a_fp"], c["arm_a_trials"], c["arm_b_fp"], c["arm_b_trials"])
-            )
+    if has_any_per_case_fp:
+        for c in parsed_clean_cases:
+            if c["has_explicit_fp"] or (c["arm_a_ok"] == c["arm_a_trials"] and c["arm_b_ok"] == c["arm_b_trials"]):
+                all_fp_cases.append(
+                    (c["case"], c["split"], c["arm_a_fp"], c["arm_a_trials"], c["arm_b_fp"], c["arm_b_trials"])
+                )
 
     fp_all_diffs = [(a_fp / n_a) - (b_fp / n_b) for (_, _, a_fp, n_a, b_fp, n_b) in all_fp_cases]
     fp_ho_diffs = [(a_fp / n_a) - (b_fp / n_b) for (_, sp, a_fp, n_a, b_fp, n_b) in all_fp_cases if sp == "heldout"]
@@ -4106,6 +4149,7 @@ def sequential_check(
     split: str = "all",
     margin: float = 0.0,
     alpha: float = 0.05,
+    suite_role: str | None = None,
     betting: str = "mixture",
 ) -> dict:
     """Anytime-valid sequential stopping check over streaming case-level A/B differences."""
@@ -4120,7 +4164,7 @@ def sequential_check(
     if betting not in ("mixture", "agrapa", "hedged_capital"):
         raise ValueError("betting must be 'mixture', 'agrapa', or 'hedged_capital'")
 
-    scored = score_ab(results, min_replicates=1, alpha=alpha, betting=betting)
+    scored = score_ab(results, min_replicates=1, alpha=alpha, suite_role=suite_role, betting=betting)
     sp = scored["splits"][split]
     diffs = [item["mean_delta"] for item in sp.get("per_case_deltas", [])]
     e_proc = anytime_e_process(diffs, null_mean=-margin, alpha=alpha, betting=betting)
@@ -4141,9 +4185,22 @@ def sequential_check(
         elif ho_regressed:
             action = "stop_regression"
             stop_reason = f"heldout regressed (delta={ho_split['delta']} < -{margin})"
+        elif scored["suite_role"] == "release_gate":
+            rg_issues: list[str] = []
+            if ho_split.get("n_cases", 0) < 2:
+                rg_issues.append(
+                    f"release_gate requires >= 2 held-out independent cases (observed {ho_split.get('n_cases', 0)})"
+                )
+            prec = scored["precision"]
+            if prec.get("arm_a_clean_rate") is None or prec.get("arm_b_clean_rate") is None:
+                rg_issues.append("release_gate requires clean-negative trials in both arms")
+            if rg_issues:
+                action = "continue"
+                stop_reason = "release_gate criteria not yet met: " + "; ".join(rg_issues)
 
     out = {
         "schema_version": 1,
+        "suite_role": scored["suite_role"],
         "split": split,
         "margin": margin,
         "null_mean": -margin,
@@ -4574,6 +4631,12 @@ def _parser() -> argparse.ArgumentParser:
     seq.add_argument("--split", choices=("all", "dev", "heldout"), default="all")
     seq.add_argument("--margin", type=float, default=0.0, help="Non-inferiority margin in [0.0, 0.5] (0.0 = superiority test)")
     seq.add_argument("--alpha", type=float, default=0.05, help="Two-sided anytime Type I error bound in (0, 1)")
+    seq.add_argument(
+        "--suite-role",
+        choices=("dev_diagnostic", "release_gate"),
+        default=None,
+        help="Suite strictness tier overriding results.suite_role (default: results.suite_role or dev_diagnostic)",
+    )
     seq.add_argument("--betting", choices=("mixture", "agrapa", "hedged_capital"), default="mixture")
 
     rep = sub.add_parser("report", help="Generate a self-contained interactive HTML report explaining stats, power, and presumptions")
@@ -4676,6 +4739,7 @@ def main(argv=None) -> int:
                 split=args.split,
                 margin=args.margin,
                 alpha=args.alpha,
+                suite_role=args.suite_role,
                 betting=args.betting,
             )
             code = 0 if out["recommended_action"] == "stop_supported" else 1
