@@ -86,3 +86,52 @@ class ExternalStateTests(unittest.TestCase):
                             self.fail("unsafe source lock acquired")
                         self.assertEqual(before, set(parent.rglob("*")))
             self.assertEqual(root.resolve() / "outside", external_path(root / "outside"))
+    def run_retro(self, home, state, *args):
+        env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),
+                   RETRO_HOME=str(state), PYTHONUTF8="1")
+        return subprocess.run([sys.executable, "-B", str(PLUGIN / "bin/retro.py"), *args],
+                              env=env, capture_output=True, text=True)
+
+    def test_extract_refuses_checkout_state_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = root / "checkout"
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            target = checkout / "target"
+            target.write_bytes(b"unchanged")
+            state = root / "state"
+            state.mkdir()
+            try:
+                (state / "state.json").symlink_to(target)
+            except OSError as error:
+                self.skipTest(str(error))
+            result = self.run_retro(root, state, "extract")
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("refusing", result.stderr)
+            self.assertEqual(b"unchanged", target.read_bytes())
+            self.assertFalse((state / "metrics.jsonl").exists())
+
+    def test_extract_checks_state_symlink_before_discovery(self):
+        import runpy
+        namespace = runpy.run_path(str(PLUGIN / "bin/retro.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with patch.dict(namespace["cmd_extract"].__globals__, {
+                "METRICS_FILE": state.with_name("metrics.jsonl"), "STATE_FILE": state,
+            }), patch.object(Path, "is_symlink", lambda path: path == state):
+                with self.assertRaises(SystemExit) as refusal:
+                    namespace["cmd_extract"](None)
+                self.assertEqual(namespace["EXIT_CANNOT_RUN"], refusal.exception.code)
+
+    def test_label_refuses_missing_checkout_directory_before_creation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = root / "checkout"
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            state = checkout / "missing"
+            for args in (("label", "--report"), ("label",)):
+                with self.subTest(args=args):
+                    result = self.run_retro(root, state, *args)
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn("refusing", result.stderr)
+                    self.assertFalse(state.exists())
