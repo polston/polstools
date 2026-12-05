@@ -243,6 +243,23 @@ class UpdateFlowTests(CoreTestCase):
         self.assertIn("FAIL Gamma could not be read: list exited 1", lines)
         self.assertIn("PASS Epsilon on p %s (%s)" % (VERSION, COMMIT[:7]), lines)
 
+    def test_git_local_setup_root_leaves_default_registry_absent(self):
+        from setup_cli import setup_root
+
+        self.update.setup_root = setup_root
+        checkout = self.tmp / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        default = self.tmp / "default-state"
+        adapter = self.adapter("a", "Alpha")
+        (self.source.plugin_dir / "bin" / "p-setup").touch()
+        adapter.listings = [[adapter.make_copy("1.0.0")], "after"]
+        with patched_env(dict(os.environ, POLSTOOLS_STATE_DIR=str(checkout / "setup"),
+                              LOCALAPPDATA=str(default), XDG_STATE_HOME=str(default))):
+            code, out, err = self.main()
+        self.assertEqual(1, code, out + err)
+        self.assertIn("FAIL scoped setup reconciliation could not run", out)
+        self.assertFalse(default.exists())
+
     def test_source_line_and_final_line(self):
         good = self.adapter("e", "Epsilon")
         good.listings = [[good.make_copy("1.0.0")], "after"]
