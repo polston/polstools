@@ -204,6 +204,43 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(2, self.launcher(options, env).returncode)
             self.assertFalse(marker.exists())
 
+    def test_nested_profiles_and_redundant_separators_before_python(self):
+        candidate = self.base / "python"
+        candidate.write_bytes(b'#!/bin/sh\necho called >> "$MARKER"\necho 1\n')
+        candidate.chmod(0o700)
+        marker = self.base / "calls"
+        inner = self.repo / "profile"
+        inner.mkdir()
+        (inner / "settings.json").touch()
+        subprocess.run(["git", "-C", self.repo, "add", "profile/settings.json"], check=True)
+        subprocess.run(["git", "init", "-q", inner], check=True)
+        # Use a private ignore rule so the outer worktree cannot inherit it.
+        (inner / ".git/info/exclude").write_text("/*\n")
+        rules = self.repo / ".gitignore"
+        rules.write_text("/profile/*\n")
+
+        def check(root, harness, accepted):
+            spelling = root.as_posix() + "//./"
+            env = dict(os.environ, MARKER=marker.as_posix(), POLSTOOLS_PYTHON=str(candidate),
+                       POLSTOOLS_STATE_DIR=str(self.setup), RETRO_HOME=str(self.base / "retro"),
+                       CODEX_HOME=spelling, CLAUDE_CONFIG_DIR=spelling)
+            result = self.launcher(["apply", "--harness", harness, "--hook"], env)
+            self.assertEqual(accepted, marker.exists(), result.stderr)
+            if not accepted:
+                self.assertEqual(2, result.returncode)
+            marker.unlink(missing_ok=True)
+
+        check(inner, "claude", False)
+        subprocess.run(["git", "-C", self.repo, "rm", "--cached", "profile/settings.json"], check=True)
+        rules.write_text("/profile/settings.json\n")
+        check(inner, "claude", False)
+        rules.write_text("/profile/*\n")
+        plain = self.base / "plain"
+        plain.mkdir()
+        for root in (inner, plain):
+            for harness in ("claude", "codex"):
+                check(root, harness, True)
+
     def test_launcher_preflight_precedes_first_python_invocation(self):
         candidate = self.base / "python"
         candidate.write_bytes(b'#!/bin/sh\necho called >> "$MARKER"\necho 1\n')

@@ -473,7 +473,8 @@ class ActivationCliTests(unittest.TestCase):
             env = self.env(root)
             repo = root / "profile"
             subprocess.run(["git", "init", "-q", repo], check=True)
-            (repo / ".gitignore").write_text("/config.toml\n")
+            rules = repo / ".gitignore"
+            rules.write_text("/config.toml\n")
             config = repo / "config.toml"
             env["P_CODEX_CONFIG_FILE"] = str(config)
             original = '[tui]\nstatus_line = ["model"]\n'
@@ -481,6 +482,11 @@ class ActivationCliTests(unittest.TestCase):
             selected = self.run_ctl(["use", "work", "--global"], env)
             self.assertEqual(selected.returncode, 0, selected.stderr)
             self.assertEqual(config.read_text("utf-8"), original)
+            refused = self.run_ctl(["sync-native"], env)
+            self.assertEqual(2, refused.returncode, refused.stderr)
+            self.assertEqual(original, config.read_text("utf-8"))
+            self.assertEqual([], list(repo.glob(".*.tmp")))
+            rules.write_text("/config.toml\n.*.tmp\n")
             synced = self.run_ctl(["sync-native"], env)
             self.assertEqual(synced.returncode, 0, synced.stderr)
             self.assertIn("p-skill-activation begin", config.read_text("utf-8"))
