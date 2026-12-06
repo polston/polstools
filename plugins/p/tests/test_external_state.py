@@ -113,6 +113,61 @@ class ExternalStateTests(unittest.TestCase):
             with self.assertRaises(UnsafePath):
                 fixed_host_config(target)
 
+    def test_nested_worktrees_must_ignore_host_and_stage_in_each_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            inner = outer / "profile"
+            subprocess.run(["git", "init", "-q", outer], check=True)
+            inner.mkdir()
+            target = inner / "settings.json"
+            target.touch()
+            subprocess.run(["git", "-C", outer, "add", "profile/settings.json"], check=True)
+            subprocess.run(["git", "init", "-q", inner], check=True)
+            # Use a private ignore rule so the outer worktree cannot inherit it.
+            (inner / ".git/info/exclude").write_text("/*\n")
+            rules = outer / ".gitignore"
+            rules.write_text("/profile/*\n")
+            with self.assertRaises(UnsafePath):
+                fixed_host_config(target)
+            subprocess.run(["git", "-C", outer, "rm", "--cached", "profile/settings.json"], check=True)
+            rules.write_text("/profile/settings.json\n")
+            with self.assertRaises(UnsafePath):
+                fixed_host_config(target)
+            rules.write_text("/profile/settings.json\n.*.tmp\n")
+            self.assertEqual(target, fixed_host_config(target))
+
+    def test_setup_stages_only_checked_names_and_cleans_up_before_writing(self):
+        from setup_state import replace
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            target = repo / "settings.json"
+            rules = repo / ".gitignore"
+            rules.write_text("/settings.json\n")
+            with patch("setup_state.open_host_stage") as create, self.assertRaises(UnsafePath):
+                replace(target, None, b"{}", host_config=True)
+            create.assert_not_called()
+            token = "deadbeef"
+            stage = repo / f".settings.json.{token}.tmp"
+            rules.write_text("/settings.json\n.*.tmp\n!" + stage.name + "\n")
+            with patch("external_state.secrets.token_hex", return_value=token), self.assertRaises(UnsafePath):
+                replace(target, None, b"{}", host_config=True)
+            self.assertFalse(stage.exists())
+            rules.write_text("/settings.json\n.*.tmp\n")
+            real_open = os.open
+            def change_rules_after_create(path, flags, mode=0o777):
+                fd = real_open(path, flags, mode)
+                if flags & os.O_EXCL:
+                    rules.write_text("/settings.json\n")
+                return fd
+            with patch("external_state.os.open", side_effect=change_rules_after_create), self.assertRaises(UnsafePath):
+                replace(target, None, b"{}", host_config=True)
+            self.assertEqual({".git", ".gitignore"}, {p.name for p in repo.iterdir()})
+            rules.write_text("/settings.json\n.*.tmp\n")
+            replace(target, None, b"{}", host_config=True)
+            self.assertEqual(b"{}", target.read_bytes())
+            self.assertEqual([], list(repo.glob(".*.tmp")))
+
     def run_retro(self, home, state, *args):
         env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),
                    CLAUDE_CONFIG_DIR=str(home / ".claude"), CODEX_HOME=str(home / ".codex"),

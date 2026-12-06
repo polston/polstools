@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from external_state import external_path, fixed_external, fixed_host_config
+from external_state import external_path, fixed_external, fixed_host_config, open_host_stage
 from setup_inventory import LIMIT, document, strict_json
 
 
@@ -65,7 +65,10 @@ def replace(path, before, after, *, host_config=False):
             raise ValueError("target changed before removal")
         target.unlink()
     else:
-        fd, name = tempfile.mkstemp(prefix=".p-setup-", dir=target.parent)
+        if host_config:
+            fd, name = open_host_stage(target)
+        else:
+            fd, name = tempfile.mkstemp(prefix=".p-setup-", dir=target.parent)
         temp = Path(name)
         try:
             with os.fdopen(fd, "wb") as handle:

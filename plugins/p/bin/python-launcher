@@ -94,6 +94,33 @@ location_git() {
     GIT_DISCOVERY_ACROSS_FILESYSTEM=1 "$system_git" -C "$external_dir" "$@" 2>&1
 }
 
+check_host_worktree() (
+  external_dir=$1
+  relative=./${2#"${1%/}/"}
+  inside=$(location_git rev-parse --is-inside-work-tree --show-prefix) || return 1
+  [ "$inside" = true ] || return 1
+  for member in "$relative" "${relative%/*}/.${relative##*/}.0000000000000000.tmp"; do
+    status=0
+    location_git -c core.fsmonitor=false --literal-pathspecs ls-files --error-unmatch -- "$member" >/dev/null || status=$?
+    [ "$status" -eq 1 ] || return 1
+    location_git -c core.fsmonitor=false -c core.excludesFile=/dev/null check-ignore -q -- "$member" || return 1
+  done
+)
+
+normalize_host_path() {
+  rest=$path/
+  path=
+  # MSYS represents a Windows network share with two leading separators.
+  case $rest in //*) [ -z "$system_cygpath" ] || path=/ ;; esac
+  while [ -n "$rest" ]; do
+    part=${rest%%/*}
+    rest=${rest#*/}
+    case $part in ''|.) continue ;; esac
+    path=$path/$part
+  done
+  path=${path:-/}
+}
+
 scan_git_ancestors() {
   cursor=$1
   while :; do
@@ -101,6 +128,7 @@ scan_git_ancestors() {
     # At the root, //HEAD would trigger a network lookup under MSYS.
     if [ -e "${cursor%/}/.git" ] || [ -L "${cursor%/}/.git" ]; then
       [ "$2" = host ] || return 1
+      check_host_worktree "$cursor" "$3" || return 1
       repo_marker=true
     fi
     if [ -f "${cursor%/}/HEAD" ] && { [ -d "${cursor%/}/objects" ] || [ -f "${cursor%/}/commondir" ]; }; then
@@ -131,6 +159,7 @@ validate_location() {
        path=$PWD/$path ;;
   esac
   case /$path/ in */.[gG][iI][tT]/*) return 1 ;; esac
+  if [ "$mode" = host ]; then normalize_host_path; fi
   missing=false
   while [ ! -e "$path" ]; do
     [ ! -L "$path" ] || return 1
@@ -155,18 +184,12 @@ validate_location() {
   if "$missing"; then [ -d "$path" ] || return 1; fi
   if [ -d "$path" ]; then external_dir=$path; else external_dir=${path%/*}; fi
   external_dir=${external_dir:-/}
-  scan_git_ancestors "$external_dir" "$mode" || return 1
+  scan_git_ancestors "$external_dir" "$mode" "${path%/}$suffix" || return 1
   # Reuse Git discovery only after resolving the leaf and checking its ancestors.
   status=0
   if [ "$mode" = host ]; then
+    "$repo_marker" && return 0
     answer=$(location_git rev-parse --is-inside-work-tree) || status=$?
-    if [ "$status" -eq 0 ] && [ "$answer" = true ]; then
-      if "$missing"; then relative=.${suffix}; else relative=./${path##*/}; fi
-      location_git -c core.fsmonitor=false --literal-pathspecs ls-files --error-unmatch -- "$relative" >/dev/null 2>&1 || status=$?
-      [ "$status" -eq 1 ] && location_git -c core.fsmonitor=false -c core.excludesFile=/dev/null check-ignore -q -- "$relative"
-      return $?
-    fi
-    "$repo_marker" && return 1
   else
     [ "$external_dir" != "${verified_dir:-}" ] || return 0
     answer=$(location_git rev-parse --git-dir) || status=$?

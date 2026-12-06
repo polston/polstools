@@ -2,6 +2,7 @@
 
 import os
 import stat
+import secrets
 from pathlib import Path
 import subprocess
 from subprocess import run as run_git
@@ -194,8 +195,38 @@ def external_path(value):
         raise UnsafePath("external state location could not be verified") from error
 
 
+def staging_path(target, token):
+    return target.with_name(f".{target.name}.{token}.tmp")
+
+
+def validate_worktrees(directory, paths):
+    roots = [parent for parent in (directory, *directory.parents)
+             if os.path.lexists(parent / ".git")]
+    if not roots:
+        outside_repository(directory)
+        query = git_query(directory)
+        if not no_repository(query("rev-parse", "--is-inside-work-tree")):
+            raise UnsafePath("host configuration working tree could not be verified")
+        return
+    options = ("-c", "core.fsmonitor=false", "-c", "core.excludesFile=" + os.devnull)
+    for root in roots:
+        query = git_query(root)
+        probe = query("rev-parse", "--is-inside-work-tree", "--show-prefix")
+        if probe.returncode != 0 or probe.stdout.splitlines() != [b"true", b""]:
+            raise UnsafePath("host configuration working tree could not be verified")
+        for path in paths:
+            relative = "./" + path.relative_to(root).as_posix()
+            tracked = query(*options, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", relative)
+            if tracked.returncode != 1 or query(*options, "check-ignore", "-q", "--", relative).returncode != 0:
+                raise UnsafePath("host configuration and staging file must be untracked and ignored")
+
+
 def host_config_path(value):
-    """Validate the actual host file, allowing a direct symlink to a regular file."""
+    """Validate the host file and representative staging name before any changes."""
+    return _host_config_path(value, staging_probe=True)
+
+
+def _host_config_path(value, *, staging_probe):
     try:
         path = Path(value).absolute()
         if ".." in path.parts:
@@ -209,18 +240,8 @@ def host_config_path(value):
                 (parent / "objects").is_dir() or (parent / "commondir").is_file()
             ):
                 raise UnsafePath("configuration must be outside Git metadata")
-        query = git_query(directory)
-        probe = query("rev-parse", "--is-inside-work-tree")
-        if no_repository(probe):
-            outside_repository(directory)
-            return target
-        if probe.returncode != 0 or probe.stdout.strip() != b"true":
-            raise UnsafePath("host configuration working tree could not be verified")
-        relative = "./" + target.relative_to(directory).as_posix()
-        options = ("-c", "core.fsmonitor=false", "-c", "core.excludesFile=" + os.devnull)
-        if (query(*options, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", relative).returncode != 1
-                or query(*options, "check-ignore", "-q", "--", relative).returncode != 0):
-            raise UnsafePath("host configuration must be untracked and ignored")
+        paths = (target, staging_path(target, "0000000000000000")) if staging_probe else (target,)
+        validate_worktrees(directory, paths)
         return target
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         raise UnsafePath("host configuration location could not be verified") from error
@@ -228,6 +249,24 @@ def host_config_path(value):
 
 def fixed_host_config(path):
     return fixed_spelling(Path(path), host_config_path(path))
+
+
+def open_host_stage(target):
+    """Check the exact random name before creation and before exposing the descriptor."""
+    stage = staging_path(target, secrets.token_hex(8))
+
+    def validate():
+        fixed_spelling(stage, _host_config_path(stage, staging_probe=False))
+
+    validate()
+    fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        validate()
+    except BaseException:
+        os.close(fd)
+        stage.unlink()
+        raise
+    return fd, stage
 
 
 def fixed_host_config_root(harness, path):

@@ -17,10 +17,10 @@ import time
 
 
 if __package__:
-    from .external_state import UnsafePath, external_path, fixed_host_config, host_config_path, temp_directory
+    from .external_state import UnsafePath, external_path, fixed_host_config, host_config_path, open_host_stage, temp_directory
     from .workflow_badge import HARNESS_SESSION_VARS, SESSION_ENV_VARS, legacy_badge, retro_nudge_path
 else:
-    from external_state import UnsafePath, external_path, fixed_host_config, host_config_path, temp_directory
+    from external_state import UnsafePath, external_path, fixed_host_config, host_config_path, open_host_stage, temp_directory
     from workflow_badge import HARNESS_SESSION_VARS, SESSION_ENV_VARS, legacy_badge, retro_nudge_path
 
 
@@ -505,9 +505,10 @@ def _atomic_write(path, payload, expected=_ANY_CONTENT, *, validate=external_pat
             os.chmod(path.parent, 0o700)
         except OSError:
             pass
-    descriptor, temporary = tempfile.mkstemp(
-        prefix="." + path.name + ".", suffix=".tmp", dir=path.parent
-    )
+    if validate is fixed_host_config:
+        descriptor, temporary = open_host_stage(path)
+    else:
+        descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)

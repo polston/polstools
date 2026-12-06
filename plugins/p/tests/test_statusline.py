@@ -1,6 +1,7 @@
 import importlib.machinery
 import importlib.util
 import contextlib
+import errno
 import io
 import json
 import os
@@ -34,6 +35,37 @@ class StatuslineUnitTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.ctl = load_ctl()
+
+    def test_disk_full_after_first_replace_uses_prestaged_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            (repo / ".gitignore").write_text("/*\n")
+            targets = [repo / name for name in ("settings.json", "config.toml")]
+            for target in targets:
+                target.write_bytes(b"original")
+            replace, stage = os.replace, self.ctl._stage_write
+            destinations = []
+            full = False
+            def publish(source, destination):
+                nonlocal full
+                destinations.append(destination)
+                if len(destinations) == 2:
+                    full = True
+                    raise OSError(errno.ENOSPC, "full")
+                replace(source, destination)
+            def allocate(*args):
+                if full:
+                    raise OSError(errno.ENOSPC, "full")
+                return stage(*args)
+            with mock.patch.object(os, "replace", side_effect=publish), mock.patch.object(
+                self.ctl, "_stage_write", side_effect=allocate
+            ), self.assertRaises(OSError) as failure:
+                self.ctl.atomic_write_many([(target, b"updated", True) for target in targets])
+            self.assertEqual(errno.ENOSPC, failure.exception.errno)
+            self.assertEqual([*targets, targets[0]], destinations)
+            self.assertEqual([b"original", b"original"], [target.read_bytes() for target in targets])
+            self.assertEqual([], list(repo.glob(".*.tmp")))
 
     def test_apply_preserves_host_edit_before_staging(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
@@ -465,9 +497,15 @@ class StatuslineCliTests(unittest.TestCase):
             env = self.make_env(root)
             repo = root / "profile"
             subprocess.run(["git", "init", "-q", repo], check=True)
-            (repo / ".gitignore").write_text("/*\n")
+            rules = repo / ".gitignore"
+            rules.write_text("/settings.json\n/config.toml\n")
             env.update(STATUSLINE_CLAUDE_SETTINGS=str(repo / "settings.json"),
                        STATUSLINE_CODEX_CONFIG=str(repo / "config.toml"))
+            refused = self.run_ctl("apply", env)
+            self.assertEqual(2, refused.returncode, refused.stderr)
+            self.assertEqual({".git", ".gitignore"}, {path.name for path in repo.iterdir()})
+            self.assertFalse(Path(env["STATUSLINE_STATE_DIR"]).exists())
+            rules.write_text("/settings.json\n/config.toml\n.*.tmp\n")
             for command in ("apply", "check", "sync", "restore"):
                 result = self.run_ctl(command, env)
                 self.assertEqual(0, result.returncode, result.stdout + result.stderr)
