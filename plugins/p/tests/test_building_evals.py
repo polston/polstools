@@ -3010,6 +3010,79 @@ class BuildingEvalsTests(unittest.TestCase):
             self.assertEqual(0, r_ok.returncode, r_ok.stderr)
             self.assertEqual("stop_supported", json.loads(r_ok.stdout)["recommended_action"])
 
+            # 9. release_gate also enforces held-out/clean floors on split='heldout' and refuses split='dev'
+            seq_ho_noclean = {
+                "defects": [
+                    {"case": f"ho{i}", "defect": "o", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6}
+                    for i in range(12)
+                ],
+            }
+            self.assertEqual(
+                "stop_supported",
+                self.bench.sequential_check(seq_ho_noclean, split="heldout")["recommended_action"],
+            )
+            seq_ho_rg_blk = self.bench.sequential_check(seq_ho_noclean, split="heldout", suite_role="release_gate")
+            self.assertEqual("continue", seq_ho_rg_blk["recommended_action"])
+            self.assertIn("clean-negative trials in both arms", seq_ho_rg_blk["reason"])
+
+            p_ho = Path(tmp) / "seq_ho.json"
+            p_ho.write_text(json.dumps(seq_ho_noclean), encoding="utf-8")
+            r_ho_blk = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "sequential-check", "--results", str(p_ho), "--split", "heldout", "--suite-role", "release_gate"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(1, r_ho_blk.returncode, r_ho_blk.stderr)
+            self.assertEqual("continue", json.loads(r_ho_blk.stdout)["recommended_action"])
+
+            seq_ho_rg_payload = json.loads(json.dumps(seq_ho_noclean))
+            seq_ho_rg_payload["suite_role"] = "release_gate"
+            p_ho.write_text(json.dumps(seq_ho_rg_payload), encoding="utf-8")
+            r_ho_pay_blk = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "sequential-check", "--results", str(p_ho), "--split", "heldout"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(1, r_ho_pay_blk.returncode, r_ho_pay_blk.stderr)
+            self.assertEqual("continue", json.loads(r_ho_pay_blk.stdout)["recommended_action"])
+
+            seq_ho_rg_clean = json.loads(json.dumps(seq_ho_rg_payload))
+            seq_ho_rg_clean["clean_cases"] = [
+                {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+                {"case": "cn2", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+            ]
+            p_ho.write_text(json.dumps(seq_ho_rg_clean), encoding="utf-8")
+            r_ho_ok = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "sequential-check", "--results", str(p_ho), "--split", "heldout"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_ho_ok.returncode, r_ho_ok.stderr)
+            self.assertEqual("stop_supported", json.loads(r_ho_ok.stdout)["recommended_action"])
+
+            r_dev_blk = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "sequential-check", "--results", str(p), "--split", "dev"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(1, r_dev_blk.returncode, r_dev_blk.stderr)
+            dev_blk_out = json.loads(r_dev_blk.stdout)
+            self.assertEqual("continue", dev_blk_out["recommended_action"])
+            self.assertIn("split='all' or 'heldout'", dev_blk_out["reason"])
+
+            seq_dev_ho_regressed = {
+                "suite_role": "release_gate",
+                "defects": [
+                    {"case": f"d{i}", "defect": "o", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6}
+                    for i in range(12)
+                ] + [
+                    {"case": "h0", "defect": "o", "split": "heldout", "arm_a_hits": 6, "arm_a_trials": 6, "arm_b_hits": 0, "arm_b_trials": 6},
+                    {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 6, "arm_a_trials": 6, "arm_b_hits": 0, "arm_b_trials": 6},
+                ],
+                "clean_cases": [
+                    {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+                ],
+            }
+            seq_dev_reg = self.bench.sequential_check(seq_dev_ho_regressed, split="dev")
+            self.assertEqual("stop_regression", seq_dev_reg["recommended_action"])
+            self.assertIn("heldout regressed", seq_dev_reg["reason"])
+
     def test_mine_history_wave1_review_regressions(self):
         # 1. _cleanup_worktree only runs git worktree prune when git worktree remove --force fails
         with tempfile.TemporaryDirectory() as tmp:

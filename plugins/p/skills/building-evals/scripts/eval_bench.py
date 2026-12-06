@@ -4178,15 +4178,19 @@ def sequential_check(
     if guardrail_issues:
         action = "stop_regression"
         stop_reason = "guardrail regression: " + "; ".join(guardrail_issues)
-    elif action == "stop_supported" and split == "all":
-        if not has_ho:
+    elif action == "stop_supported":
+        if split == "all" and not has_ho:
             action = "continue"
             stop_reason = "no heldout split present; refusing stop_supported on dev-only data"
-        elif ho_regressed:
+        elif (split == "all" or scored["suite_role"] == "release_gate") and ho_regressed:
             action = "stop_regression"
             stop_reason = f"heldout regressed (delta={ho_split['delta']} < -{margin})"
         elif scored["suite_role"] == "release_gate":
             rg_issues: list[str] = []
+            if split == "dev":
+                rg_issues.append(
+                    "release_gate requires split='all' or 'heldout'; refusing stop_supported on dev-only split"
+                )
             if ho_split.get("n_cases", 0) < 2:
                 rg_issues.append(
                     f"release_gate requires >= 2 held-out independent cases (observed {ho_split.get('n_cases', 0)})"
