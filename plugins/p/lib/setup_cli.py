@@ -14,7 +14,7 @@ import subprocess
 import sys
 import uuid
 
-from external_state import UnsafePath, external_path, fixed_external
+from external_state import UnsafePath, external_path, fixed_external, fixed_host_config, fixed_host_config_root
 import setup_bundle
 from setup_edits import digest, restore_edit
 from setup_inventory import config_root, document, enabled_install, recorded_install
@@ -66,7 +66,7 @@ def registration_issues(root, journal):
         if not path.exists():
             continue
         try:
-            fixed_external(path)
+            fixed_host_config(path)
         except UnsafePath as error:
             issues.append((f"unsafe {harness} hook configuration ({error})", str(path)))
             continue
@@ -271,11 +271,7 @@ def apply_store(args, config, journal):
 
 
 def validate_profile(harness, config):
-    fixed_external(config)
-    files = {"claude": ("settings.json",), "codex": ("hooks.json", "config.toml"),
-             "antigravity": ("hooks.json",)}
-    for filename in files[harness]:
-        external_path(config / filename)
+    fixed_host_config_root(harness, config)
 
 
 def validate_destinations(args, root):
@@ -289,17 +285,17 @@ def validate_destinations(args, root):
         validate_profile(entry["harness"], Path(entry["config_root"]))
     if args.operation == "apply" and args.statusline and args.harness == "claude":
         ctl = statusline()
-        settings = external_path(config / "settings.json")
+        settings = fixed_host_config(config / "settings.json")
         current = ctl.load_claude(settings).get("statusLine")
         if ctl.claude_provider(current, {}) == "ccstatusline":
-            external_path(ctl.ccstatusline_config_path(current, ctl.paths()))
+            fixed_host_config(ctl.ccstatusline_config_path(current, ctl.paths()))
     if args.terminal and args.terminal not in terminal_targets():
         raise ValueError("selected Windows Terminal installation is unavailable")
     for entry in args.legacy_target:
         name, separator, path = entry.partition("=")
         if not separator or name not in ("claude", "codex", "ccstatusline") or not Path(path).is_absolute():
             raise ValueError("invalid original legacy target")
-        external_path(path)
+        fixed_host_config(path)
     selections = args.statusline or args.hook or args.terminal
     legacy = args.operation == "reconcile" or (args.operation == "apply" and not selections)
     rollback = legacy and external_path(statusline().paths()["rollback"]).is_file()

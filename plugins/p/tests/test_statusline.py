@@ -459,10 +459,28 @@ class StatuslineCliTests(unittest.TestCase):
             self.assertEqual(codex_path.read_text("utf-8"), codex_original)
             self.assertEqual(json.loads(cc_path.read_text("utf-8")), cc_original)
 
+    def test_check_and_sync_ignored_host_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env = self.make_env(root)
+            repo = root / "profile"
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            (repo / ".gitignore").write_text("/*\n")
+            env.update(STATUSLINE_CLAUDE_SETTINGS=str(repo / "settings.json"),
+                       STATUSLINE_CODEX_CONFIG=str(repo / "config.toml"))
+            for command in ("apply", "check", "sync", "restore"):
+                result = self.run_ctl(command, env)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
     def test_profile_sync_upgrades_only_the_recorded_v1_interpreter(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             env = self.make_env(root)
+            repo = root / "profile"
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            (repo / ".gitignore").write_text("/*\n")
+            for name in ("STATUSLINE_CLAUDE_SETTINGS", "STATUSLINE_CODEX_CONFIG", "STATUSLINE_CCSTATUSLINE_CONFIG"):
+                env[name] = str(repo / Path(env[name]).name)
             with mock.patch.dict(os.environ, env):
                 target = self.ctl.paths()
                 desired = self.ctl.desired_profile_widget(target)
@@ -476,6 +494,7 @@ class StatuslineCliTests(unittest.TestCase):
                     self.assertEqual(self.ctl.apply_config(), 0)
                 rollback = target["rollback"]
                 record = json.loads(rollback.read_bytes())
+                record["schema"] = 1
                 settings = json.loads(cc.read_bytes())
                 widget = settings["lines"][0][0]
                 old_command = widget["commandPath"]
@@ -667,13 +686,12 @@ class StatuslineCliTests(unittest.TestCase):
             self.assertFalse((root / "state").exists())
 
     def test_apply_and_restore_write_through_a_symlinked_settings_file(self):
-        if os.name == "nt":
-            self.skipTest("symbolic links need privileges on Windows")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = self.make_env(root)
             dotfiles = root / "dot"
-            dotfiles.mkdir()
+            subprocess.run(["git", "init", "-q", dotfiles], check=True)
+            (dotfiles / ".gitignore").write_text("/*\n")
             links = {}
             for key, name, body in (
                 ("STATUSLINE_CLAUDE_SETTINGS", "claude.json", '{"theme": "dark"}\n'),
@@ -682,7 +700,12 @@ class StatuslineCliTests(unittest.TestCase):
                 target = dotfiles / name
                 target.write_text(body, "utf-8")
                 link = Path(env[key])
-                link.symlink_to(target)
+                try:
+                    link.symlink_to(target)
+                except OSError as error:
+                    if getattr(error, "winerror", None) == 1314:
+                        self.skipTest("file symlink privilege unavailable")
+                    raise
                 links[key] = (link, target)
             self.assertEqual(self.run_ctl("apply", env).returncode, 0)
             claude_target = links["STATUSLINE_CLAUDE_SETTINGS"][1]
@@ -700,6 +723,11 @@ class StatuslineCliTests(unittest.TestCase):
                 self.assertTrue(link.is_symlink(), key)
             self.assertEqual(json.loads(claude_target.read_text("utf-8")), {"theme": "dark"})
             self.assertNotIn("status_line", codex_target.read_text("utf-8"))
+            (dotfiles / ".gitignore").write_text("/codex.toml\n")
+            self.assertEqual(2, self.run_ctl("apply", env).returncode)
+            subprocess.run(["git", "-C", dotfiles, "add", "claude.json"], check=True)
+            (dotfiles / ".gitignore").write_text("/*\n")
+            self.assertEqual(2, self.run_ctl("apply", env).returncode)
 
     def test_a_link_planted_at_a_rollback_or_bundle_path_is_refused(self):
         if os.name == "nt":

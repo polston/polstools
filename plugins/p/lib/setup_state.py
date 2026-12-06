@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from external_state import external_path, fixed_external
+from external_state import external_path, fixed_external, fixed_host_config
 from setup_inventory import LIMIT, document, strict_json
 
 
@@ -51,16 +51,17 @@ def flush_directory(directory):
             os.close(fd)
 
 
-def replace(path, before, after):
+def replace(path, before, after, *, host_config=False):
     """Publish only while the canonical target and expected bytes still agree."""
-    target = fixed_external(path)
+    validate = fixed_host_config if host_config else fixed_external
+    target = validate(path)
     if read_bytes(target) != before:
         raise ValueError("target changed before staging")
     if before == after:
         return
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if after is None:
-        if fixed_external(path) != target or read_bytes(target) != before:
+        if validate(path) != target or read_bytes(target) != before:
             raise ValueError("target changed before removal")
         target.unlink()
     else:
@@ -73,7 +74,7 @@ def replace(path, before, after):
                 os.fsync(handle.fileno())
             if before is not None:
                 temp.chmod(target.stat().st_mode & 0o777)
-            if fixed_external(path) != target or read_bytes(target) != before:
+            if validate(path) != target or read_bytes(target) != before:
                 raise ValueError("target changed before replacement")
             os.replace(temp, target)
         finally:

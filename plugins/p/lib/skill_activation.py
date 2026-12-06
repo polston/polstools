@@ -17,10 +17,10 @@ import time
 
 
 if __package__:
-    from .external_state import external_path, temp_directory
+    from .external_state import UnsafePath, external_path, fixed_host_config, host_config_path, temp_directory
     from .workflow_badge import HARNESS_SESSION_VARS, SESSION_ENV_VARS, legacy_badge, retro_nudge_path
 else:
-    from external_state import external_path, temp_directory
+    from external_state import UnsafePath, external_path, fixed_host_config, host_config_path, temp_directory
     from workflow_badge import HARNESS_SESSION_VARS, SESSION_ENV_VARS, legacy_badge, retro_nudge_path
 
 
@@ -290,10 +290,11 @@ def global_state_path(env=None):
 def codex_config_path(env=None):
     env = os.environ if env is None else env
     override = env.get("P_CODEX_CONFIG_FILE")
-    if override:
-        return Path(override)
-    codex_home = env.get("CODEX_HOME")
-    return (Path(codex_home) if codex_home else Path.home() / ".codex") / "config.toml"
+    root = Path(env.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        return host_config_path(override or root / "config.toml")
+    except UnsafePath as error:
+        raise PolicyError(str(error)) from error
 
 
 def _private_dir(directory, create):
@@ -495,8 +496,8 @@ def label_with_nudge(resolution, *, env=None, now=None):
 _ANY_CONTENT = object()
 
 
-def _atomic_write(path, payload, expected=_ANY_CONTENT):
-    path = external_path(path)
+def _atomic_write(path, payload, expected=_ANY_CONTENT, *, validate=external_path):
+    path = validate(path)
     parent_existed = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
     if not parent_existed:
@@ -521,7 +522,7 @@ def _atomic_write(path, payload, expected=_ANY_CONTENT):
                 pass
         if expected is not _ANY_CONTENT and (path.read_bytes() if path.exists() else None) != expected:
             raise PolicyError("Codex config changed during synchronization")
-        if external_path(path) != path:
+        if validate(path) != path:
             raise PolicyError("configuration target moved during synchronization")
         os.replace(temporary, path)
     except Exception:
@@ -732,7 +733,7 @@ def _read_native(env):
     """(target, text, bom). The target is the symlink-resolved file so a
     write replaces the real config, not the link. Bytes are decoded without
     newline translation so CRLF files round-trip unchanged."""
-    target = Path(os.path.realpath(codex_config_path(env)))
+    target = codex_config_path(env)
     try:
         raw = target.read_bytes() if target.exists() else b""
         bom = raw.startswith(codecs.BOM_UTF8)
@@ -760,8 +761,9 @@ def sync_native(manifest, plugin_root, env=None):
     if updated != original:
         try:
             _atomic_write(
-                target, (codecs.BOM_UTF8 if bom else b"") + updated.encode("utf-8"), expected=before
+                target, (codecs.BOM_UTF8 if bom else b"") + updated.encode("utf-8"), expected=before,
+                validate=fixed_host_config,
             )
-        except OSError as error:
+        except (OSError, UnsafePath) as error:
             raise PolicyError("Codex config could not be updated") from error
     return updated != original

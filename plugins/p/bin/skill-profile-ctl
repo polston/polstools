@@ -262,8 +262,7 @@ def command_validate(_args):
 
 def command_sync_native(_args):
     from setup_state import setup_lock, setup_root
-    from external_state import external_path
-    external_path(activation.codex_config_path())
+    activation.codex_config_path()
     with setup_lock(setup_root()):
         changed = activation.sync_native(manifest(), PLUGIN_ROOT)
     print("Codex skill catalog adapter " + ("updated" if changed else "already current"))

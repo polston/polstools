@@ -81,7 +81,46 @@ windows_git() {
 # Use the same read-only check for destinations and candidate executables.
 # Resolve the existing prefix strictly, even when several leaves are missing.
 external_location() {
+  validate_location "$1" "${2:-}" external
+}
+
+host_config_location() (
+  validate_location "$1" absolute host
+)
+
+location_git() {
+  "$env_tool" -i PATH=/usr/bin:/bin LC_ALL=C SystemRoot="${SYSTEMROOT:-}" \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 \
+    GIT_DISCOVERY_ACROSS_FILESYSTEM=1 "$system_git" -C "$external_dir" "$@" 2>&1
+}
+
+scan_git_ancestors() {
+  cursor=$1
+  while :; do
+    case $cursor in */.[gG][iI][tT]) return 1 ;; esac
+    # At the root, //HEAD would trigger a network lookup under MSYS.
+    if [ -e "${cursor%/}/.git" ] || [ -L "${cursor%/}/.git" ]; then
+      [ "$2" = host ] || return 1
+      repo_marker=true
+    fi
+    if [ -f "${cursor%/}/HEAD" ] && { [ -d "${cursor%/}/objects" ] || [ -f "${cursor%/}/commondir" ]; }; then
+      return 1
+    fi
+    [ "$cursor" != / ] || break
+    cursor=${cursor%/*}
+    cursor=${cursor:-/}
+  done
+}
+
+validate_location() {
   path=$1
+  mode=$3
+  suffix=
+  repo_marker=false
+  case /$path/ in *[/\\].[gG][iI][tT][/\\]*) return 1 ;; esac
+  if [ "$mode" = host ]; then
+    case /$path/ in *[/\\]..[/\\]*) return 1 ;; esac
+  fi
   case $path in
     [A-Za-z]:/*|[A-Za-z]:\\*|\\\\*)
       [ -n "$system_cygpath" ] || return 1
@@ -97,31 +136,41 @@ external_location() {
     [ ! -L "$path" ] || return 1
     missing=true
     case $path in */..|*/.) return 1 ;; esac
+    suffix=/${path##*/}$suffix
     path=${path%/*}
     path=${path:-/}
   done
+  spelling=$path
   path=$("$realpath_tool" -e -- "$path") || return 1
+  if [ "$mode" = host ]; then
+    if [ -n "$system_cygpath" ]; then
+      spelling=$("$system_cygpath" -alw "$spelling") || return 1
+      expanded=$("$system_cygpath" -alw "$path") || return 1
+    else
+      expanded=$path
+    fi
+    [ "$spelling" = "$expanded" ] || return 1
+    "$missing" || [ -f "$path" ] || return 1
+  fi
   if "$missing"; then [ -d "$path" ] || return 1; fi
   if [ -d "$path" ]; then external_dir=$path; else external_dir=${path%/*}; fi
   external_dir=${external_dir:-/}
-  cursor=$external_dir
-  while :; do
-    case $cursor in */.[gG][iI][tT]) return 1 ;; esac
-    # At the root, //HEAD would trigger a network lookup under MSYS.
-    if [ -e "${cursor%/}/.git" ] || [ -L "${cursor%/}/.git" ] ||
-       { [ -f "${cursor%/}/HEAD" ] && { [ -d "${cursor%/}/objects" ] || [ -f "${cursor%/}/commondir" ]; }; }; then
-      return 1
-    fi
-    [ "$cursor" != / ] || break
-    cursor=${cursor%/*}
-    cursor=${cursor:-/}
-  done
+  scan_git_ancestors "$external_dir" "$mode" || return 1
   # Reuse Git discovery only after resolving the leaf and checking its ancestors.
-  [ "$external_dir" != "${verified_dir:-}" ] || return 0
   status=0
-  answer=$("$env_tool" -i PATH=/usr/bin:/bin LC_ALL=C SystemRoot="${SYSTEMROOT:-}" \
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 \
-    GIT_DISCOVERY_ACROSS_FILESYSTEM=1 "$system_git" -C "$external_dir" rev-parse --git-dir 2>&1) || status=$?
+  if [ "$mode" = host ]; then
+    answer=$(location_git rev-parse --is-inside-work-tree) || status=$?
+    if [ "$status" -eq 0 ] && [ "$answer" = true ]; then
+      if "$missing"; then relative=.${suffix}; else relative=./${path##*/}; fi
+      location_git -c core.fsmonitor=false --literal-pathspecs ls-files --error-unmatch -- "$relative" >/dev/null 2>&1 || status=$?
+      [ "$status" -eq 1 ] && location_git -c core.fsmonitor=false -c core.excludesFile=/dev/null check-ignore -q -- "$relative"
+      return $?
+    fi
+    "$repo_marker" && return 1
+  else
+    [ "$external_dir" != "${verified_dir:-}" ] || return 0
+    answer=$(location_git rev-parse --git-dir) || status=$?
+  fi
   [ "$status" -eq 128 ] || return 1
   case $answer in 'fatal: not a git repository (or any'*) verified_dir=$external_dir ;; *) return 1 ;; esac
 }
@@ -161,7 +210,7 @@ setup_destinations() (
                  [ -n "$store" ] && external_location "$store" relative || return 1 ;;
       --legacy-target=*) target=${arg#*=}
                          case $target in
-                           claude=*|codex=*|ccstatusline=*) external_location "${target#*=}" || return 1 ;;
+                           claude=*|codex=*|ccstatusline=*) host_config_location "${target#*=}" || return 1 ;;
                            *) return 1 ;;
                          esac ;;
     esac
@@ -218,9 +267,8 @@ setup_destinations() (
       codex) config=${CODEX_HOME:-$profile/.codex}; host_files='hooks.json config.toml' ;;
       antigravity) config=$profile/.gemini/config; host_files=hooks.json ;;
     esac
-    external_location "$config" || return 1
     for file in $host_files; do
-      external_location "$config/$file" || return 1
+      host_config_location "$config/$file" || return 1
     done
     if [ "$selected" = claude ] && [ "$operation" = apply ] && "$statusline" &&
        [ -f "$config/settings.json" ]; then
@@ -316,15 +364,15 @@ setup_destinations() (
         ' "$config/settings.json") || return 1
         # The renderer currently uses its default for the equals spelling.
         case $widget in
-          equals:*) external_location "${widget#equals:}" || return 1; widget=DEFAULT ;;
+          equals:*) host_config_location "${widget#equals:}" || return 1; widget=DEFAULT ;;
         esac
         if [ "$widget" = DEFAULT ]; then
           config_home=$profile/.config
           if [ -z "$system_cygpath" ]; then config_home=${XDG_CONFIG_HOME:-$config_home}; fi
           widget=${STATUSLINE_CCSTATUSLINE_CONFIG:-$config_home/ccstatusline/settings.json}
-          external_location "${STATUSLINE_CCSTATUSLINE_CONFIG:-$profile/.config/ccstatusline/settings.json}" || return 1
+          host_config_location "${STATUSLINE_CCSTATUSLINE_CONFIG:-$profile/.config/ccstatusline/settings.json}" || return 1
         fi
-        [ -z "$widget" ] || external_location "$widget" || return 1
+        [ -z "$widget" ] || host_config_location "$widget" || return 1
       fi
     fi
   done
@@ -429,6 +477,8 @@ for argument in "$@"; do
       else
         [ -n "$system_cygpath" ] && windows_git || exit 2
       fi
+      git_binary=$("$realpath_tool" -e -- "$system_git") || exit 2
+      scan_git_ancestors "${git_binary%/*}" external || exit 2
       setup_destinations "$@" || {
         echo "p-setup requires external state and target paths" >&2
         exit 2

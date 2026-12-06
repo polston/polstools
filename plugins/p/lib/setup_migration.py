@@ -3,7 +3,7 @@
 import hashlib
 from pathlib import Path
 
-from external_state import external_path
+from external_state import external_path, fixed_host_config, fixed_host_config_root
 from setup_edits import digest, encoded, json_object, render, text_of
 from setup_runtime import legacy_receipts
 from setup_state import load, read_bytes, save, setup_lock
@@ -38,7 +38,7 @@ def import_owned(root, ctl, identified=None, scope=None):
     for name, path in (identified or {}).items():
         if name not in ("claude", "codex", "ccstatusline") or not Path(path).is_absolute():
             raise ValueError("invalid original legacy target")
-        target = external_path(path)
+        target = fixed_host_config(path)
         if name in historical and historical[name] != str(target):
             raise ValueError("identified target contradicts recorded legacy path")
         historical[name] = str(target)
@@ -66,7 +66,8 @@ def import_owned(root, ctl, identified=None, scope=None):
             if scope is not None and not any(entry["harness"] == h for entry in scope):
                 continue
             config_file = historical.get(h) or targets[h]
-            config = external_path(Path(config_file).parent)
+            fixed_host_config(config_file)
+            config = fixed_host_config_root(h, Path(config_file).parent)
             if scope is not None and not any(
                 entry["harness"] == h and Path(entry["config_root"]) == config for entry in scope
             ):
@@ -90,7 +91,7 @@ def import_owned(root, ctl, identified=None, scope=None):
             if not bound or not Path(bound).is_absolute():
                 unresolved.append(harness)
                 continue
-            path = external_path(bound)
+            path = fixed_host_config(bound)
             if str(path) != bound:
                 unresolved.append(harness)
                 continue

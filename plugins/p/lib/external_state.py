@@ -148,36 +148,95 @@ def existing_prefix(path):
     raise UnsafePath("state volume is unavailable")
 
 
+def resolved_location(value):
+    """Resolve the existing prefix strictly even when several leaves are missing."""
+    path = Path(value).absolute()
+    if any(part.lower() == ".git" for part in path.parts):
+        raise UnsafePath("state must be outside Git metadata")
+    ancestor = existing_prefix(path)
+    existing = ancestor.resolve(strict=True)
+    target = existing / path.relative_to(ancestor)
+    if ".." in target.parts or any(part.lower() == ".git" for part in target.parts):
+        raise UnsafePath("state must be outside Git directories")
+    if existing.is_dir():
+        return target, existing
+    if ancestor != path:
+        raise UnsafePath("state parent must be a directory")
+    return target, existing.parent
+
+
+def git_query(directory):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_DISCOVERY_ACROSS_FILESYSTEM="1", LC_ALL="C", GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
+    git = windows_git() if os.name == "nt" else system_utility("git")
+
+    def query(*args):
+        return run_git([git, "-C", str(directory), *args], env=env,
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=3, check=False)
+    return query
+
+
+def no_repository(probe):
+    return probe.returncode == 128 and probe.stderr.startswith(b"fatal: not a git repository")
+
+
 def external_path(value):
     """Require a provably external path, including missing leaves and aliases."""
-    path = Path(value)
     try:
-        # Resolve the existing prefix strictly so inaccessible and dangling
-        # links cannot masquerade as a new external state directory.
-        absolute = path.absolute()
-        if any(part.lower() == ".git" for part in absolute.parts):
-            raise UnsafePath("state must be outside Git metadata")
-        ancestor = existing_prefix(absolute)
-        existing = ancestor.resolve(strict=True)
-        target = existing / absolute.relative_to(ancestor)
-        if ".." in target.parts or ".git" in (p.lower() for p in target.parts):
-            raise UnsafePath("state must be outside Git directories")
-        if not existing.is_dir() and ancestor != absolute:
-            raise UnsafePath("state parent must be a directory")
-        directory = existing if existing.is_dir() else existing.parent
+        target, directory = resolved_location(value)
         outside_repository(directory)
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-        env.update(GIT_DISCOVERY_ACROSS_FILESYSTEM="1", LC_ALL="C", GIT_CONFIG_NOSYSTEM="1",
-                   GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
-        git = windows_git() if os.name == "nt" else system_utility("git")
-        probe = run_git([git, "-C", str(directory), "rev-parse", "--git-dir"],
-                        env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                        timeout=3, check=False)
-        if probe.returncode != 128 or not probe.stderr.startswith(b"fatal: not a git repository"):
+        query = git_query(directory)
+        if not no_repository(query("rev-parse", "--git-dir")):
             raise UnsafePath("external state location could not be verified")
         return target
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         raise UnsafePath("external state location could not be verified") from error
+
+
+def host_config_path(value):
+    """Validate the actual host file, allowing a direct symlink to a regular file."""
+    try:
+        path = Path(value).absolute()
+        if ".." in path.parts:
+            raise UnsafePath("host configuration must have a fixed path")
+        fixed_spelling(path.parent, path.parent.resolve())
+        target, directory = resolved_location(path)
+        if target.exists() and not target.is_file():
+            raise UnsafePath("host configuration must be a regular file")
+        for parent in set((*path.parents, directory, *directory.parents)):
+            if (parent / "HEAD").is_file() and (
+                (parent / "objects").is_dir() or (parent / "commondir").is_file()
+            ):
+                raise UnsafePath("configuration must be outside Git metadata")
+        query = git_query(directory)
+        probe = query("rev-parse", "--is-inside-work-tree")
+        if no_repository(probe):
+            outside_repository(directory)
+            return target
+        if probe.returncode != 0 or probe.stdout.strip() != b"true":
+            raise UnsafePath("host configuration working tree could not be verified")
+        relative = "./" + target.relative_to(directory).as_posix()
+        options = ("-c", "core.fsmonitor=false", "-c", "core.excludesFile=" + os.devnull)
+        if (query(*options, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", relative).returncode != 1
+                or query(*options, "check-ignore", "-q", "--", relative).returncode != 0):
+            raise UnsafePath("host configuration must be untracked and ignored")
+        return target
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        raise UnsafePath("host configuration location could not be verified") from error
+
+
+def fixed_host_config(path):
+    return fixed_spelling(Path(path), host_config_path(path))
+
+
+def fixed_host_config_root(harness, path):
+    files = {"claude": ("settings.json",), "codex": ("hooks.json", "config.toml"),
+             "antigravity": ("hooks.json",)}
+    root = Path(path)
+    for filename in files[harness]:
+        fixed_host_config(root / filename)
+    return fixed_spelling(root, root.resolve())
 
 
 if __name__ == "__main__":
