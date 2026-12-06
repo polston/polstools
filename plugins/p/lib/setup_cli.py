@@ -300,6 +300,13 @@ def validate_destinations(args, root):
     return config, None
 
 
+def load_for_mutation(root):
+    raw, journal = load(root)
+    if raw is None:
+        verify_empty_dispatch(root)
+    return raw, journal
+
+
 def apply_selected(args, root, config, store):
     if not any((args.statusline, args.hook, args.terminal)):
         if args.store:
@@ -319,7 +326,7 @@ def apply_selected(args, root, config, store):
     with setup_lock(root):
         if selected_store(args.store) != store:
             raise ValueError("workflow store moved during setup")
-        raw, journal = load(root)
+        raw, journal = load_for_mutation(root)
         key, record = record_for(journal, args.harness, config)
         pointer = Path(identity["root"])
         signature = handler_digest(pointer)
@@ -349,6 +356,7 @@ def apply_selected(args, root, config, store):
 
 def import_legacy(root, identified=(), scope=None):
     from setup_migration import import_owned
+    load_for_mutation(root)
     ctl = statusline()
     if external_path(ctl.paths()["rollback"]).is_file():
         selected_store()
@@ -373,9 +381,7 @@ def reconcile(root, scope, legacy_targets=()):
     profiles = None if scope is None else {(entry["harness"], Path(entry["config_root"])) for entry in scope}
     # Legacy migration can install assets and publish dispatch before the
     # ordinary reconcile loop. Check existing registrations first.
-    raw, journal = load(root)
-    if raw is None:
-        verify_empty_dispatch(root)
+    _, journal = load_for_mutation(root)
     for key, record in journal["installations"].items():
         if profiles is not None and (record["harness"], Path(record["config_root"])) not in profiles:
             continue
@@ -393,7 +399,7 @@ def reconcile(root, scope, legacy_targets=()):
     if not (root / "ownership.json").exists():
         return result
     with setup_lock(root):
-        raw, journal = load(root)
+        raw, journal = load_for_mutation(root)
         for key in list(journal["installations"]):
             record = journal["installations"][key]
             try:
@@ -410,7 +416,7 @@ def reconcile(root, scope, legacy_targets=()):
                     issues = setup_journal.restore_all(root, raw, journal, key)
                     if issues:
                         raise ValueError("; ".join(issues))
-                    raw, journal = load(root)
+                    raw, journal = load_for_mutation(root)
                     continue
                 identity = enabled_install(record["harness"], config)
                 if scope is not None and not any(
@@ -436,7 +442,7 @@ def reconcile(root, scope, legacy_targets=()):
             except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
                 print(f"{key}: {error}", file=sys.stderr)
                 result = 1
-                raw, journal = load(root)
+                raw, journal = load_for_mutation(root)
     return result
 
 
@@ -512,20 +518,18 @@ def main(argv=None):
             if args.operation == "apply":
                 return apply_selected(args, root, config, store)
             if custom and args.operation == "reconcile":
-                if load(root)[1]["installations"]:
+                if load_for_mutation(root)[1]["installations"]:
                     update_registry(root, True)
                 elif args.scope is not None:
-                    if not (root / "ownership.json").exists():
-                        verify_empty_dispatch(root)
                     return 0
             return mutate(args, root)
         finally:
-            if custom and not load(root)[1]["installations"]:
+            if custom and not load_for_mutation(root)[1]["installations"]:
                 update_registry(root, False)
 
 
 def teardown_key(root, harness, config, key):
-    _, journal = load(root)
+    _, journal = load_for_mutation(root)
     if key is not None:
         record = journal["installations"].get(key)
         if record is None:

@@ -166,6 +166,26 @@ class RegistryOwnershipTests(unittest.TestCase):
     def test_import_receipt_survives_standalone_teardown(self):
         self.check_removed_import_root(True)
 
+    def test_reapply_without_journal_preserves_both_profile_hooks(self):
+        sibling = self.sibling()
+        self.apply(self.custom)
+        with patch.dict(os.environ, sibling):
+            self.apply(self.custom)
+        files = [self.custom / "dispatch.json", self.settings,
+                 Path(sibling["STATUSLINE_CLAUDE_SETTINGS"]), setup_cli.registry_path()]
+        before = [path.read_bytes() for path in files]
+        self.assertEqual(2, len(json.loads(before[0])["installations"]))
+        journal = self.custom / "ownership.json"
+        journal.unlink()
+        result = subprocess.run(
+            [sys.executable, str(setup_cli.PLUGIN / "bin/p-setup"), "apply", "--hook",
+             "--setup-root", str(self.custom)], capture_output=True,
+        )
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn(b"missing ownership.json", result.stderr)
+        self.assertEqual(before, [path.read_bytes() for path in files])
+        self.assertFalse(journal.exists())
+
     def test_missing_ownership_preserves_dispatch_and_registration(self):
         self.apply(self.custom)
         (self.custom / "ownership.json").unlink()
