@@ -187,6 +187,28 @@ class StatuslineCliTests(unittest.TestCase):
             env=env,
         )
 
+    def test_json_settings_round_trip_exact_bytes(self):
+        hooks = b'"hooks":{"SessionStart": [ ]}'
+        for prefix, newline in ((b"", b""), (b"\xef\xbb\xbf", b"\r\n")):
+            for widget in (False, True):
+                with self.subTest(prefix=prefix, widget=widget), tempfile.TemporaryDirectory() as tmp:
+                    env = self.make_env(Path(tmp))
+                    claude = Path(env["STATUSLINE_CLAUDE_SETTINGS"])
+                    target = claude
+                    member = hooks
+                    if widget:
+                        claude.write_bytes(b'{"statusLine":{"command":"ccstatusline","type":"command"}}')
+                        target = Path(env["STATUSLINE_CCSTATUSLINE_CONFIG"])
+                        member = b'"lines":[[{"type":"text","id":"keep"}]],"theme": "plain"'
+                    original = prefix + b"{" + newline + member + newline + b"}" + newline
+                    target.write_bytes(original)
+                    for command in ("apply", "restore"):
+                        result = self.run_ctl(command, env)
+                        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                        if command == "apply":
+                            self.assertNotEqual(target.read_bytes(), original)
+                    self.assertEqual(target.read_bytes(), original)
+
     def test_apply_and_restore_refuse_a_different_profile(self):
         for variable in ("STATUSLINE_CODEX_CONFIG", "STATUSLINE_CLAUDE_SETTINGS"):
             with self.subTest(variable=variable), tempfile.TemporaryDirectory() as tmp:
