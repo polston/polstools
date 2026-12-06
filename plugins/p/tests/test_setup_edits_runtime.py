@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from home_env import home_vars
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_setup
 
@@ -21,6 +23,10 @@ import setup_state
 
 
 class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, home_vars(home), RETRO_HOME=str(Path(home) / "retro")))
+
     def test_widget_target_change_conflicts_without_editing_either_file(self):
         from test_setup_registry_ownership import RegistryOwnershipTests
 

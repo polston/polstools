@@ -12,6 +12,8 @@ import unittest
 from unittest.mock import Mock, patch
 import venv
 
+from home_env import home_vars
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import external_state
 import setup_bundle as bundle
@@ -19,6 +21,10 @@ import setup_cli
 
 
 class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, home_vars(home), RETRO_HOME=str(Path(home) / "retro")))
+
     def test_reconcile_repairs_owned_launcher_modes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -140,8 +146,7 @@ class RecoveryTests(unittest.TestCase):
             root = base / "setup"
             common = ["--setup-root", str(root), "--store", str(base / "store")]
             identity = {"id": "p@polstools", "version": "1", "root": str(setup_cli.PLUGIN)}
-            with patch.dict(os.environ, HOME=temp, USERPROFILE=temp, LOCALAPPDATA=str(base / "local"),
-                            XDG_STATE_HOME=str(base / "state"), CLAUDE_CONFIG_DIR=str(base / "claude"),
+            with patch.dict(os.environ, home_vars(temp), CLAUDE_CONFIG_DIR=str(base / "claude"),
                             CODEX_HOME=str(base / "codex")), patch.object(
                     setup_cli, "enabled_install", return_value=identity), patch.object(
                     setup_cli, "recorded_install", return_value=identity):
@@ -226,7 +231,7 @@ class RecoveryTests(unittest.TestCase):
             venv.EnvBuilder(symlinks=False).create(root)
             python = root / ("Scripts/python.exe" if os.name == "nt" else "bin/python3")
             git = shutil.which("git")
-            with patch.dict(os.environ, HOME=temp, USERPROFILE=temp, APPDATA=str(data),
+            with patch.dict(os.environ, home_vars(temp), APPDATA=str(data),
                             POLSTOOLS_PYTHON=str(python), PATH=""), patch.object(sys, "executable", ""):
                 self.assertEqual(bundle.pin_python(), python)
                 subprocess.run([git, "init", "-q", str(root)], check=True)
@@ -240,7 +245,7 @@ class RecoveryTests(unittest.TestCase):
             root, repo = base / "setup", base / "checkout"
             config = base / "claude"
             identity = {"id": "p@polstools", "version": "1", "root": str(setup_cli.PLUGIN)}
-            with patch.dict(os.environ, LOCALAPPDATA=str(base / "local"), XDG_STATE_HOME=str(base / "state"),
+            with patch.dict(os.environ, home_vars(base),
                             CLAUDE_CONFIG_DIR=str(config)), patch.object(
                     setup_cli, "enabled_install", return_value=identity):
                 self.assertEqual(0, setup_cli.main(["apply", "--hook", "--setup-root", str(root),

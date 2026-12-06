@@ -29,8 +29,7 @@ class RegistryOwnershipTests(unittest.TestCase):
         self.custom = self.base / "custom"
         self.settings = self.profile / "settings.json"
         env = patch.dict(os.environ, {
-            **home_vars(self.base), "LOCALAPPDATA": str(self.base / "local"),
-            "RETRO_HOME": str(self.base / "retro"), "XDG_STATE_HOME": str(self.base / "state"),
+            **home_vars(self.base), "RETRO_HOME": str(self.base / "retro"),
             "CLAUDE_CONFIG_DIR": str(self.profile), "CODEX_HOME": str(self.base / "codex"),
             "STATUSLINE_CLAUDE_SETTINGS": str(self.settings),
             "STATUSLINE_CCSTATUSLINE_CONFIG": str(self.base / "widgets.json"),
@@ -227,6 +226,48 @@ class RegistryOwnershipTests(unittest.TestCase):
         self.assertIn(b"missing ownership.json", result.stderr)
         self.assertEqual(before, (dispatch.read_bytes(), self.settings.read_bytes()))
         self.assertFalse((self.default / "ownership.json").exists())
+
+    def test_reconcile_leaves_sibling_teardown_pending(self):
+        self.apply(self.custom)
+        codex = self.base / "codex"
+        codex.mkdir()
+        identity = {"root": str(self.plugin), "version": "2"}
+        with patch.object(setup_cli, "enabled_install", return_value=identity):
+            self.assertEqual(0, setup_cli.main(["apply", "--hook", "--harness", "codex",
+                                               "--setup-root", str(self.custom)]))
+        raw, journal = setup_state.load(self.custom)
+        records = journal["installations"]
+        codex_key = next(key for key in records if records[key]["harness"] == "codex")
+        for record in records.values():
+            record["teardown_requested"] = True
+        raw = setup_state.save(self.custom, raw, journal)
+        hook = codex / "hooks.json"
+        before = hook.read_bytes()
+        args = ["reconcile", "--setup-root", str(self.custom), "--harness", "claude"]
+        scope = [{"harness": "codex", "config_root": str(codex), **identity}]
+        with self.assertRaisesRegex(ValueError, "selected harness profile"):
+            setup_cli.main([*args, "--scope", json.dumps(scope)])
+        self.assertEqual(raw, setup_state.load(self.custom)[0])
+        self.assertEqual(0, setup_cli.main(args))
+        self.assertEqual({codex_key: records[codex_key]}, setup_state.load(self.custom)[1]["installations"])
+        self.assertEqual(before, hook.read_bytes())
+
+    def test_identical_legacy_rollbacks_at_distinct_paths_import_independently(self):
+        self.rollback(schema=1)
+        first = setup_cli.statusline().paths()["rollback"]
+        sibling = self.sibling()
+        sibling["STATUSLINE_STATE_DIR"] = str(self.base / "second-status")
+        args = ["reconcile", "--harness", "claude", "--legacy-target"]
+        self.assertEqual(0, setup_cli.main([*args, f"claude={self.settings}"]))
+        other_settings = sibling["STATUSLINE_CLAUDE_SETTINGS"]
+        with patch.dict(os.environ, sibling):
+            second = setup_cli.statusline().paths()["rollback"]
+            second.parent.mkdir()
+            second.write_bytes(first.read_bytes())
+            self.assertEqual(0, setup_cli.main([*args, f"claude={other_settings}"]))
+        receipts = json.loads(setup_cli.registry_path().with_name("legacy-imports.json").read_bytes())
+        self.assertEqual({str(self.settings), other_settings},
+                         {receipt["claude"]["target"] for receipt in receipts.values()})
 
     def test_teardown_selects_only_matching_harness_profile(self):
         self.apply(self.custom)

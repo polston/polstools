@@ -198,6 +198,7 @@ class CoreTestCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
+        self.enterContext(patched_env(home_vars(self.tmp)))
         self.update = load_update()
         self.update.setup_root = lambda: self.tmp / "setup"
         self.source = FixtureSource(self.tmp)
@@ -472,6 +473,21 @@ class FinishAndDoctorTests(CoreTestCase):
         adapter = self.adapter("a", "Alpha", **kwargs)
         adapter.listings = [[adapter.make_copy("1.0.0")], "after"]
         return adapter
+
+    def test_scoped_child_failure_reports_setup_directory_and_diagnostics(self):
+        self.passing()
+        (Path(self.source.plugin_dir) / "bin/p-setup").touch()
+        ordinary = self.update.RUN
+        def fail_setup(argv, **kwargs):
+            if "reconcile" in argv:
+                return subprocess.CompletedProcess(argv, 1, "unresolved target", "owned entry changed")
+            return ordinary(argv, **kwargs)
+        self.update.RUN = fail_setup
+        code, out, _ = self.main()
+        self.assertEqual(1, code)
+        self.assertIn(str(self.update.setup_root()), out)
+        self.assertIn("owned entry changed", out)
+        self.assertIn("unresolved target", out)
 
     def test_scoped_child_timeout_leaves_all_snapshots_and_runs_doctor(self):
         self.passing()

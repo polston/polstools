@@ -374,8 +374,11 @@ def validate_scope(scope):
         raise ValueError("invalid verified update scope")
 
 
-def reconcile(root, scope, legacy_targets=()):
+def reconcile(root, scope, legacy_targets=(), profile=None):
     validate_scope(scope)
+    verified_update = scope is not None
+    if profile is not None and scope is None:
+        scope = [profile]
     if scope == []:
         return 0
     profiles = None if scope is None else {(entry["harness"], Path(entry["config_root"])) for entry in scope}
@@ -419,7 +422,7 @@ def reconcile(root, scope, legacy_targets=()):
                     raw, journal = load_for_mutation(root)
                     continue
                 identity = enabled_install(record["harness"], config)
-                if scope is not None and not any(
+                if verified_update and not any(
                     entry["root"] == identity["root"] and entry["version"] == identity["version"]
                     for entry in eligible
                 ):
@@ -429,7 +432,7 @@ def reconcile(root, scope, legacy_targets=()):
                 for name in list(record["items"]):
                     raw = setup_journal.settle(root, raw, journal, record, name)
                 raw = setup_journal.finish_selection(root, raw, journal, record)
-                pointer = PLUGIN if scope is not None else Path(identity["root"])
+                pointer = PLUGIN if verified_update else Path(identity["root"])
                 signature = handler_digest(pointer)
                 if handler_digest(Path(identity["root"])) != signature:
                     raise ValueError("verified installation and pointer disagree")
@@ -488,6 +491,12 @@ def main(argv=None):
             else:
                 raise ValueError("unknown setup selection")
         return main(options)
+    if args.operation == "reconcile" and args.harness and args.scope is not None:
+        config = config_root(args.harness)
+        args.scope = [entry for entry in args.scope if entry["harness"] == args.harness
+                      and Path(entry["config_root"]) == config]
+        if not args.scope:
+            raise ValueError("--scope does not include the selected harness profile")
     config, store = validate_destinations(args, root)
     if args.operation == "check":
         _, journal = load(root)
@@ -547,7 +556,10 @@ def teardown_key(root, harness, config, key):
 
 def mutate(args, root):
     if args.operation == "reconcile":
-        return reconcile(root, args.scope, args.legacy_target)
+        profile = None
+        if args.harness:
+            profile = {"harness": args.harness, "config_root": str(config_root(args.harness))}
+        return reconcile(root, args.scope, args.legacy_target, profile)
     if not root.exists():
         return 0
     with setup_lock(root):

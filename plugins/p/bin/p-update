@@ -229,14 +229,15 @@ def scoped_reconcile(source, passed):
             completed = RUN([sys.executable, "-I", "-S", "-B", str(script), "reconcile",
                              "--setup-root", str(directory), "--scope", json.dumps(scope)],
                             text=True, encoding="utf-8", capture_output=True, check=False, timeout=120)
-            failed |= bool(completed.returncode)
+            if completed.returncode:
+                messages = " ".join((completed.stderr or "", completed.stdout or "")).split()
+                detail = " ".join(messages) or f"exit {completed.returncode}"
+                print(f"FAIL scoped setup reconciliation at {directory}: {detail}")
+                failed = True
     except (OSError, subprocess.SubprocessError, ValueError):
         print("FAIL scoped setup reconciliation could not run")
         return True
-    if failed:
-        print("FAIL scoped setup reconciliation flagged unresolved configuration")
-        return True
-    return False
+    return failed
 
 
 def locked_prune(root, source, held, observed):
