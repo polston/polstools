@@ -93,7 +93,8 @@ class DiscoveryTests(unittest.TestCase):
         marker = self.base / "calls"
         env = dict(os.environ, POLSTOOLS_PYTHON=str(candidate), POLSTOOLS_STATE_DIR="",
                    HOME=str(self.base), USERPROFILE=str(self.base), CLAUDE_CONFIG_DIR="", CODEX_HOME="",
-                   LOCALAPPDATA=str(self.base), XDG_STATE_HOME=str(self.base), MARKER=marker.as_posix())
+                   LOCALAPPDATA=str(self.base), XDG_STATE_HOME=str(self.base), STATUSLINE_STATE_DIR="",
+                   MARKER=marker.as_posix())
 
         def run(options, **overrides):
             return self.launcher(options, dict(env, **overrides))
@@ -131,7 +132,19 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertFalse(target.parent.exists())
         bad = str(self.unsafe)
         external = str(self.base / "store")
+        (self.base / ".retro").mkdir()
+        (self.base / ".retro/metrics.jsonl").touch()
+        workflow = self.base / ".local/share/retro/workflow"
+        workflow.parent.mkdir(parents=True)
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", workflow, self.repo],
+                           capture_output=True, check=True)
+        else:
+            workflow.symlink_to(self.repo, target_is_directory=True)
         for options, overrides in (
+            (["apply"], {"RETRO_HOME": "", "STATUSLINE_STATE_DIR": external}),
+            (["apply"], {"STATUSLINE_STATE_DIR": bad, "RETRO_HOME": external}),
+            (["reconcile"], {"STATUSLINE_STATE_DIR": bad, "RETRO_HOME": external}),
             (["check"], {"XDG_STATE_HOME": bad, "LOCALAPPDATA": bad}),
             (["apply", "--setup-root", external, "--store", external],
              {"XDG_STATE_HOME": bad, "LOCALAPPDATA": bad}),
