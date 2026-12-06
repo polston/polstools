@@ -68,6 +68,8 @@ def prepare(root, raw, journal, record, surfaces):
     for name, kind, target, desired in surfaces:
         target = external_path(target)
         if name in record["items"]:
+            if target != canonical_target(record["items"][name]):
+                raise ValueError(f"{name} is owned in a different target file; tear it down first")
             raw = settle(root, raw, journal, record, name)
             continue
         before = virtual[target] if target in virtual else read_bytes(target)

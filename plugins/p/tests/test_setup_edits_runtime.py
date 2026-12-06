@@ -21,6 +21,34 @@ import setup_state
 
 
 class SettingsTests(unittest.TestCase):
+    def test_widget_target_change_conflicts_without_editing_either_file(self):
+        from test_setup_registry_ownership import RegistryOwnershipTests
+
+        fixture = RegistryOwnershipTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        first = fixture.base / "first.json"
+        second = fixture.base / "second.json"
+        empty = b'{"lines":[[]]}'
+        first.write_bytes(empty)
+        second.write_bytes(empty)
+        settings = json.loads(fixture.settings.read_bytes())
+
+        def select(path):
+            settings["statusLine"] = {"type": "command",
+                                      "command": f'ccstatusline --config "{path.as_posix()}"'}
+            fixture.settings.write_text(json.dumps(settings))
+
+        select(first)
+        fixture.apply(fixture.custom, "--statusline")
+        applied = first.read_bytes()
+        self.assertNotEqual(empty, applied)
+        select(second)
+        with self.assertRaisesRegex(ValueError, "cc-widget.*different target file"):
+            fixture.apply(fixture.custom, "--statusline")
+        self.assertEqual(applied, first.read_bytes())
+        self.assertEqual(empty, second.read_bytes())
+
     def test_crlf_hook_round_trip_after_unrelated_edit(self):
         hook = {"hooks": [{"command": "fixture --installation-key selected"}]}
         for group in (b'', b'    "hooks": {},\r\n',
