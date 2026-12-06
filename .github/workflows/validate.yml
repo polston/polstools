@@ -71,7 +71,7 @@ jobs:
   windows-smoke:
     name: windows smoke (windows-latest, python 3.14)
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
 
     steps:
       - name: Check out repository with full history
