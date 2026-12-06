@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
-from external_state import UnsafePath, external_path, fixed_host_config, windows_git
+from external_state import UnsafePath, external_path, fixed_host_config, fixed_host_root_dir, windows_git
 from p_harness import source
 import workflow_badge
 
@@ -79,6 +79,11 @@ class ExternalStateTests(unittest.TestCase):
                         "LOCALAPPDATA": str(missing), "XDG_STATE_HOME": str(missing),
                     }):
                         before = set(parent.rglob("*"))
+                        if candidate in (checkout, linked, separate):
+                            self.assertEqual(candidate.resolve(), fixed_host_root_dir(candidate))
+                        else:
+                            with self.assertRaises(UnsafePath):
+                                fixed_host_root_dir(candidate)
                         with self.assertRaises(UnsafePath):
                             external_path(missing)
                         with self.assertRaises(UnsafePath):

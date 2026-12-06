@@ -16,6 +16,7 @@ import test_setup
 from test_update import load_update
 import setup_cli
 import setup_state
+import setup_inventory
 from p_harness.adapters.claude import ClaudeAdapter
 
 
@@ -48,6 +49,41 @@ class RegistryOwnershipTests(unittest.TestCase):
 
     def apply(self, root, feature="--hook"):
         self.assertEqual(0, setup_cli.main(["apply", feature, "--setup-root", str(root)]))
+
+    def test_standalone_codex_status_teardown_preserves_tracked_hooks(self):
+        profile = Path(os.environ["CODEX_HOME"])
+        subprocess.run(["git", "init", "-q", profile], check=True)
+        rules = profile / ".gitignore"
+        rules.write_text("/*\n")
+        config = profile / "config.toml"
+        original = b'[tui]\nstatus_line = ["model"]\n'
+        config.write_bytes(original)
+        (self.plugin / ".codex-plugin/plugin.json").write_bytes((self.plugin / "plugin.json").read_bytes())
+        with patch.object(setup_inventory, "codex_inventory_reader", return_value=sys.executable), patch.object(
+            setup_inventory, "codex_install", return_value=(self.plugin, "2")
+        ):
+            self.assertEqual(0, setup_cli.main(["apply", "--harness", "codex", "--statusline",
+                                                "--setup-root", str(self.custom)]))
+            record, = setup_state.load(self.custom)[1]["installations"].values()
+            self.assertEqual({"codex-status"}, set(record["items"]))
+            self.assertNotEqual(original, config.read_bytes())
+            hooks = profile / "hooks.json"
+            hook_bytes = b'{"hooks": {}}\n'
+            hooks.write_bytes(hook_bytes)
+            subprocess.run(["git", "-C", profile, "add", "-f", "hooks.json"], check=True)
+            subprocess.run(["git", "-C", profile, "-c", "user.name=fixture", "-c", "user.email=fixture",
+                            "commit", "-qm", "fixture"], check=True)
+            self.assertEqual(record["identity"], setup_inventory.recorded_install(record))
+            self.assertIsNone(setup_inventory.recorded_install(dict(record, config_root=str(profile / ".git"))))
+            rules.write_text("/hooks.json\n")
+            self.assertIsNone(setup_inventory.recorded_install(record))
+            rules.write_text("/*\n")
+        result = self.standalone_teardown()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(original, config.read_bytes())
+        self.assertEqual(hook_bytes, hooks.read_bytes())
+        subprocess.run(["git", "-C", profile, "diff", "--exit-code", "HEAD", "--", "hooks.json"], check=True)
+        self.assertEqual({}, setup_state.load(self.custom)[1]["installations"])
 
     def test_reapply_checks_recorded_store_before_locks_or_probe(self):
         store = self.base / "store"
