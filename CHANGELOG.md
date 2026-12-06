@@ -4,6 +4,14 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.41.1] (2026-12-06)
+
+### Bug Fixes
+
+- **setup**: limit teardown checks to owned settings
+- **setup**: protect host settings across nested worktrees
+- **setup**: allow ignored host settings in config repositories
+
 ## [1.41.0] (2026-12-06)
 
 ### Features
