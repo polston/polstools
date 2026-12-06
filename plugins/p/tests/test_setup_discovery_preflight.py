@@ -53,11 +53,11 @@ class DiscoveryTests(unittest.TestCase):
             self.assertFalse(registry.exists())
             self.assertFalse(self.setup.exists())
 
-    def launcher(self, options, env, cwd=None, trace=False):
+    def launcher(self, options, env, cwd=None, trace=False, launcher=None):
         shell = shutil.which("sh")
         if not shell and os.name == "nt":
             shell = str(Path(shutil.which("git")).parents[1] / "bin/sh.exe")
-        return subprocess.run([shell, *(["-x"] if trace else []), str(PLUGIN / "bin/python-launcher"), "-B",
+        return subprocess.run([shell, *(["-x"] if trace else []), str(launcher or PLUGIN / "bin/python-launcher"), "-B",
                                (PLUGIN / "bin/p-setup").as_posix(), *options],
                               cwd=cwd, env=env, capture_output=True, timeout=30)
 
@@ -82,6 +82,33 @@ class DiscoveryTests(unittest.TestCase):
         for options in (["apply", "--hook", "--store", str(self.base / "store")], ["reconcile"]):
             result = self.launcher(options, env)
             self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_widget_preflight_without_perl(self):
+        # Utilities are resolved from fixed system directories. Mask Perl at
+        # that lookup boundary so this also exercises hosts that ship it.
+        script = (PLUGIN / "bin/python-launcher").read_text()
+        launcher = self.base / "launcher"
+        launcher.write_bytes(script.replace("system_utility() {", "system_utility() {\n"
+                                            '  [ "$1" != perl ] || return 1').encode())
+        candidate = self.base / "python"
+        candidate.write_bytes(b'#!/bin/sh\necho called >> "$MARKER"\nexit 1\n')
+        candidate.chmod(0o700)
+        marker = self.base / "calls"
+        from home_env import home_vars
+        env = dict(os.environ, **home_vars(self.base))
+        env.update(POLSTOOLS_PYTHON=str(candidate), MARKER=marker.as_posix(),
+                   RETRO_HOME=str(self.base / "retro"), CLAUDE_CONFIG_DIR=str(self.base))
+        for parent in (self.repo, self.base):
+            for quote in ("'", '"'):
+                widget = parent / "widget \u2603 settings.json"
+                settings = {"statusLine": {"command": f"ccstatusline --config {quote}{widget}{quote}"}}
+                (self.base / "settings.json").write_text(json.dumps(settings))
+                result = self.launcher(["apply", "--harness", "claude", "--statusline"],
+                                       env, launcher=launcher)
+                self.assertEqual(parent == self.base, marker.exists(), result.stderr)
+                if parent == self.repo:
+                    self.assertEqual(2, result.returncode)
+                marker.unlink(missing_ok=True)
 
     def test_archive_local_python_never_runs_during_setup(self):
         archive = self.base / "archive"

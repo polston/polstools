@@ -198,26 +198,93 @@ setup_destinations() (
        [ -f "$config/settings.json" ]; then
       system_utility grep || return 1
       if "$utility" -q ccstatusline "$config/settings.json"; then
-        system_utility perl || return 1
-        widget=$(WINDOWS_PATHS="$system_cygpath" "$utility" -T -MJSON::PP -MText::ParseWords -0777 -ne '
-          $line = decode_json($_)->{statusLine};
-          exit unless ref($line) eq "HASH";
-          $cmd = $line->{command} // "";
-          exit unless $cmd =~ /ccstatusline/;
-          @args = $ENV{WINDOWS_PATHS}
-              ? ($cmd =~ /(?:"[^"]*"|[^"\s]+)+/g) : shellwords($cmd);
-          for ($i = 0; $i < @args; ++$i) {
-              $arg = $args[$i];
-              if ($arg eq "--config") { $arg = $args[++$i] // ""; }
-              elsif ($arg =~ /^--config=/) { print "equals:"; $arg = substr($arg, 9); }
-              else { next; }
-              $arg =~ s/^"(.*)"$/$1/;
-              die "invalid widget path" unless length $arg;
-              binmode STDOUT, ":encoding(UTF-8)";
-              print $arg;
-              exit;
+        system_utility awk || return 1
+        widget=$(LC_ALL=C "$utility" -v windows="$system_cygpath" '
+          # Read JSON string tokens whole so braces and keys inside strings
+          # cannot select a command from a different settings object.
+          function hex4(raw,    i,v,d) {
+            for (i=1; i<=4; i++) {
+              d=index("0123456789abcdef",tolower(substr(raw,i,1)))-1
+              if (d<0) exit 1
+              v=v*16+d
+            }
+            return v
           }
-          print "DEFAULT";
+          function utf8(v) {
+            if (v<32) exit 1
+            if (v<128) return sprintf("%c",v)
+            if (v<2048) return sprintf("%c%c",192+int(v/64),128+v%64)
+            if (v<65536) return sprintf("%c%c%c",224+int(v/4096),128+int(v/64)%64,128+v%64)
+            return sprintf("%c%c%c%c",240+int(v/262144),128+int(v/4096)%64,128+int(v/64)%64,128+v%64)
+          }
+          function decode(raw,    i,c,out,v,low) {
+            for (i=2; i<length(raw); i++) {
+              c=substr(raw,i,1)
+              if (c=="\\") {
+                c=substr(raw,++i,1)
+                if (c=="u") {
+                  v=hex4(substr(raw,i+1,4)); i+=4
+                  if (v>=55296 && v<=56319) {
+                    if (substr(raw,i+1,2)!="\\u") exit 1
+                    low=hex4(substr(raw,i+3,4)); i+=6
+                    if (low<56320 || low>57343) exit 1
+                    v=65536+(v-55296)*1024+low-56320
+                  } else if (v>=56320 && v<=57343) exit 1
+                  out=out utf8(v); continue
+                }
+                if (c=="t") { out=out "\t"; continue }
+                if (c!="\\" && c!="\"" && c!="/") exit 1
+              }
+              out=out c
+            }
+            return out
+          }
+          function config(cmd,    i,c,q,word,started,n,args,j,nextchar) {
+            for (i=1; i<=length(cmd); i++) {
+              c=substr(cmd,i,1)
+              if (!q && c ~ /[[:space:]]/) {
+                if (started) args[++n]=word
+                word=""; started=0; continue
+              }
+              started=1
+              if (c==q) { q=""; continue }
+              if (!q && (c=="\"" || c==sprintf("%c",39))) { q=c; continue }
+              if (!windows && c=="\\" && q!=sprintf("%c",39)) {
+                nextchar=substr(cmd,i+1,1)
+                if (!q || nextchar=="\\" || nextchar=="\"") {
+                  if (++i>length(cmd)) exit 1
+                  c=nextchar
+                }
+              }
+              word=word c
+            }
+            if (q) exit 1
+            if (started) args[++n]=word
+            for (j=1; j<=n; j++) {
+              if (args[j]=="--config") {
+                if (!length(args[j+1])) exit 1
+                return args[j+1]
+              }
+              if (args[j] ~ /^--config=/) return "equals:" substr(args[j],10)
+            }
+            return "DEFAULT"
+          }
+          { input=input $0 "\n" }
+          END {
+            while (match(input, /"([^"\\]|\\.)*"|[][{}]/)) {
+              tok=substr(input,RSTART,RLENGTH)
+              input=substr(input,RSTART+RLENGTH)
+              if (tok=="{" || tok=="[") { depth++; continue }
+              if (tok=="}" || tok=="]") { if (--depth<2) active=0; continue }
+              if (depth==1 && tok=="\"statusLine\"" && input ~ /^[[:space:]]*:[[:space:]]*\{/) active=1
+              if (active && depth==2 && tok=="\"command\"" && sub(/^[[:space:]]*:[[:space:]]*/, "", input)) {
+                if (!match(input,/^"([^"\\]|\\.)*"/)) exit 1
+                cmd=decode(substr(input,1,RLENGTH))
+                input=substr(input,RLENGTH+1)
+              }
+            }
+            if (cmd ~ /ccstatusline/) print config(cmd)
+          }
         ' "$config/settings.json") || return 1
         # The renderer currently uses its default for the equals spelling.
         case $widget in
