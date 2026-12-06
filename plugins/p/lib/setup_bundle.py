@@ -63,7 +63,7 @@ def pin_python():
         try:
             if not Path(candidate).is_file():
                 continue
-            pin = fixed_external(candidate) if os.name == "nt" else external_path(candidate)
+            pin = external_path(candidate)
             if (require_installation or pin.is_relative_to(cwd)) and not any(
                     pin.is_relative_to(root) for root in roots):
                 continue
@@ -113,8 +113,9 @@ def asset_names(include_hook):
 
 
 def valid_asset_name(name):
+    reserved = os.path.isreserved(name) if hasattr(os.path, "isreserved") else Path(name).is_reserved()
     return (re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", name)
-            and not Path(name).is_reserved() and not name.endswith(".")
+            and not reserved and not name.endswith(".")
             and name.lower() != "setup-assets.json")
 
 
