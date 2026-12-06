@@ -177,25 +177,31 @@ def atomic_write(path, data, follow=False):
         raise
 
 
+_UNREAD = object()
+
+
 def atomic_write_many(changes):
-    """Changes are (path, data) or (path, data, follow_link).
+    """Changes are (path, data) or (path, data, follow_link, expected_bytes).
 
     Stage all writes, then restore every committed target after any failure."""
     prepared = []
     seen = set()
     # Refuse every bad link before anything is staged or any directory is made.
     resolved = [
-        (external_path(_resolved(change[0], len(change) > 2 and change[2])), change[1])
+        (external_path(_resolved(change[0], len(change) > 2 and change[2])), change[1],
+         change[3] if len(change) > 3 else _UNREAD)
         for change in changes
     ]
     try:
-        for path, data in resolved:
+        for path, data, expected in resolved:
             if path in seen:
                 raise ValueError("transaction contains a duplicate target")
             seen.add(path)
             payload = data.encode("utf-8") if isinstance(data, str) else data
-            existed = path.exists()
-            original = path.read_bytes() if existed else None
+            original = read_bytes(path)
+            existed = original is not None
+            if expected is not _UNREAD and original != expected:
+                raise OSError('configuration changed while preparing statusline writes')
             if original == payload:
                 continue
             item = {
@@ -211,14 +217,17 @@ def atomic_write_many(changes):
             if existed:
                 item["rollback"] = _stage_write(path, original)
 
+        def verify(item):
+            if read_bytes(item["path"]) != item["original"]:
+                raise OSError("configuration changed while preparing statusline writes")
+
+        for item in prepared:
+            verify(item)
         committed = []
         try:
             for item in prepared:
                 path = item["path"]
-                current_exists = path.exists()
-                current = path.read_bytes() if current_exists else None
-                if current_exists != item["existed"] or current != item["original"]:
-                    raise OSError("configuration changed while statusline apply was running")
+                verify(item)
                 os.replace(item["new"], fixed_external(path))
                 item["new"] = None
                 committed.append(item)
@@ -250,11 +259,12 @@ def atomic_write_many(changes):
                         pass
 
 
-def load_claude(path):
-    if not path.exists():
+def load_claude(path, raw=_UNREAD):
+    if raw is _UNREAD:
+        raw = read_bytes(path)
+    if raw is None:
         return {}
-    with path.open(encoding="utf-8-sig") as handle:
-        value = json.load(handle)
+    value = json.loads(text_of(raw))
     if not isinstance(value, dict):
         raise ValueError("Claude settings must contain a JSON object")
     return value
@@ -351,11 +361,13 @@ def ccstatusline_config_path(current, target):
     return target["ccstatusline"].expanduser().resolve()
 
 
-def load_ccstatusline(path, raw=None):
-    if not path.is_file():
+def load_ccstatusline(path, raw=_UNREAD):
+    if raw is _UNREAD:
+        raw = read_bytes(path)
+    if raw is None:
         raise ValueError("ccstatusline settings are missing")
     try:
-        value = json_object(text_of(path.read_bytes() if raw is None else raw))
+        value = json_object(text_of(raw))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("ccstatusline settings are unreadable or malformed") from error
     if not isinstance(value, dict):
@@ -536,7 +548,7 @@ def profile_sync_changes(target, root):
                             for j, item in enumerate(line) if item is widget)
             updated = refresh_widget_command(raw, *location, desired["commandPath"])
             rollback["applied"]["cc_widget"] = desired
-            changes.extend([(cc_path, updated, True), (target["rollback"], render(rollback))])
+            changes.extend([(cc_path, updated, True, raw), (target["rollback"], render(rollback))])
     changes.extend(profile_bundle_changes(
         target, include_renderer=provider in {"bundled", "legacy"}
     ))
@@ -565,7 +577,8 @@ def check_rollback_targets(rollback, target, cc_path, legacy_targets):
 
 def apply_config(legacy_targets=None):
     target = paths()
-    claude = load_claude(target["claude"])
+    claude_bytes = read_bytes(target["claude"])
+    claude = load_claude(target["claude"], claude_bytes)
     codex_bytes = read_bytes(target["codex"])
     codex_text = text_of(codex_bytes)
     desired_c = desired_claude(target["renderer"])
@@ -637,11 +650,11 @@ def apply_config(legacy_targets=None):
     changes = [(target["rollback"], rollback_text)]
     changes.extend(profile_bundle_changes(target, include_renderer=manage_claude))
     if codex_text != codex_updated:
-        changes.append((target["codex"], encoded(codex_updated, codex_bytes), True))
+        changes.append((target["codex"], encoded(codex_updated, codex_bytes), True, codex_bytes))
     if manage_claude and current_claude != desired_c:
         claude["statusLine"] = desired_c
         changes.append(
-            (target["claude"], json.dumps(claude, indent=2, ensure_ascii=False) + "\n", True)
+            (target["claude"], json.dumps(claude, indent=2, ensure_ascii=False) + "\n", True, claude_bytes)
         )
     if provider == "ccstatusline" and cc_updated != cc_settings:
         content = render(cc_updated)
@@ -653,7 +666,7 @@ def apply_config(legacy_targets=None):
                 )
                 if json.loads(refreshed) == cc_updated:
                     content = refreshed
-        changes.append((cc_path, content, True))
+        changes.append((cc_path, content, True, cc_raw))
     atomic_write_many(changes)
     if manage_claude:
         print("applied: Claude statusLine and Codex tui.status_line aligned")
@@ -702,7 +715,8 @@ def check_config(unmanaged_ok=True):
                 repairable = True
         if provider == "ccstatusline":
             cc_path = ccstatusline_config_path(claude.get("statusLine"), target)
-            cc_settings = load_ccstatusline(cc_path)
+            cc_raw = read_bytes(cc_path)
+            cc_settings = load_ccstatusline(cc_path, cc_raw)
             cc_updated, _ = set_profile_widget(
                 cc_settings, desired_profile_widget(target)
             )
@@ -768,12 +782,14 @@ def restore_config(legacy_targets=None):
         if rollback is None:
             print("cannot restore: no rollback metadata", file=sys.stderr)
             return 2
-        claude = load_claude(target["claude"])
+        claude_bytes = read_bytes(target["claude"])
+        claude = load_claude(target["claude"], claude_bytes)
         codex_bytes = read_bytes(target["codex"])
         codex_text = text_of(codex_bytes)
         cc_path = (ccstatusline_config_path(claude.get("statusLine"), target)
                    if rollback.get("managed", {}).get("ccstatusline") else None)
         check_rollback_targets(rollback, target, cc_path, legacy_targets)
+        changes = []
         skipped = []
         manage_claude = rollback.get("managed", {}).get("claude", True)
         if manage_claude:
@@ -783,21 +799,22 @@ def restore_config(legacy_targets=None):
                     claude["statusLine"] = previous.get("value")
                 else:
                     claude.pop("statusLine", None)
-                atomic_write(
+                changes.append((
                     target["claude"],
                     json.dumps(claude, indent=2, ensure_ascii=False) + "\n",
-                    follow=True,
-                )
+                    True, claude_bytes,
+                ))
             else:
                 skipped.append("Claude setting changed after apply")
 
         if read_codex_status(codex_text) == tuple(rollback["applied"]["codex"]):
             restored = restore_codex_status(codex_text, rollback["previous"]["codex"])
-            atomic_write(target["codex"], encoded(restored, codex_bytes), follow=True)
+            changes.append((target["codex"], encoded(restored, codex_bytes), True, codex_bytes))
         else:
             skipped.append("Codex setting changed after apply")
         if rollback.get("managed", {}).get("ccstatusline"):
-            cc_settings = load_ccstatusline(cc_path)
+            cc_raw = read_bytes(cc_path)
+            cc_settings = load_ccstatusline(cc_path, cc_raw)
             restored_cc = restore_profile_widgets(
                 cc_settings,
                 rollback["applied"]["cc_widget"],
@@ -806,11 +823,12 @@ def restore_config(legacy_targets=None):
             if restored_cc is None:
                 skipped.append("ccstatusline profile widget changed after apply")
             else:
-                atomic_write(
+                changes.append((
                     cc_path,
                     (json.dumps(restored_cc, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
-                    follow=True,
-                )
+                    True, cc_raw,
+                ))
+        atomic_write_many(changes)
         if skipped:
             print("not restored: " + "; ".join(skipped))
             return 1

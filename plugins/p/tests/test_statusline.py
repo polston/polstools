@@ -35,6 +35,29 @@ class StatuslineUnitTests(unittest.TestCase):
     def setUpClass(cls):
         cls.ctl = load_ctl()
 
+    def test_apply_preserves_host_edit_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {**home_vars(Path(tmp)), "STATUSLINE_STATE_DIR": tmp}, clear=True
+        ):
+            target = self.ctl.paths()
+            settings = target["claude"]
+            settings.parent.mkdir(parents=True, exist_ok=True)
+            settings.write_bytes(b"{}")
+            concurrent = b'{"theme":"dark"}'
+            write_many = self.ctl.atomic_write_many
+
+            def host_save(changes):
+                settings.write_bytes(concurrent)
+                return write_many(changes)
+
+            with mock.patch.object(self.ctl, "atomic_write_many", side_effect=host_save):
+                with self.assertRaisesRegex(OSError, "configuration changed"):
+                    self.ctl.apply_config()
+            self.assertEqual(settings.read_bytes(), concurrent)
+            self.assertFalse(target["rollback"].exists())
+            self.assertFalse(target["renderer"].exists())
+            self.assertFalse(target["codex"].exists())
+
     @unittest.skipUnless(os.name == "nt", "requires Git for Windows")
     def test_powershell_profile_with_only_per_user_git(self):
         with tempfile.TemporaryDirectory() as tmp:
