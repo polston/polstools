@@ -248,16 +248,24 @@ def _publish_lock(name, path, marker):
         if error.errno not in unsupported and getattr(error, "winerror", None) not in {1, 50, 1175}:
             raise
 
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(_external(path), flags, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(marker)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except BaseException:
-        _external(path).unlink()
-        raise
+    # Publish the already flushed intent in one step. A pending sidecar
+    # cannot prove ownership if v1 creates the sentinel before we do.
+    destination = _external(path)
+    if os.name == "nt":
+        os.rename(name, destination)  # Windows refuses an existing destination.
+        return
+
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, os.fsencode(name), -100, os.fsencode(destination), 1)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(os.fsencode(name), os.fsencode(destination), 4)
+    else:
+        raise OSError(errno.ENOTSUP, "exclusive rename unavailable")
+    if result != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
 
 
 @contextlib.contextmanager

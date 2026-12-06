@@ -434,12 +434,33 @@ class UpdateFlowTests(CoreTestCase):
         from unittest.mock import patch
         self.source.lock = real_source.lock
         path = self.source.state / real_source.LOCK_NAME
+        open_file = os.open
+
+        def checked_open(name, flags, *args, **kwargs):
+            if Path(name) == path and flags & os.O_CREAT:
+                self.fail("fallback exposed an empty sentinel before writing its marker")
+            return open_file(name, flags, *args, **kwargs)
+
+        publish = real_source._publish_lock
+
+        def interrupted_publish(*args):
+            with patch.object(os, "open", side_effect=checked_open):
+                publish(*args)
+            raise SystemExit
+
         windows_error = OSError(errno.EINVAL, "unsupported")
         windows_error.winerror = 50
         for error in (OSError(errno.EOPNOTSUPP, "operation not supported"), windows_error):
             with self.subTest(error=error), patch.object(os, "link", side_effect=error):
                 with self.source.lock(self.source.state):
                     self.assertEqual(b"polstools source update lock v2\n", path.read_bytes())
+                # Leave the state an interrupted publisher would leave after
+                # the exclusive rename, then recover through the update command.
+                with self.assertRaises(SystemExit):
+                    with patch.object(real_source, "_publish_lock", side_effect=interrupted_publish):
+                        with self.source.lock(self.source.state):
+                            self.fail("entered interrupted publication")
+                self.assertEqual(b"polstools source update lock v2\n", path.read_bytes())
                 adapter = self.adapter("a", "Alpha")
                 adapter.listings = [[adapter.make_copy("1.0.0")], "after"]
                 code, _, err = self.main()
