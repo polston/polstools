@@ -226,6 +226,31 @@ def host_config_path(value):
     return _host_config_path(value, staging_probe=True)
 
 
+def reject_git_metadata(parents):
+    for parent in parents:
+        if (parent / "HEAD").is_file() and (
+            (parent / "objects").is_dir() or (parent / "commondir").is_file()
+        ):
+            raise UnsafePath("configuration must be outside Git metadata")
+
+
+def fixed_host_root_dir(value):
+    """Validate the recorded directory independently of the files it contains."""
+    path = Path(value)
+    try:
+        if not path.is_absolute() or ".." in path.parts:
+            raise UnsafePath("harness root must have a fixed absolute path")
+        target, directory = resolved_location(path)
+        fixed_spelling(path, target)
+        if target.exists() and not target.is_dir():
+            raise UnsafePath("harness root must be a directory")
+        reject_git_metadata((directory, *directory.parents))
+        validate_worktrees(directory, ())
+        return target
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        raise UnsafePath("harness root could not be verified") from error
+
+
 def _host_config_path(value, *, staging_probe):
     try:
         path = Path(value).absolute()
@@ -235,11 +260,7 @@ def _host_config_path(value, *, staging_probe):
         target, directory = resolved_location(path)
         if target.exists() and not target.is_file():
             raise UnsafePath("host configuration must be a regular file")
-        for parent in set((*path.parents, directory, *directory.parents)):
-            if (parent / "HEAD").is_file() and (
-                (parent / "objects").is_dir() or (parent / "commondir").is_file()
-            ):
-                raise UnsafePath("configuration must be outside Git metadata")
+        reject_git_metadata(set((*path.parents, directory, *directory.parents)))
         paths = (target, staging_path(target, "0000000000000000")) if staging_probe else (target,)
         validate_worktrees(directory, paths)
         return target

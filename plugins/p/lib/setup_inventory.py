@@ -245,10 +245,24 @@ def enabled_install(harness, root, reader=None):
     return identity
 
 
+def recorded_config_root(record):
+    from external_state import fixed_host_config, fixed_host_root_dir
+    from setup_journal import canonical_target
+    root = fixed_host_root_dir(record["config_root"])
+    if "items" in record:
+        for item in record["items"].values():
+            canonical_target(item)
+    else:
+        # The compact dispatch record represents only a SessionStart hook.
+        filename = "settings.json" if record["harness"] == "claude" else "hooks.json"
+        fixed_host_config(root / filename)
+    return root
+
+
 def recorded_install(record):
-    from external_state import UnsafePath, fixed_host_config_root
+    from external_state import UnsafePath
     try:
-        root = fixed_host_config_root(record["harness"], record["config_root"])
+        root = recorded_config_root(record)
     except UnsafePath:
         return None
     if not root.is_absolute() or root.resolve(strict=True) != root:
