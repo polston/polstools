@@ -1,6 +1,7 @@
 """Resolve external state destinations before staging or publishing writes."""
 
 import os
+import stat
 from pathlib import Path
 import subprocess
 from subprocess import run as run_git
@@ -13,9 +14,39 @@ class UnsafePath(ValueError):
 def fixed_external(path):
     """Recheck an already resolved destination immediately before a write."""
     target = Path(path)
-    if external_path(target) != target:
+    return fixed_spelling(target, external_path(target))
+
+
+def fixed_spelling(target, resolved):
+    """Accept a Windows short name only when expansion crosses no reparse point."""
+    if target == resolved:
+        return resolved
+    if os.name != "nt" or not target.is_absolute() or ".." in target.parts:
         raise UnsafePath("external destination moved")
-    return target
+
+    import ctypes
+    try:
+        prefix = existing_prefix(target)
+        for component in (prefix, *prefix.parents):
+            if component.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or component.is_symlink():
+                raise UnsafePath("external destination moved")
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetLongPathNameW(str(prefix), buffer, len(buffer))
+        if 0 < size < len(buffer):
+            expanded = Path(buffer.value) / target.relative_to(prefix)
+            if os.path.normcase(expanded) == os.path.normcase(resolved):
+                return resolved
+    except OSError as error:
+        raise UnsafePath("external destination moved") from error
+    raise UnsafePath("external destination moved")
+
+
+def windows_install_roots(roots):
+    for root in roots:
+        try:
+            yield fixed_spelling(root, root.resolve(strict=True))
+        except (OSError, RuntimeError, UnsafePath):
+            continue
 
 
 def temp_directory(env=None):
@@ -107,30 +138,31 @@ def system_utility(name):
     raise UnsafePath("trusted system utility unavailable: " + name)
 
 
+def existing_prefix(path):
+    for ancestor in (path, *path.parents):
+        try:
+            ancestor.lstat()
+            return ancestor
+        except FileNotFoundError:
+            continue
+    raise UnsafePath("state volume is unavailable")
+
+
 def external_path(value):
     """Require a provably external path, including missing leaves and aliases."""
     path = Path(value)
     try:
         # Resolve the existing prefix strictly so inaccessible and dangling
         # links cannot masquerade as a new external state directory.
-        missing = []
-        ancestor = path.absolute()
-        if any(part.lower() == ".git" for part in ancestor.parts):
+        absolute = path.absolute()
+        if any(part.lower() == ".git" for part in absolute.parts):
             raise UnsafePath("state must be outside Git metadata")
-        while True:
-            try:
-                ancestor.lstat()
-                break
-            except FileNotFoundError:
-                if ancestor == ancestor.parent:
-                    raise UnsafePath("state volume is unavailable")
-                missing.append(ancestor.name)
-                ancestor = ancestor.parent
+        ancestor = existing_prefix(absolute)
         existing = ancestor.resolve(strict=True)
-        target = existing.joinpath(*reversed(missing))
+        target = existing / absolute.relative_to(ancestor)
         if ".." in target.parts or ".git" in (p.lower() for p in target.parts):
             raise UnsafePath("state must be outside Git directories")
-        if not existing.is_dir() and missing:
+        if not existing.is_dir() and ancestor != absolute:
             raise UnsafePath("state parent must be a directory")
         directory = existing if existing.is_dir() else existing.parent
         outside_repository(directory)

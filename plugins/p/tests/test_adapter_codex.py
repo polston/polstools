@@ -121,7 +121,9 @@ class LocateTests(Base):
         saved = os.environ.pop("P_UPDATE_CODEX", None)
         try:
             with patched_env(values):
-                self.assertEqual(str(found), ADAPTER.locate(self.ctx()))
+                ctx = self.ctx()
+                ctx.env = values
+                self.assertEqual(str(found.resolve()), ADAPTER.locate(ctx))
         finally:
             if saved is not None:
                 os.environ["P_UPDATE_CODEX"] = saved

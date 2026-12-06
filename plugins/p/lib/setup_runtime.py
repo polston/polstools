@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 import sys
 
-from external_state import UnsafePath, external_path, fixed_external
+from external_state import UnsafePath, fixed_external, fixed_spelling
 from setup_inventory import bounded, document, recorded_install, strict_json
 
 
@@ -23,8 +23,7 @@ def dispatch(root, harness, key, payload):
     if recorded_install(record) != record["identity"]:
         raise ValueError("installation changed")
     pointer = Path(record["pointer"])
-    if not pointer.is_absolute() or pointer.resolve(strict=True) != pointer:
-        raise ValueError("pointer changed")
+    pointer = fixed_spelling(pointer, pointer.resolve(strict=True))
     handler = pointer / "lib" / "session_start.py"
     code = bounded(handler)
     installed = Path(record["identity"]["root"])
@@ -122,27 +121,24 @@ def teardown_owned(root, selection):
 
 def registered_roots():
     from setup_state import read_bytes
-    path = registry_path()
-    if external_path(path) != path:
-        raise ValueError("setup registry moved")
+    path = fixed_external(registry_path())
     raw = read_bytes(path)
     values = json.loads(raw) if raw is not None else []
     if not isinstance(values, list):
         raise ValueError("invalid setup registry")
     roots = set()
     for value in values:
-        if not isinstance(value, str) or not Path(value).is_absolute() or external_path(value) != Path(value):
+        if not isinstance(value, str) or not Path(value).is_absolute():
             raise ValueError("invalid registered setup directory")
-        roots.add(setup_directory(Path(value)))
+        roots.add(setup_directory(fixed_external(value)))
     return raw, roots
 
 
 def update_registry(root, include):
     from setup_state import replace
     raw, roots = registered_roots()
+    root = fixed_external(root)
     if include:
-        if external_path(root) != root:
-            raise ValueError("setup directory moved")
         roots.add(setup_directory(root))
     else:
         if root in roots and not (root / "ownership.json").exists():

@@ -50,7 +50,7 @@ class SnapshotRetentionTests(unittest.TestCase):
             remove = shutil.rmtree
 
             def locked(path, **kwargs):
-                if Path(path) == roots[0] / VERSION:
+                if Path(path).resolve() == (roots[0] / VERSION).resolve():
                     raise PermissionError("locked")
                 remove(path, **kwargs)
 
@@ -200,7 +200,7 @@ class CoreTestCase(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self.enterContext(patched_env(home_vars(self.tmp)))
         self.update = load_update()
-        self.update.setup_root = lambda: self.tmp / "setup"
+        self.update.setup_root = lambda: (self.tmp / "setup").resolve()
         self.source = FixtureSource(self.tmp)
         self.update.SOURCE = self.source
         self.runs = []
@@ -1061,6 +1061,53 @@ class IntegrationTests(unittest.TestCase):
         cache = self.codex_home / "plugins" / "cache" / "polstools" / "p"
         self.assertTrue((cache / "1.0.0").is_dir())
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows short names and junctions")
+    def test_update_with_short_profile_path(self):
+        import ctypes
+        import venv
+        from unittest.mock import patch
+        from external_state import UnsafePath, fixed_external
+        from setup_bundle import pin_python
+        from setup_inventory import codex_inventory_reader
+
+        profile = self.tmp.resolve() / "long profile directory"
+        profile.mkdir()
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(profile), buffer, len(buffer))
+        self.assertTrue(0 < size < len(buffer))
+        short = Path(buffer.value)
+        if short.name == profile.name:
+            self.skipTest("volume has no short alias for the test directory")
+
+        self.assertEqual(profile / "new/state", fixed_external(short / "new/state"))
+        runtime = short / "roaming/uv/python/test-runtime"
+        venv.EnvBuilder(symlinks=False).create(runtime)
+        python = runtime / "Scripts/python.exe"
+        reader = short / "local/Programs/tools/codex.exe"
+        reader.parent.mkdir(parents=True)
+        reader.write_bytes(b"MZ")
+        with patch.dict(os.environ, home_vars(short), POLSTOOLS_PYTHON=str(python),
+                        P_UPDATE_CODEX=str(reader)), contextlib.chdir(short):
+            with patch.object(sys, "executable", ""):
+                self.assertEqual(python.resolve(), pin_python())
+            self.assertEqual(str(reader.resolve()), codex_inventory_reader())
+
+        with patch.dict(os.environ, LOCALAPPDATA=str(short / "local"),
+                        P_UPDATE_STATE_DIR=str(short / "update")):
+            code, out, err = self.main()
+            self.assertEqual(0, code, out + err)
+            self.assertTrue((profile / "update/marketplace").is_dir())
+
+        for destination in (profile / "local", self.repo):
+            junction = short / "link"
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", junction, destination],
+                           check=True, capture_output=True)
+            try:
+                with self.assertRaises(UnsafePath):
+                    fixed_external(junction / "missing")
+            finally:
+                junction.rmdir()
+
     def test_the_updater_hands_every_adapter_the_obtained_copy_as_the_source(self):
         seen = []
         for adapter in self.update.DISCOVER():
@@ -1078,7 +1125,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(self.commit, source.commit)
             self.assertEqual(VERSION, source.version)
             self.assertTrue((Path(source.plugin_dir) / "plugin.json").is_file())
-            self.assertEqual(str(self.state / "marketplace"), str(source.marketplace_root))
+            self.assertEqual((self.state / "marketplace").resolve(), Path(source.marketplace_root))
 
 
 class JoinedProcessTests(unittest.TestCase):

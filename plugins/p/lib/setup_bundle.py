@@ -12,7 +12,7 @@ import subprocess
 import sys
 import zipfile
 
-from external_state import external_path, system_utility
+from external_state import external_path, fixed_external, system_utility, windows_install_roots
 from setup_state import dispatch_records, load, publish_dispatch, read_bytes, replace
 
 
@@ -50,7 +50,8 @@ def python_installations():
 
 def pin_python():
     cwd = Path.cwd().resolve()
-    roots = tuple(python_installations())
+    roots = python_installations()
+    roots = tuple(windows_install_roots(roots) if os.name == "nt" else roots)
     candidates = [(sys.executable, False), (os.environ.get("POLSTOOLS_PYTHON"), False)]
     names = ("python.exe", "python3.exe") if os.name == "nt" else ("python3", "python")
     for entry in os.get_exec_path():
@@ -62,7 +63,7 @@ def pin_python():
         try:
             if not Path(candidate).is_file():
                 continue
-            pin = external_path(candidate)
+            pin = fixed_external(candidate) if os.name == "nt" else external_path(candidate)
             if (require_installation or pin.is_relative_to(cwd)) and not any(
                     pin.is_relative_to(root) for root in roots):
                 continue
@@ -153,7 +154,7 @@ def verify_assets(root, include_hook=True):
     hook = root / ("session-start.ps1" if os.name == "nt" else "session-start.sh")
     verify_files(root, asset_names(include_hook or os.path.lexists(hook)))
     pin = Path((root / "python.pin").read_text(encoding="utf-8"))
-    if not pin.is_absolute() or external_path(pin) != pin or not pin.is_file():
+    if not pin.is_absolute() or not fixed_external(pin).is_file():
         raise ValueError("pinned interpreter is unavailable")
 
 
