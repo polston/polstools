@@ -1,8 +1,11 @@
 """Exercise setup consumers against the same external state directory."""
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from home_env import home_vars
 import shutil
+import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -37,6 +40,19 @@ class SetupConsumersTests(unittest.TestCase):
 
     def apply_hook(self):
         self.assertEqual(0, setup_cli.main(["apply", "--harness", "claude", "--hook"]))
+
+    def test_default_check_reports_git_local_codex_hooks(self):
+        checkout = self.base / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        hooks = checkout / "hooks.json"
+        hooks.write_text("{}")
+        output = io.StringIO()
+        with patch.dict(os.environ, CODEX_HOME=str(checkout)), redirect_stdout(output):
+            result = setup_cli.main(["check", "--setup-root", str(self.base / "empty")])
+        self.assertEqual(1, result)
+        self.assertIn("unsafe codex hook configuration", output.getvalue())
+        self.assertIn(str(hooks), output.getvalue())
+        self.assertNotIn(f"codex: {checkout} (SessionStart available)", output.getvalue())
 
     def test_interactive_hook_forwards_setup_root(self):
         root = self.base / "interactive"

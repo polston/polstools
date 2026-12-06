@@ -49,6 +49,41 @@ class RegistryOwnershipTests(unittest.TestCase):
     def apply(self, root, feature="--hook"):
         self.assertEqual(0, setup_cli.main(["apply", feature, "--setup-root", str(root)]))
 
+    def test_reapply_checks_recorded_store_before_locks_or_probe(self):
+        store = self.base / "store"
+        args = ["apply", "--hook", "--setup-root", str(self.custom)]
+        self.assertEqual(0, setup_cli.main([*args, "--store", str(store)]))
+        paths = [self.settings, self.custom / "ownership.json", self.custom / "setup.pyz"]
+        before = [path.read_bytes() for path in paths]
+        subprocess.run(["git", "init", "-q", str(store)], check=True)
+        with patch.object(setup_cli, "registry_lock") as lock, patch.object(
+            setup_cli.setup_bundle, "pin_python"
+        ) as probe, self.assertRaisesRegex(ValueError, "outside repositories"):
+            setup_cli.main(args)
+        lock.assert_not_called()
+        probe.assert_not_called()
+        self.assertEqual(before, [path.read_bytes() for path in paths])
+
+    def test_keyed_teardown_rejects_empty_root(self):
+        self.apply(self.custom)
+        key, = setup_state.load(self.custom)[1]["installations"]
+        registration = self.settings.read_bytes()
+        command = [sys.executable, "-B", setup_cli.PLUGIN / "bin/p-setup", "teardown"]
+        archive = self.default / "setup.pyz"
+        for standalone in (False, True):
+            if standalone:
+                self.default.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.custom / "setup.pyz", archive)
+                command = [sys.executable, "-I", "-S", "-B", archive, "teardown"]
+            with self.subTest(standalone=standalone):
+                result = subprocess.run([*command, "--installation-key", key],
+                                        cwd=self.base, capture_output=True)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn(("unknown installation key: " + key).encode(),
+                              result.stdout + result.stderr)
+                self.assertIn(key, setup_state.load(self.custom)[1]["installations"])
+                self.assertEqual(registration, self.settings.read_bytes())
+
     def sibling(self):
         sibling = self.base / "sibling"
         shutil.copytree(self.profile, sibling)
