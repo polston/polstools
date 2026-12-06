@@ -151,7 +151,9 @@ setup_destinations() (
     external_location "$location" || return 1
   done
   root=${root:-$registry/setup}
-  external_location "$root" || return 1
+  for location in "$root" "$root/setup.lock" "$root/ownership.json" "$root/dispatch.json"; do
+    external_location "$location" || return 1
+  done
   profile=${HOME:-}
   if [ -n "$system_cygpath" ]; then
     profile=$("$system_cygpath" -u "${USERPROFILE:-$("$system_cygpath" -F 40)}") || return 1
