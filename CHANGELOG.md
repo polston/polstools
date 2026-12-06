@@ -4,6 +4,21 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.41.0] (2026-12-06)
+
+### Features
+
+- **building-evals**: harden SZZ history mining and test verification
+- **building-evals**: add adaptive CS, FDR, diagnostics & calibration
+- **building-evals**: harden ICC, cluster inference, and release gates
+
+### Bug Fixes
+
+- **building-evals**: enforce release_gate across all sequential splits
+- **building-evals**: harden diff parsing, clean FP, and seq checks
+- **building-evals**: harden score-ab gates, mine-history, and report
+- **adequacy-review**: harden pathspecs, voting, and distillation
+
 ## [1.40.0] (2026-12-06)
 
 ### Features
