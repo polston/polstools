@@ -104,7 +104,7 @@ before its scores can justify changing a prompt, skill, or workflow:
      `4 Candidate` or `2 Core + 2 Lens`), rate-normalized guardrails, and a
      per-case/per-defect flip table.
    - Stream/early-stop checks: run
-     `<python> <skill-root>/scripts/eval_bench.py sequential-check --results <results.json> [--split all|heldout|dev --margin 0.0 --alpha 0.05 --betting mixture|agrapa|hedged_capital]`
+     `<python> <skill-root>/scripts/eval_bench.py sequential-check --results <results.json> [--split all|heldout|dev --margin 0.0 --alpha 0.05 --suite-role dev_diagnostic|release_gate --betting mixture|agrapa|hedged_capital]`
      after any batch of cases to decide `stop_supported`, `stop_regression`, or
      `continue` without inflating Type I error from peeking.
    - Generate a zero-dependency interactive HTML report with
