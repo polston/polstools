@@ -38,7 +38,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
 from codex_status import read_codex_status, restore_codex_status, set_codex_status
 from external_state import external_path, fixed_external
-from setup_edits import encoded, render, text_of
+from setup_edits import encoded, json_object, render, splice, text_of
 from setup_state import read_bytes
 from status_widget import restore_profile_widgets, set_profile_widget
 
@@ -351,12 +351,11 @@ def ccstatusline_config_path(current, target):
     return target["ccstatusline"].expanduser().resolve()
 
 
-def load_ccstatusline(path):
+def load_ccstatusline(path, raw=None):
     if not path.is_file():
         raise ValueError("ccstatusline settings are missing")
     try:
-        with path.open(encoding="utf-8-sig") as handle:
-            value = json.load(handle)
+        value = json_object(text_of(path.read_bytes() if raw is None else raw))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("ccstatusline settings are unreadable or malformed") from error
     if not isinstance(value, dict):
@@ -375,6 +374,11 @@ def load_ccstatusline(path):
             ):
                 raise ValueError("ccstatusline settings contain an invalid widget")
     return value
+
+
+def refresh_widget_command(raw, line, index, command):
+    path = ("lines", line, index, "commandPath")
+    return encoded(splice(text_of(raw), path, "replace", command), raw)
 
 
 def desired_profile_widget(target):
@@ -504,7 +508,8 @@ def profile_sync_changes(target, root):
     changes = []
     if provider == "ccstatusline":
         cc_path = ccstatusline_config_path(current_claude, target)
-        cc_settings = load_ccstatusline(cc_path)
+        raw = cc_path.read_bytes() if cc_path.is_file() else None
+        cc_settings = load_ccstatusline(cc_path, raw)
         widgets = [widget for line in cc_settings["lines"] for widget in line
                    if widget.get("metadata", {}).get("p.owner") == PROFILE_OWNER]
         if not widgets:
@@ -527,9 +532,11 @@ def profile_sync_changes(target, root):
                 and previous_profile_command(command, target["profile_label"])
             ):
                 raise ValueError("existing profile widget ownership is uncertain")
-            widget.update(desired)
+            location = next((i, j) for i, line in enumerate(cc_settings["lines"])
+                            for j, item in enumerate(line) if item is widget)
+            updated = refresh_widget_command(raw, *location, desired["commandPath"])
             rollback["applied"]["cc_widget"] = desired
-            changes.extend([(cc_path, render(cc_settings), True), (target["rollback"], render(rollback))])
+            changes.extend([(cc_path, updated, True), (target["rollback"], render(rollback))])
     changes.extend(profile_bundle_changes(
         target, include_renderer=provider in {"bundled", "legacy"}
     ))
@@ -580,8 +587,10 @@ def apply_config(legacy_targets=None):
     profile_widget = desired_profile_widget(target)
     if provider == "ccstatusline":
         cc_path = ccstatusline_config_path(current_claude, target)
-        cc_settings = load_ccstatusline(cc_path)
+        cc_raw = read_bytes(cc_path)
+        cc_settings = load_ccstatusline(cc_path, cc_raw)
         cc_updated, cc_previous = set_profile_widget(cc_settings, profile_widget)
+        current_widgets = cc_previous
         manage_cc = cc_updated != cc_settings
 
     check_rollback_targets(previous_rollback, target, cc_path, legacy_targets)
@@ -635,9 +644,16 @@ def apply_config(legacy_targets=None):
             (target["claude"], json.dumps(claude, indent=2, ensure_ascii=False) + "\n", True)
         )
     if provider == "ccstatusline" and cc_updated != cc_settings:
-        changes.append(
-            (cc_path, json.dumps(cc_updated, indent=2, ensure_ascii=False) + "\n", True)
-        )
+        content = render(cc_updated)
+        if len(current_widgets) == 1:
+            previous = current_widgets[0]
+            if "commandPath" in previous["widget"]:
+                refreshed = refresh_widget_command(
+                    cc_raw, previous["line"], previous["index"], profile_widget["commandPath"]
+                )
+                if json.loads(refreshed) == cc_updated:
+                    content = refreshed
+        changes.append((cc_path, content, True))
     atomic_write_many(changes)
     if manage_claude:
         print("applied: Claude statusLine and Codex tui.status_line aligned")

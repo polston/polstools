@@ -451,15 +451,28 @@ class StatuslineCliTests(unittest.TestCase):
                     self.assertEqual((cc.read_bytes(), rollback.read_bytes()), before)
                 record["targets"]["ccstatusline"] = str(cc)
                 rollback.write_text(json.dumps(record), encoding="utf-8")
-                result = self.run_ctl("profile-sync", env)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(cc.read_bytes())["lines"][0], [desired])
+                sibling = {"id": "other", "type": "command", "commandPath": old_command}
+                settings["lines"].append([sibling])
+                for formatted in (False, True):
+                    with self.subTest(formatted=formatted):
+                        rollback.write_text(json.dumps(record), encoding="utf-8")
+                        widget["commandPath"] = old_command
+                        def host_bytes():
+                            if formatted:
+                                return json.dumps(settings, indent="\t").replace(
+                                    "\n", "\r\n").encode("utf-8-sig")
+                            return json.dumps(settings, separators=(",", ":")).encode()
+                        cc.write_bytes(host_bytes())
+                        widget["commandPath"] = desired["commandPath"]
+                        result = self.run_ctl("profile-sync", env)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(cc.read_bytes(), host_bytes())
                 updated = json.loads(rollback.read_bytes())
                 self.assertEqual(updated["previous"], record["previous"])
                 self.assertEqual(updated["applied"]["cc_widget"], desired)
                 restored = self.run_ctl("restore", env)
                 self.assertEqual(restored.returncode, 0, restored.stderr)
-                self.assertEqual(json.loads(cc.read_bytes()), original)
+                self.assertEqual(json.loads(cc.read_bytes()), {"lines": original["lines"] + [[sibling]]})
 
     def test_profile_sync_defers_owned_v2_widget(self):
         with tempfile.TemporaryDirectory() as tmp:
