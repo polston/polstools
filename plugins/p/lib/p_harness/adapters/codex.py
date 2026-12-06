@@ -18,7 +18,7 @@ import re
 import subprocess
 import sys
 
-from external_state import external_path
+from external_state import UnsafePath, external_path, fixed_external
 from p_harness import base, common
 from p_harness.common import PARTIAL_SUFFIX, SNAPSHOT_RETENTION_SECONDS  # noqa: F401
 
@@ -247,7 +247,13 @@ class CodexAdapter(base.HarnessAdapter):
 
     def locate(self, ctx):
         extras = windows_candidates(ctx.env) if os.name == "nt" else []
-        return common.find_executable(self.name, ctx.prefix, extras)
+        found = common.find_executable(self.name, ctx.prefix, extras)
+        if found and Path(found) in extras:
+            try:
+                return str(fixed_external(found))
+            except UnsafePath:
+                return None
+        return found
 
     def copies(self, ctx, exe):
         payload = _run_json(ctx, [exe, *LIST_ARGS])

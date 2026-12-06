@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from external_state import external_path
+from external_state import external_path, fixed_external
 from setup_inventory import LIMIT, document, strict_json
 
 
@@ -53,14 +53,14 @@ def flush_directory(directory):
 
 def replace(path, before, after):
     """Publish only while the canonical target and expected bytes still agree."""
-    target = external_path(path)
-    if target != path or read_bytes(target) != before:
+    target = fixed_external(path)
+    if read_bytes(target) != before:
         raise ValueError("target changed before staging")
     if before == after:
         return
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if after is None:
-        if external_path(path) != target or read_bytes(target) != before:
+        if fixed_external(path) != target or read_bytes(target) != before:
             raise ValueError("target changed before removal")
         target.unlink()
     else:
@@ -73,7 +73,7 @@ def replace(path, before, after):
                 os.fsync(handle.fileno())
             if before is not None:
                 temp.chmod(target.stat().st_mode & 0o777)
-            if external_path(path) != target or read_bytes(target) != before:
+            if fixed_external(path) != target or read_bytes(target) != before:
                 raise ValueError("target changed before replacement")
             os.replace(temp, target)
         finally:
@@ -94,12 +94,11 @@ def setup_lock(root, timeout=15):
 @contextmanager
 def file_lock(path, timeout):
     """Use a kernel-held lock that is released on process exit."""
-    if external_path(path) != path:
+    target = fixed_external(path)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if fixed_external(path) != target:
         raise ValueError("lock target moved")
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if external_path(path) != path:
-        raise ValueError("lock target moved")
-    with path.open("a+b") as handle:
+    with target.open("a+b") as handle:
         if os.name == "nt":
             import msvcrt
             def acquire():
@@ -122,9 +121,7 @@ def file_lock(path, timeout):
 
 
 def load(root):
-    path = external_path(root / "ownership.json")
-    if path != root / "ownership.json":
-        raise ValueError("ownership journal moved")
+    path = fixed_external(root / "ownership.json")
     raw = read_bytes(path)
     if raw is None:
         return None, {"version": 1, "installations": {}}
@@ -188,9 +185,7 @@ def publish_dispatch(path, previous, records):
 
 def save(root, previous, data):
     encoded = (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
-    path = root / "dispatch.json"
-    if external_path(path) != path:
-        raise ValueError("dispatch file moved")
+    path = fixed_external(root / "dispatch.json")
     active = dispatch_records(data)
     if path.exists() and not path.is_file():
         raise ValueError("dispatch target must be a regular file")

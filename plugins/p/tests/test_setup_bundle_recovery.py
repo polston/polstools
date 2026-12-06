@@ -67,7 +67,7 @@ class RecoveryTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt" or sys.platform == "linux", "requires GNU realpath")
     def test_posix_teardown_checks_relative_and_absolute_entry_points(self):
-        git = Path(shutil.which("git")).resolve()
+        git = external_state.windows_git() if os.name == "nt" else Path(shutil.which("git")).resolve()
         shell = (next(parent / "bin/sh.exe" for parent in git.parents if (parent / "bin/sh.exe").is_file())
                  if os.name == "nt" else "/bin/sh")
         for relocated in ("setup", "runtime"):
@@ -83,8 +83,10 @@ class RecoveryTests(unittest.TestCase):
                 (runtime / "python").chmod(0o700)
                 (setup / "python.pin").write_bytes(pin.encode())
                 (setup / "setup.pyz").touch()
-                script = bundle.posix_teardown(lambda name: "/mingw64/bin/git" if name == "git" and os.name == "nt"
-                                               else "/usr/bin/" + name, prefix + "/setup", pin)
+                git_path = (subprocess.check_output([shell, "-c", 'cygpath -u "$1"', "sh", git],
+                                                    text=True).strip() if os.name == "nt" else str(git))
+                script = bundle.posix_teardown(lambda name: git_path if name == "git" else "/usr/bin/" + name,
+                                               prefix + "/setup", pin)
                 (setup / "p-setup-teardown").write_bytes(script.encode())
                 (setup / "p-setup-teardown").chmod(0o700)
                 entries = [(prefix + "/setup/p-setup-teardown", base), ("./p-setup-teardown", setup),
@@ -233,7 +235,7 @@ class RecoveryTests(unittest.TestCase):
             git = shutil.which("git")
             with patch.dict(os.environ, home_vars(temp), APPDATA=str(data),
                             POLSTOOLS_PYTHON=str(python), PATH=""), patch.object(sys, "executable", ""):
-                self.assertEqual(bundle.pin_python(), python)
+                self.assertEqual(bundle.pin_python(), python.resolve())
                 subprocess.run([git, "init", "-q", str(root)], check=True)
                 with self.assertRaises(ValueError):
                     bundle.pin_python()

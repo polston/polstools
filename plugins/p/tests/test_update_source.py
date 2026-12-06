@@ -123,13 +123,14 @@ class ObtainTests(SourceTestCase):
     def test_first_obtain_makes_snapshot_and_catalogs(self):
         commit = self.remote.head()
         got = self.obtain()
-        snap = self.root / "marketplace" / "snapshots" / commit
+        marketplace = (self.root / "marketplace").resolve()
+        snap = marketplace / "snapshots" / commit
         self.assertTrue((snap / ".p-complete").is_file())
         self.assertEqual(got.commit, commit)
         self.assertEqual(got.version, "1.0.0")
         self.assertEqual(Path(got.repo_root), snap)
         self.assertEqual(Path(got.plugin_dir), snap / "plugins" / "p")
-        self.assertEqual(Path(got.marketplace_root), self.root / "marketplace")
+        self.assertEqual(Path(got.marketplace_root), marketplace)
         claude = self.catalog("claude")
         want = json.loads(json.dumps(CLAUDE_CATALOG))
         want["plugins"][0]["source"] = "./snapshots/%s/plugins/p" % commit

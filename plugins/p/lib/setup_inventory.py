@@ -100,7 +100,7 @@ def _codex_install_roots():
 
 
 def codex_inventory_reader():
-    from external_state import external_path
+    from external_state import external_path, fixed_external, windows_install_roots
     linux = sys.platform.startswith("linux")
     executable = "codex.exe" if os.name == "nt" and not linux else "codex"
     candidates = [os.environ.get("P_UPDATE_CODEX")]
@@ -111,11 +111,13 @@ def codex_inventory_reader():
         candidates.extend(windows_candidates())
     cwd = Path.cwd().resolve()
     roots = _codex_install_roots()
+    if os.name == "nt":
+        roots = tuple(windows_install_roots(roots))
 
     def checked(path):
         spelling = Path(path)
-        resolved = external_path(spelling)
-        for location in (spelling, resolved):
+        resolved = fixed_external(spelling) if os.name == "nt" else external_path(spelling)
+        for location in ((resolved,) if os.name == "nt" else (spelling, resolved)):
             if ".." in location.parts:
                 raise ValueError("project-local reader")
             if not any(location.is_relative_to(root) and
