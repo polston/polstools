@@ -252,6 +252,34 @@ class SelfAuditAndNudgeTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_oversized_refresh_removes_both_mirrors(self):
+        from unittest.mock import patch
+        from retro_eval.workflow import self_audit
+        from workflow_badge import legacy_badge, read_nudge
+        due = "2026-12-08T00:00:00Z"
+        checked = "2026-12-10T12:00:00Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _ = self._seed_store_with_candidates(Path(tmp))
+            store = Registry(root)
+            try:
+                disposition(store, "recurring-fixture", "snoozed", reason="follow-up", due_at=due)
+                env = {"RETRO_HOME": str(root.parent)}
+                # A pilot date occurs once in v1 and twice in v2.
+                for count in (3000, 1500):
+                    with self.subTest(count=count):
+                        cache = write_nudge_cache(store, now=checked)
+                        self.assertEqual(" [1 due]", legacy_badge(env=env, now=checked))
+                        self.assertIsNotNone(read_nudge(root))
+                        with patch.object(self_audit, "pilot_followups", return_value=[{"due_at": due}] * count):
+                            with self.assertRaisesRegex(ValueError, "size limit"):
+                                write_nudge_cache(store, now=checked)
+                        self.assertFalse(cache.exists())
+                        self.assertFalse((root / "nudge-state-v2.json").exists())
+                        self.assertEqual("", legacy_badge(env=env, now=checked))
+                        self.assertIsNone(read_nudge(root))
+            finally:
+                store.close()
+
     def test_torn_refresh_retries_and_preserves_completed_retro(self):
         from datetime import datetime, timezone
         from unittest.mock import patch
