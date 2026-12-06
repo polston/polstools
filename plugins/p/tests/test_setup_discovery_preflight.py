@@ -166,6 +166,30 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertFalse(marker.exists())
                 self.assertFalse(self.unsafe.parent.exists())
 
+    def test_linked_setup_lock_rejected_before_probe(self):
+        target = self.repo / "lock-target"
+        target.touch()
+        marker = self.base / "calls"
+        candidate = self.base / "python"
+        candidate.write_bytes(b'#!/bin/sh\necho called >> "$MARKER"\necho 1\n')
+        candidate.chmod(0o700)
+        env = dict(os.environ, POLSTOOLS_STATE_DIR=str(self.setup), POLSTOOLS_PYTHON=str(candidate),
+                   HOME=str(self.base), USERPROFILE=str(self.base), CLAUDE_CONFIG_DIR="", CODEX_HOME="",
+                   RETRO_HOME=str(self.base / "retro"), MARKER=marker.as_posix())
+        self.setup.mkdir()
+        lock = self.setup / "setup.lock"
+        try:
+            lock.symlink_to(target)
+        except OSError as error:
+            if getattr(error, "winerror", None) != 1314:
+                raise
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", lock, self.repo],
+                           capture_output=True, check=True)
+        result = self.launcher(["check"], env)
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn(b"requires external state and target paths", result.stderr)
+        self.assertFalse(marker.exists())
+
     def test_linked_host_files_rejected_before_probe(self):
         target = self.repo / "host-file"
         target.touch()
