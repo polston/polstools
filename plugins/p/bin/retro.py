@@ -1293,6 +1293,16 @@ def check_extract_outputs(*paths):
             sys.exit(EXIT_CANNOT_RUN)
 
 
+def publish_extract_output(staged, destination):
+    if os.name != "nt":
+        try:
+            mode = destination.lstat().st_mode & 0o600
+        except FileNotFoundError:
+            mode = 0o600
+        staged.chmod(mode)
+    os.replace(staged, destination)
+
+
 def cmd_extract(args):
     work_dir = ledger_root()
     metrics_path = work_dir / "metrics.jsonl"
@@ -1419,15 +1429,16 @@ def cmd_extract(args):
 
     check_extract_outputs(metrics_path, state_path)
     with tempfile.TemporaryDirectory(dir=work_dir) as staging:
-        metrics = Path(staging) / metrics_path.name
-        with metrics.open("w", encoding="utf-8") as fh:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=staging, delete=False) as fh:
+            metrics = Path(fh.name)
             for row in sorted(rows.values(), key=lambda r: (r.get("date", ""), r["transcript"])):
                 fh.write(json.dumps(row) + "\n")
-        state_file = Path(staging) / state_path.name
-        state_file.write_text(json.dumps(state), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=staging, delete=False) as fh:
+            state_file = Path(fh.name)
+            json.dump(state, fh)
         for staged, destination in ((metrics, metrics_path), (state_file, state_path)):
             check_extract_outputs(metrics_path, state_path)
-            os.replace(staged, destination)
+            publish_extract_output(staged, destination)
 
     print(f"files: {len(transcripts)}  measured: {measured}  "
           f"unchanged: {unchanged}  not-transcripts: {not_transcripts}  "

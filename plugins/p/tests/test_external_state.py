@@ -168,6 +168,77 @@ class ExternalStateTests(unittest.TestCase):
             self.assertEqual(b"unchanged", target.read_bytes())
             self.assertFalse((state / "metrics.jsonl").exists())
 
+    def test_badge_rejects_checkout_in_retro_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp) / "checkout"
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            store = checkout / "workflow"
+            store.mkdir()
+            (store / "nudge-state.json").write_bytes(
+                b'{"schema_version": 1, "noisy_categories": ["fixture"]}'
+            )
+            env = {"RETRO_HOME": str(checkout)}
+            with self.assertRaises(ValueError):
+                workflow_badge.retro_nudge_path(env)
+            self.assertEqual("", workflow_badge.legacy_badge(env=env))
+
+    def test_badge_rejects_mirror_linked_into_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = root / "checkout"
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            mirror = checkout / "mirror.json"
+            mirror.write_bytes(b'{"schema_version": 1, "noisy_categories": ["fixture"]}')
+            store = root / "workflow"
+            store.mkdir()
+            try:
+                (store / "nudge-state.json").symlink_to(mirror)
+            except OSError as exc:
+                self.skipTest(str(exc))
+            env = {"RETRO_HOME": str(root)}
+            with self.assertRaises(ValueError):
+                workflow_badge.retro_nudge_path(env)
+            self.assertEqual("", workflow_badge.legacy_badge(env=env))
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_extract_preserves_private_output_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".claude/projects").mkdir(parents=True)
+            state = root / "ledger"
+            previous = os.umask(0o022)
+            try:
+                metrics, index = state / "metrics.jsonl", state / "state.json"
+                for expected in ((0o600, 0o600), (0o600, 0o400)):
+                    if index.exists():
+                        index.chmod(0o400)
+                    result = self.run_retro(root, state, "extract")
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertEqual(expected, tuple(p.stat().st_mode & 0o777 for p in (metrics, index)))
+            finally:
+                os.umask(previous)
+
+    def test_extract_applies_posix_mode_before_replace(self):
+        import runpy
+        from unittest.mock import Mock
+        publish = runpy.run_path(str(PLUGIN / "bin/retro.py"))["publish_extract_output"]
+        for original, expected in ((None, 0o600), (0o644, 0o600), (0o400, 0o400), (0, 0)):
+            with self.subTest(original=original):
+                staged, destination, system = Mock(), Mock(), Mock()
+                system.name = "posix"
+                if original is None:
+                    destination.lstat.side_effect = FileNotFoundError
+                else:
+                    destination.lstat.return_value.st_mode = original
+                def check_before_replace(src, dst):
+                    self.assertIs(src, staged)
+                    self.assertIs(dst, destination)
+                    staged.chmod.assert_called_once_with(expected)
+                system.replace.side_effect = check_before_replace
+                with patch.dict(publish.__globals__, os=system):
+                    publish(staged, destination)
+                system.replace.assert_called_once()
+
     def test_extract_checks_state_symlink_before_discovery(self):
         import runpy
         namespace = runpy.run_path(str(PLUGIN / "bin/retro.py"))

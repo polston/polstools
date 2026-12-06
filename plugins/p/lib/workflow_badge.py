@@ -7,6 +7,11 @@ import os
 from pathlib import Path
 import stat
 
+if __package__:
+    from .external_state import external_path, fixed_external
+else:
+    from external_state import external_path, fixed_external
+
 HARNESS_SESSION_VARS = (
     ("claude", ("CLAUDE_CODE_SESSION_ID",)),
     ("codex", ("CODEX_SESSION_ID", "CODEX_THREAD_ID")),
@@ -39,6 +44,7 @@ def workflow_root(env=None, home=None):
 
 def retro_nudge_path(env=None):
     env = os.environ if env is None else env
+    store = None
     if not env.get("RETRO_HOME"):
         binding = Path(__file__).resolve().with_name("workflow-store.txt")
         try:
@@ -51,12 +57,10 @@ def retro_nudge_path(env=None):
             store = Path(mirror_bytes(binding)[0].decode("utf-8").strip())
             if not store.is_absolute():
                 raise ValueError("workflow store binding must be absolute")
-            if __package__:
-                from .external_state import fixed_external
-            else:
-                from external_state import fixed_external
-            return fixed_external(store) / "nudge-state.json"
-    return workflow_root(env) / "workflow" / "nudge-state.json"
+            store = fixed_external(store)
+    if store is None:
+        store = external_path(workflow_root(env) / "workflow")
+    return fixed_external(store / "nudge-state.json")
 
 
 def _parse_iso_utc(value):

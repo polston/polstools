@@ -13,7 +13,7 @@ from pathlib import Path
 import stat
 import tempfile
 
-from lib.external_state import external_path
+from lib.external_state import external_path, fixed_external
 from lib.workflow_badge import mirror_bytes
 
 from .pilot_followup import followups as pilot_followups
@@ -195,13 +195,17 @@ def _generation(path):
         return None
 
 
+class _MirrorTooLarge(ValueError):
+    pass
+
+
 def _publish(path, payload, expected):
     external_path(path)
     if path.is_symlink():
         raise ValueError("mirror cannot be a link")
     encoded = _encode(payload)
     if len(encoded) > MIRROR_BYTE_LIMIT:
-        raise ValueError("encoded nudge mirror exceeds the size limit")
+        raise _MirrorTooLarge("nudge cache exceeds size limit")
     fd, name = tempfile.mkstemp(prefix=".nudge-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -257,14 +261,24 @@ def write_nudge_cache(store, *, now=None):
                 legacy = {"schema_version": 1, "updated_at": state["checked_at"],
                           "due_timestamps": state["due_timestamps"],
                           "noisy_categories": state["noisy_categories"]}
-                generation = _publish(cache, legacy, old)
-                if generation != _generation(cache):
-                    continue
-                _publish(companion, {"schema_version": 2, "generation": generation,
-                                     "last_retro_at": last, "due_timestamps": state["due_timestamps"],
-                                     "pilot_timestamps": pilot_state["due_timestamps"]}, previous)
+                try:
+                    generation = _publish(cache, legacy, old)
+                    if generation != _generation(cache):
+                        continue
+                    _publish(companion, {"schema_version": 2, "generation": generation,
+                                         "last_retro_at": last, "due_timestamps": state["due_timestamps"],
+                                         "pilot_timestamps": pilot_state["due_timestamps"]}, previous)
+                except _MirrorTooLarge:
+                    try:
+                        for mirror in (cache, companion):
+                            fixed_external(mirror).unlink(missing_ok=True)
+                    except (ValueError, OSError) as exc:
+                        raise _MirrorTooLarge("nudge cache exceeds size limit; invalidation failed") from exc
+                    raise
                 if _generation(cache) == generation:
                     return cache
+        except _MirrorTooLarge:
+            raise
         except ValueError:
             continue
         except Exception:
