@@ -12,6 +12,12 @@ from test_statusline import PLUGIN_ROOT, load_ctl
 
 
 class CodexMigrationTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {
+            name: str(root / name) for name in ("LOCALAPPDATA", "APPDATA", "XDG_STATE_HOME")
+        }))
+
     def test_posix_renderer_preserves_dollar_in_path(self):
         ctl = load_ctl()
         path = Path(tempfile.gettempdir()) / "$archive" / "renderer.py"
@@ -210,8 +216,10 @@ class CodexMigrationTests(unittest.TestCase):
             codex = root / "config.toml"
             applied = {"type": "command", "command": "renderer"}
             prior = {"type": "command", "command": "original"}
-            original = '[tui]\nstatus_line = ["old"]\n'
-            text, previous = ctl.set_codex_status(original, ["new"])
+            raw = '  status_line = ["model-name"] # keep model visible'
+            original = "[tui]\r\n" + raw + "\r\n"
+            text = '[tui]\r\nstatus_line = ["new"]\r\n'
+            previous = {"present": True, "sectionPresent": True, "raw": raw + "\n"}
             codex.write_bytes(text.encode())
             claude.write_text(json.dumps({"statusLine": applied}), encoding="utf-8")
             rollback = {"schema": 1, "applied": {"claude": applied, "codex": ["new"]},
