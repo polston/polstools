@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
-from external_state import UnsafePath, external_path, windows_git
+from external_state import UnsafePath, external_path, fixed_host_config, windows_git
 from p_harness import source
 import workflow_badge
 
@@ -81,12 +81,37 @@ class ExternalStateTests(unittest.TestCase):
                         before = set(parent.rglob("*"))
                         with self.assertRaises(UnsafePath):
                             external_path(missing)
+                        with self.assertRaises(UnsafePath):
+                            fixed_host_config(missing)
                         with self.assertRaises(UnsafePath), setup_lock(setup_root()):
                             self.fail("unsafe setup lock acquired")
                         with self.assertRaises(source.SourceError), source.lock(source.state_root()):
                             self.fail("unsafe source lock acquired")
                         self.assertEqual(before, set(parent.rglob("*")))
             self.assertEqual(root.resolve() / "outside", external_path(root / "outside"))
+
+    def test_only_ignored_untracked_host_files_can_share_a_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            def git(*args):
+                subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True)
+            git("init")
+            (repo / ".gitignore").write_text("*\n!visible.json\n")
+            target = repo / "settings.json"
+            for path in (target, repo / "missing" / "config.toml"):
+                self.assertEqual(path, fixed_host_config(path))
+                with self.assertRaises(UnsafePath):
+                    external_path(path)
+            target.touch()
+            self.assertEqual(target, fixed_host_config(target))
+            with self.assertRaises(UnsafePath):
+                fixed_host_config(repo / "visible.json")
+            git("add", "-f", "settings.json")
+            with self.assertRaises(UnsafePath):
+                fixed_host_config(target)
+            git("-c", "user.name=fixture", "-c", "user.email=fixture", "commit", "-m", "fixture")
+            with self.assertRaises(UnsafePath):
+                fixed_host_config(target)
 
     def run_retro(self, home, state, *args):
         env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),

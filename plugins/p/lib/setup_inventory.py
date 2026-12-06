@@ -32,7 +32,8 @@ def config_root(harness):
         raise ValueError("unknown harness")
     if not root.is_absolute():
         raise ValueError("harness root must be absolute")
-    return root.resolve()
+    from external_state import fixed_spelling
+    return fixed_spelling(root, root.resolve())
 
 
 def strict_json(data):
@@ -245,9 +246,9 @@ def enabled_install(harness, root, reader=None):
 
 
 def recorded_install(record):
-    from external_state import UnsafePath, fixed_external
+    from external_state import UnsafePath, fixed_host_config_root
     try:
-        root = fixed_external(record["config_root"])
+        root = fixed_host_config_root(record["harness"], record["config_root"])
     except UnsafePath:
         return None
     if not root.is_absolute() or root.resolve(strict=True) != root:

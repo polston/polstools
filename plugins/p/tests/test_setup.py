@@ -59,12 +59,12 @@ class OwnershipTests(unittest.TestCase):
                                 raw = apply_item(raw, doc)
                             count = 0
                             replace = setup_state.replace
-                            def interrupt(*args):
+                            def interrupt(*args, **kwargs):
                                 nonlocal count
                                 count += 1
                                 if count == call and not after:
                                     raise OSError("injected interruption")
-                                replace(*args)
+                                replace(*args, **kwargs)
                                 if count == call and after:
                                     raise OSError("injected interruption")
                             with patch.object(setup_state, "replace", interrupt), patch.object(

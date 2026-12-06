@@ -37,7 +37,7 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
 from codex_status import read_codex_status, restore_codex_status, set_codex_status
-from external_state import external_path, fixed_external
+from external_state import external_path, fixed_external, fixed_host_config, host_config_path
 from setup_edits import encoded, json_object, render, splice, text_of
 from setup_state import read_bytes
 from status_widget import restore_profile_widgets, set_profile_widget
@@ -125,8 +125,8 @@ def paths():
     }
 
 
-def _stage_write(path, data):
-    external_path(path)
+def _stage_write(path, data, validate):
+    validate(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = data.encode("utf-8") if isinstance(data, str) else data
     descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=path.parent)
@@ -146,29 +146,20 @@ def _stage_write(path, data):
         raise
 
 
-def _resolved(path, follow=False):
-    """Choose the file a write lands on.
-
-    Only the operator's harness settings (follow=True) are written through a
-    symbolic link, and only to an existing regular file; the link stays. Every
-    other target (rollback record, installed bundle) refuses a link outright.
-    """
-    path = Path(path)
-    if not path.is_symlink():
-        return path
-    if not follow:
+def write_target(path, follow):
+    """Follow a direct host settings link and pin the result for publication."""
+    if follow:
+        return host_config_path(path), fixed_host_config
+    if Path(path).is_symlink():
         raise ValueError("refusing to write through a symbolic link: " + str(path))
-    real = Path(os.path.realpath(path))
-    if not real.is_file():
-        raise ValueError("symbolic link does not lead to a regular file: " + str(path))
-    return real
+    return external_path(path), fixed_external
 
 
 def atomic_write(path, data, follow=False):
-    path = external_path(_resolved(path, follow))
-    temporary = _stage_write(path, data)
+    path, validate = write_target(path, follow)
+    temporary = _stage_write(path, data, validate)
     try:
-        os.replace(temporary, fixed_external(path))
+        os.replace(temporary, validate(path))
     except Exception:
         try:
             os.unlink(temporary)
@@ -188,12 +179,12 @@ def atomic_write_many(changes):
     seen = set()
     # Refuse every bad link before anything is staged or any directory is made.
     resolved = [
-        (external_path(_resolved(change[0], len(change) > 2 and change[2])), change[1],
+        (*write_target(change[0], len(change) > 2 and change[2]), change[1],
          change[3] if len(change) > 3 else _UNREAD)
         for change in changes
     ]
     try:
-        for path, data, expected in resolved:
+        for path, validate, data, expected in resolved:
             if path in seen:
                 raise ValueError("transaction contains a duplicate target")
             seen.add(path)
@@ -209,13 +200,12 @@ def atomic_write_many(changes):
                 "existed": existed,
                 "original": original,
                 "payload": payload,
+                "validate": validate,
                 "new": None,
                 "rollback": None,
             }
             prepared.append(item)
-            item["new"] = _stage_write(path, payload)
-            if existed:
-                item["rollback"] = _stage_write(path, original)
+            item["new"] = _stage_write(path, payload, validate)
 
         def verify(item):
             if read_bytes(item["path"]) != item["original"]:
@@ -228,21 +218,22 @@ def atomic_write_many(changes):
             for item in prepared:
                 path = item["path"]
                 verify(item)
-                os.replace(item["new"], fixed_external(path))
+                os.replace(item["new"], item["validate"](path))
                 item["new"] = None
                 committed.append(item)
         except Exception as error:
             rollback_failed = False
             for item in reversed(committed):
                 try:
-                    path = fixed_external(item["path"])
+                    path = item["validate"](item["path"])
                     if path.read_bytes() != item["payload"]:
                         raise OSError("configuration changed before rollback")
                     if item["existed"]:
-                        os.replace(item["rollback"], path)
+                        item["rollback"] = _stage_write(path, item["original"], item["validate"])
+                        os.replace(item["rollback"], item["validate"](path))
                         item["rollback"] = None
-                    elif item["path"].exists():
-                        os.unlink(item["path"])
+                    else:
+                        item["validate"](path).unlink()
                 except Exception:
                     rollback_failed = True
             if rollback_failed:
@@ -357,8 +348,8 @@ def ccstatusline_config_path(current, target):
         configured = Path(argv[index + 1].strip('"')).expanduser()
         if not configured.is_absolute():
             raise ValueError("Claude ccstatusline --config path must be absolute")
-        return configured.resolve()
-    return target["ccstatusline"].expanduser().resolve()
+        return configured
+    return target["ccstatusline"].expanduser().absolute()
 
 
 def load_ccstatusline(path, raw=_UNREAD):
@@ -445,6 +436,7 @@ def stale_bundle_files(target, include_renderer=False):
 
 
 def load_rollback(path):
+    path = fixed_external(path)
     if not path.exists():
         return None
     with path.open(encoding="utf-8") as handle:
@@ -465,8 +457,8 @@ def profile_sync():
     target = paths()
     if not target["claude"].exists() and not target["rollback"].exists():
         return 1
-    for name in ("claude", "rollback"):
-        external_path(target[name])
+    host_config_path(target["claude"])
+    external_path(target["rollback"])
     root = setup_root()
     provider, changes = profile_sync_changes(target, root)
     if provider == "v2":
@@ -474,8 +466,8 @@ def profile_sync():
     if not changes and not target["rollback"].is_file():
         print(unmanaged_profile_message(provider))
         return 1
-    for path, *_ in changes:
-        external_path(path)
+    for change in changes:
+        write_target(change[0], len(change) > 2 and change[2])
     with registry_lock(), setup_lock(root):
         if target["rollback"].is_file():
             from setup_migration import retain_legacy
@@ -520,7 +512,7 @@ def profile_sync_changes(target, root):
     desired_c = desired_claude(target["renderer"])
     current_claude = claude.get("statusLine")
     provider = claude_provider(current_claude, desired_c, owned_renderers(target))
-    settings = external_path(target["claude"])
+    settings = host_config_path(target["claude"])
     if current_claude and provider != "ccstatusline" and setup_owns_status(
             root, settings.parent, "claude-status", settings, current_claude):
         return "v2", []
@@ -528,7 +520,7 @@ def profile_sync_changes(target, root):
         return provider, []
     changes = []
     if provider == "ccstatusline":
-        cc_path = ccstatusline_config_path(current_claude, target)
+        cc_path = host_config_path(ccstatusline_config_path(current_claude, target))
         raw = cc_path.read_bytes() if cc_path.is_file() else None
         cc_settings = load_ccstatusline(cc_path, raw)
         widgets = [widget for line in cc_settings["lines"] for widget in line
@@ -536,7 +528,7 @@ def profile_sync_changes(target, root):
         if not widgets:
             return provider, []
         if len(widgets) == 1 and setup_owns_status(
-                root, settings.parent, "cc-widget", external_path(cc_path), widgets[0]):
+                root, settings.parent, "cc-widget", host_config_path(cc_path), widgets[0]):
             return "v2", []
         if len(widgets) != 1:
             raise ValueError("existing profile widget ownership is uncertain")
@@ -547,7 +539,7 @@ def profile_sync_changes(target, root):
             command = widget.get("commandPath")
             if not (
                 rollback and rollback.get("managed", {}).get("ccstatusline")
-                and rollback.get("targets", {}).get("ccstatusline") == str(external_path(cc_path))
+                and rollback.get("targets", {}).get("ccstatusline") == str(host_config_path(cc_path))
                 and rollback["applied"].get("cc_widget") == widget
                 and widget == dict(desired, commandPath=command)
                 and previous_profile_command(command, target["profile_label"])
@@ -580,15 +572,15 @@ def check_rollback_targets(rollback, target, cc_path, legacy_targets):
             if name == "ccstatusline" and not rollback.get("managed", {}).get(name):
                 continue
             raise ValueError(f"{name} rollback target is unknown; identify the original profile with --legacy-target {name}=PATH")
-        if not isinstance(bound, str) or Path(bound) != external_path(path):
+        if not isinstance(bound, str) or Path(bound) != host_config_path(path):
             raise ValueError(f"{name} rollback target does not match the current configuration")
 
 
 def apply_config(legacy_targets=None):
     target = paths()
-    claude_bytes = read_bytes(target["claude"])
+    claude_bytes = read_bytes(host_config_path(target["claude"]))
     claude = load_claude(target["claude"], claude_bytes)
-    codex_bytes = read_bytes(target["codex"])
+    codex_bytes = read_bytes(host_config_path(target["codex"]))
     codex_text = text_of(codex_bytes)
     desired_c = desired_claude(target["renderer"])
     current_claude = claude.get("statusLine")
@@ -608,7 +600,7 @@ def apply_config(legacy_targets=None):
     manage_cc = False
     profile_widget = desired_profile_widget(target)
     if provider == "ccstatusline":
-        cc_path = ccstatusline_config_path(current_claude, target)
+        cc_path = host_config_path(ccstatusline_config_path(current_claude, target))
         cc_raw = read_bytes(cc_path)
         cc_settings = load_ccstatusline(cc_path, cc_raw)
         cc_updated, cc_previous = set_profile_widget(cc_settings, profile_widget)
@@ -636,9 +628,9 @@ def apply_config(legacy_targets=None):
 
     rollback = {
         "schema": 2,
-        "targets": {"claude": str(external_path(target["claude"])),
-                    "codex": str(external_path(target["codex"])),
-                    "ccstatusline": str(external_path(cc_path)) if cc_path else None},
+        "targets": {"claude": str(host_config_path(target["claude"])),
+                    "codex": str(host_config_path(target["codex"])),
+                    "ccstatusline": str(host_config_path(cc_path)) if cc_path else None},
         "managed": {
             "claude": manage_claude,
             "codex": True,
@@ -701,7 +693,7 @@ def check_config(unmanaged_ok=True):
     repairable = False
     try:
         desired_c = desired_claude(target["renderer"])
-        claude = load_claude(target["claude"])
+        claude = load_claude(host_config_path(target["claude"]))
         provider = claude_provider(claude.get("statusLine"), desired_c, owned_renderers(target))
         if provider == "external":
             drift.append("Claude setting (external renderer, left unmanaged)")
@@ -711,7 +703,8 @@ def check_config(unmanaged_ok=True):
         elif provider == "legacy":
             drift.append("Claude setting (renderer command from an earlier p release)")
             repairable = True
-        codex_text = target["codex"].read_text(encoding="utf-8-sig") if target["codex"].exists() else ""
+        codex = host_config_path(target["codex"])
+        codex_text = codex.read_text(encoding="utf-8-sig") if codex.exists() else ""
         if read_codex_status(codex_text) != CODEX_STATUS_LINE:
             drift.append("Codex setting")
             repairable = True
@@ -723,7 +716,7 @@ def check_config(unmanaged_ok=True):
                 drift.append("Claude status bundle (stale: " + ", ".join(stale) + ")")
                 repairable = True
         if provider == "ccstatusline":
-            cc_path = ccstatusline_config_path(claude.get("statusLine"), target)
+            cc_path = host_config_path(ccstatusline_config_path(claude.get("statusLine"), target))
             cc_raw = read_bytes(cc_path)
             cc_settings = load_ccstatusline(cc_path, cc_raw)
             cc_updated, _ = set_profile_widget(
@@ -775,11 +768,11 @@ def retire_managed_state(target):
     }
     for path in [target["rollback"], *sorted(bundle)]:
         try:
-            path.unlink()
+            fixed_external(path).unlink()
         except FileNotFoundError:
             pass
     try:
-        target["install"].rmdir()
+        fixed_external(target["install"]).rmdir()
     except OSError:
         pass
 
@@ -947,12 +940,12 @@ def main(argv=None):
                         help="confirm an original absolute configuration path for an unbound rollback")
     args = parser.parse_args(argv)
     bindings = {}
-    for entry in args.legacy_target:
-        name, _, path = entry.partition("=")
-        if name not in ("claude", "codex", "ccstatusline") or name in bindings or not Path(path).is_absolute():
-            parser.error("--legacy-target requires a unique surface and absolute path")
-        bindings[name] = str(external_path(Path(path)))
     try:
+        for entry in args.legacy_target:
+            name, _, path = entry.partition("=")
+            if name not in ("claude", "codex", "ccstatusline") or name in bindings or not Path(path).is_absolute():
+                parser.error("--legacy-target requires a unique surface and absolute path")
+            bindings[name] = str(fixed_host_config(Path(path)))
         if args.command in ("apply", "restore", "sync"):
             return {"apply": apply_config, "restore": restore_config, "sync": sync_config}[args.command](bindings)
         return {

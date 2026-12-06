@@ -6,6 +6,7 @@ import os
 from home_env import home_vars
 import shutil
 import subprocess
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -53,6 +54,24 @@ class SetupConsumersTests(unittest.TestCase):
         self.assertIn("unsafe codex hook configuration", output.getvalue())
         self.assertIn(str(hooks), output.getvalue())
         self.assertNotIn(f"codex: {checkout} (SessionStart available)", output.getvalue())
+
+    def test_ignored_settings_survive_setup_and_standalone_recovery(self):
+        self.assertEqual(0, setup_cli.main(["teardown"]))
+        subprocess.run(["git", "init", "-q", self.config], check=True)
+        (self.config / ".gitignore").write_text("/*\n!CLAUDE.md\n")
+        settings = self.config / "settings.json"
+        original = settings.read_bytes()
+        for standalone in (False, True):
+            for options in (["apply", "--hook"], ["apply", "--statusline"], ["check"], ["reconcile"]):
+                self.assertEqual(0, setup_cli.main(options), options)
+            self.assertEqual("PASS", load_doctor().setup_checks()[0].status)
+            if standalone:
+                result = subprocess.run([sys.executable, "-I", "-S", "-B",
+                                         self.root / "setup.pyz", "teardown"], capture_output=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+            else:
+                self.assertEqual(0, setup_cli.main(["teardown"]))
+            self.assertEqual(original, settings.read_bytes())
 
     def test_interactive_hook_forwards_setup_root(self):
         root = self.base / "interactive"

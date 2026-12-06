@@ -471,7 +471,11 @@ class ActivationCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = self.env(root)
-            config = root / "config.toml"
+            repo = root / "profile"
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            (repo / ".gitignore").write_text("/config.toml\n")
+            config = repo / "config.toml"
+            env["P_CODEX_CONFIG_FILE"] = str(config)
             original = '[tui]\nstatus_line = ["model"]\n'
             config.write_text(original, encoding="utf-8")
             selected = self.run_ctl(["use", "work", "--global"], env)

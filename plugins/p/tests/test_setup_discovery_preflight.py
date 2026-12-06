@@ -166,6 +166,44 @@ class DiscoveryTests(unittest.TestCase):
                         self.assertEqual(2, result.returncode)
                         self.assertIn(b"--store requires", result.stderr)
 
+    def test_ignored_harness_files_reach_python_but_ignored_state_does_not(self):
+        candidate = self.base / "python"
+        candidate.write_bytes(b'#!/bin/sh\necho called >> "$MARKER"\necho 1\n')
+        candidate.chmod(0o700)
+        marker = self.base / "calls"
+        env = dict(os.environ, MARKER=marker.as_posix(), POLSTOOLS_PYTHON=str(candidate),
+                   POLSTOOLS_STATE_DIR=str(self.setup), RETRO_HOME=str(self.base / "retro"),
+                   CODEX_HOME=str(self.repo), CLAUDE_CONFIG_DIR=str(self.repo))
+        ignore = self.repo / ".gitignore"
+        ignore.write_text("*\n")
+        alias = self.base / "alias"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", alias, self.repo],
+                           capture_output=True, check=True)
+        else:
+            alias.symlink_to(self.repo, target_is_directory=True)
+        result = self.launcher(["apply", "--hook"], dict(env, CLAUDE_CONFIG_DIR=str(alias)))
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertFalse(marker.exists())
+        for harness, filename in (("claude", "settings.json"), ("codex", "config.toml")):
+            options = ["apply", "--harness", harness, "--hook"]
+            ignore.write_text("*\n")
+            result = self.launcher(options, env)
+            self.assertTrue(marker.exists(), result.stderr)
+            marker.unlink()
+            result = self.launcher(options, dict(env, POLSTOOLS_STATE_DIR=str(self.unsafe)))
+            self.assertEqual(2, result.returncode)
+            self.assertFalse(marker.exists())
+            target = self.repo / filename
+            target.touch()
+            ignore.write_text("*\n!" + filename + "\n")
+            self.assertEqual(2, self.launcher(options, env).returncode)
+            self.assertFalse(marker.exists())
+            subprocess.run(["git", "-C", self.repo, "add", "--", filename], check=True)
+            ignore.write_text("*\n")
+            self.assertEqual(2, self.launcher(options, env).returncode)
+            self.assertFalse(marker.exists())
+
     def test_launcher_preflight_precedes_first_python_invocation(self):
         candidate = self.base / "python"
         candidate.write_bytes(b'#!/bin/sh\necho called >> "$MARKER"\necho 1\n')
@@ -184,7 +222,7 @@ class DiscoveryTests(unittest.TestCase):
         result = self.launcher(["check"], env, trace=True)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertNotIn(b"//HEAD", result.stderr)
-        self.assertEqual(2, sum(line.endswith(b" rev-parse --git-dir")
+        self.assertEqual(2, sum(b"GIT_DISCOVERY_ACROSS_FILESYSTEM=1" in line and line.endswith(b" rev-parse --git-dir")
                                 for line in result.stderr.splitlines()))
         self.assertGreaterEqual(len(marker.read_text().splitlines()), 1)
         marker.unlink()

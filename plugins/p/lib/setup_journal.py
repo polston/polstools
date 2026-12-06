@@ -2,15 +2,22 @@
 
 from pathlib import Path
 
-from external_state import external_path
+from external_state import fixed_external, fixed_host_config
 from setup_edits import apply_edit, digest, encoded, json_object, render, restore_edit, text_of
 from setup_inventory import LIMIT
 from setup_state import read_bytes, replace, save
 
 
+HOST_KINDS = {"session-hook", "antigravity-hook", "claude-status", "cc-widget", "codex-status"}
+
+
+def validated_target(kind, path):
+    return fixed_host_config(path) if kind in HOST_KINDS else fixed_external(path)
+
+
 def canonical_target(item):
     path = Path(item["target"])
-    if not path.is_absolute() or external_path(path) != path:
+    if not path.is_absolute() or validated_target(item["kind"], path) != path:
         raise ValueError("recorded setup target moved")
     return path
 
@@ -44,7 +51,7 @@ def settle(root, raw, journal, record, name):
             after = encoded(render(json_object(text_of(after))), data)
         if digest(after) != operation["after"]:
             raise ValueError("pending setup edit has changed")
-        replace(target, data, after)
+        replace(target, data, after, host_config=item["kind"] in HOST_KINDS)
     elif digest(data) != operation["after"]:
         raise ValueError("pending setup edit conflicts with the host file")
     if digest(read_bytes(target)) != operation["after"]:
@@ -66,7 +73,7 @@ def prepare(root, raw, journal, record, surfaces):
     virtual = {}
     pending = []
     for name, kind, target, desired in surfaces:
-        target = external_path(target)
+        target = validated_target(kind, target)
         if name in record["items"]:
             if target != canonical_target(record["items"][name]):
                 raise ValueError(f"{name} is owned in a different target file; tear it down first")
@@ -104,7 +111,7 @@ def finish_selection(root, raw, journal, record):
 def apply(root, raw, journal, record, name, kind, target, desired):
     if name in record["items"]:
         return settle(root, raw, journal, record, name)
-    target = external_path(target)
+    target = validated_target(kind, target)
     before = read_bytes(target)
     change = apply_edit(kind, before, desired)
     if change is None:

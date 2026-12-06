@@ -163,6 +163,8 @@ class RegistryOwnershipTests(unittest.TestCase):
             self.update()
 
     def test_update_imports_into_existing_profile_owner(self):
+        subprocess.run(["git", "init", "-q", self.profile], check=True)
+        (self.profile / ".gitignore").write_text("/settings.json\n")
         self.apply(self.custom)
         self.rollback()
         self.update()

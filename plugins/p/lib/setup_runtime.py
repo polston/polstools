@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 import sys
 
-from external_state import UnsafePath, fixed_external, fixed_spelling
+from external_state import UnsafePath, fixed_external, fixed_host_config_root, fixed_spelling
 from setup_inventory import bounded, document, recorded_install, strict_json
 
 
@@ -114,7 +114,7 @@ def teardown_owned(root, selection):
         legacy_receipts(journal["legacy_imports"])
     for key, record in journal["installations"].items():
         if selection is None or key == selection:
-            fixed_external(record["config_root"])
+            fixed_host_config_root(record["harness"], record["config_root"])
             # restore_all revalidates each owned target before restoring it.
     return restore_all(root, raw, journal, selection)
 
