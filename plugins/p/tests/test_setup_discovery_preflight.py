@@ -20,6 +20,8 @@ class DiscoveryTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name).resolve()
+        from home_env import home_vars
+        self.enterContext(patch.dict(os.environ, home_vars(self.base)))
         self.repo = self.base / "repo"
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         self.setup = self.base / "setup"
@@ -60,6 +62,35 @@ class DiscoveryTests(unittest.TestCase):
         return subprocess.run([shell, *(["-x"] if trace else []), str(launcher or PLUGIN / "bin/python-launcher"), "-B",
                                (PLUGIN / "bin/p-setup").as_posix(), *options],
                               cwd=cwd, env=env, capture_output=True, timeout=30)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Git installation layout")
+    def test_program_files_git_without_mingw_mount(self):
+        script = (PLUGIN / "bin/python-launcher").read_text()
+        launcher = self.base / "launcher"
+        script = script.replace("if system_utility git; then", "if false; then")
+        script = script.replace("trusted_windows_git /mingw64/bin/git.exe",
+                                "trusted_windows_git /missing/git.exe")
+        launcher.write_bytes(script.encode())
+        env = dict(os.environ, POLSTOOLS_PYTHON=sys.executable)
+        result = self.launcher(["check"], env, launcher=launcher, trace=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn(b"/Git/cmd/git.exe", result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "Windows short path aliases")
+    def test_short_appdata_interpreter(self):
+        import ctypes
+        root = self.base / "application data"
+        candidate = root / "uv/python/fixture/python.exe"
+        candidate.parent.mkdir(parents=True)
+        candidate.write_bytes(b'#!/bin/sh\necho 1\n')
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(root), buffer, len(buffer))
+        if not 0 < length < len(buffer) or "~" not in Path(buffer.value).name:
+            self.skipTest("short name unavailable")
+        env = dict(os.environ, APPDATA=buffer.value, LOCALAPPDATA=buffer.value,
+                   POLSTOOLS_PYTHON="", POLSTOOLS_STATE_DIR=str(self.setup))
+        result = self.launcher(["check"], env)
+        self.assertEqual((0, b"1"), (result.returncode, result.stdout.strip()), result.stderr)
 
     def test_reconcile_uses_recorded_store_with_ambiguous_defaults(self):
         from home_env import home_vars

@@ -50,6 +50,34 @@ system_utility() {
   return 1
 }
 
+# Require the resolved executable to match its known installation path.
+trusted_windows_git() {
+  [ -f "$1" ] && [ -x "$1" ] || return 1
+  resolved=$("$realpath_tool" -e -- "$1") || return 1
+  expected=$("$system_cygpath" -alw "$1") || return 1
+  actual=$("$system_cygpath" -alw "$resolved") || return 1
+  [ "$actual" = "$expected" ] || return 1
+  system_git=$resolved
+}
+
+windows_git() {
+  trusted_windows_git /mingw64/bin/git.exe && return 0
+  for folder in 38 42 28; do
+    base=$("$system_cygpath" -F "$folder") || continue
+    [ -n "$base" ] || continue
+    case $folder in
+      38) locations='cmd mingw64/bin bin' ;;
+      42) locations=cmd ;;
+      28) base=$base/Programs; locations='cmd bin' ;;
+    esac
+    for location in $locations; do
+      candidate=$("$system_cygpath" -u "$base/Git/$location/git.exe") || continue
+      trusted_windows_git "$candidate" && return 0
+    done
+  done
+  return 1
+}
+
 # Use the same read-only check for destinations and candidate executables.
 # Resolve the existing prefix strictly, even when several leaves are missing.
 external_location() {
@@ -330,6 +358,12 @@ setup_python() {
   if [ -n "$trusted_root" ]; then
     # Follow interpreter links only within the selected installation.
     case /$trusted_root/ in */../*) return 0 ;; esac
+    if [ -n "$system_cygpath" ]; then
+      native_candidate=$("$system_cygpath" -alw "$candidate") || return 0
+      candidate=$("$system_cygpath" -u "$native_candidate") || return 0
+      native_root=$("$system_cygpath" -alw "$trusted_root") || return 0
+      trusted_root=$("$system_cygpath" -u "$native_root") || return 0
+    fi
     case $candidate in "$trusted_root"/*) ;; *) return 0 ;; esac
   else
     dir=${candidate%/*}
@@ -393,8 +427,7 @@ for argument in "$@"; do
       if system_utility git; then
         system_git=$utility
       else
-        [ -n "$system_cygpath" ] && [ -x /mingw64/bin/git.exe ] || exit 2
-        system_git=/mingw64/bin/git.exe
+        [ -n "$system_cygpath" ] && windows_git || exit 2
       fi
       setup_destinations "$@" || {
         echo "p-setup requires external state and target paths" >&2
