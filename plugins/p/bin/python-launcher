@@ -98,6 +98,14 @@ external_location() {
   case $answer in 'fatal: not a git repository (or any'*) verified_dir=$external_dir ;; *) return 1 ;; esac
 }
 
+has_workflow_history() {
+  for name in workflow.sqlite workflow.sqlite-journal workflow.sqlite-wal workflow.sqlite-shm \
+              nudge-state.json nudge-state-v2.json; do
+    [ ! -f "$1/workflow/$name" ] || return 0
+  done
+  return 1
+}
+
 setup_destinations() (
   root=${POLSTOOLS_STATE_DIR:-}
   store=
@@ -149,6 +157,11 @@ setup_destinations() (
     profile=$("$system_cygpath" -u "${USERPROFILE:-$("$system_cygpath" -F 40)}") || return 1
   fi
   [ -n "$profile" ] || return 1
+  if [ "$operation" != teardown ]; then
+    state_home=${LOCALAPPDATA:-${XDG_STATE_HOME:-$profile/.local/state}}
+    legacy=${STATUSLINE_STATE_DIR:-$state_home/polstools/statusline}
+    external_location "$legacy" relative && external_location "$legacy/rollback-v1.json" relative || return 1
+  fi
   if [ "$operation" = apply ]; then harness=${harness:-claude}; fi
   case $harness in ''|claude|codex|antigravity) ;; *) return 1 ;; esac
   scoped=
@@ -185,7 +198,8 @@ setup_destinations() (
       base=$RETRO_HOME
     else
       base=$profile/.local/share/retro
-      if [ -d "$profile/.retro" ] && [ -n "$("$ls_tool" -A -- "$profile/.retro")" ]; then
+      if has_workflow_history "$profile/.retro"; then
+        if has_workflow_history "$base"; then return 1; fi
         base=$profile/.retro
       fi
     fi
@@ -266,8 +280,6 @@ for argument in "$@"; do
       realpath_tool=$utility
       system_utility env || exit 2
       env_tool=$utility
-      system_utility ls || exit 2
-      ls_tool=$utility
       system_cygpath=
       if [ -x /usr/bin/cygpath ]; then system_cygpath=/usr/bin/cygpath; fi
       verified_dir=
