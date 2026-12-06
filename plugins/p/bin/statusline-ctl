@@ -388,6 +388,15 @@ def load_ccstatusline(path, raw=_UNREAD):
     return value
 
 
+def edit_widgets(raw, removed, inserted):
+    text = text_of(raw)
+    for item in reversed(removed):
+        text = splice(text, ["lines", item["line"], item["index"]], "remove")
+    for item in sorted(inserted, key=lambda entry: (entry["line"], entry["index"])):
+        text = splice(text, ["lines", item["line"], item["index"]], "insert", item["widget"])
+    return encoded(text, raw)
+
+
 def refresh_widget_command(raw, line, index, command):
     path = ("lines", line, index, "commandPath")
     return encoded(splice(text_of(raw), path, "replace", command), raw)
@@ -652,12 +661,12 @@ def apply_config(legacy_targets=None):
     if codex_text != codex_updated:
         changes.append((target["codex"], encoded(codex_updated, codex_bytes), True, codex_bytes))
     if manage_claude and current_claude != desired_c:
-        claude["statusLine"] = desired_c
-        changes.append(
-            (target["claude"], json.dumps(claude, indent=2, ensure_ascii=False) + "\n", True, claude_bytes)
-        )
+        action = "replace" if "statusLine" in claude else "insert"
+        updated = splice(text_of(claude_bytes), ["statusLine"], action, desired_c)
+        changes.append((target["claude"], encoded(updated, claude_bytes), True, claude_bytes))
     if provider == "ccstatusline" and cc_updated != cc_settings:
-        content = render(cc_updated)
+        _, inserted = set_profile_widget(cc_updated, profile_widget)
+        content = edit_widgets(cc_raw, current_widgets, inserted)
         if len(current_widgets) == 1:
             previous = current_widgets[0]
             if "commandPath" in previous["widget"]:
@@ -795,15 +804,9 @@ def restore_config(legacy_targets=None):
         if manage_claude:
             if claude.get("statusLine") == rollback["applied"]["claude"]:
                 previous = rollback["previous"]["claude"]
-                if previous.get("present"):
-                    claude["statusLine"] = previous.get("value")
-                else:
-                    claude.pop("statusLine", None)
-                changes.append((
-                    target["claude"],
-                    json.dumps(claude, indent=2, ensure_ascii=False) + "\n",
-                    True, claude_bytes,
-                ))
+                action = "replace" if previous.get("present") else "remove"
+                updated = splice(text_of(claude_bytes), ["statusLine"], action, previous.get("value"))
+                changes.append((target["claude"], encoded(updated, claude_bytes), True, claude_bytes))
             else:
                 skipped.append("Claude setting changed after apply")
 
@@ -823,9 +826,9 @@ def restore_config(legacy_targets=None):
             if restored_cc is None:
                 skipped.append("ccstatusline profile widget changed after apply")
             else:
+                _, removed = set_profile_widget(cc_settings, rollback["applied"]["cc_widget"])
                 changes.append((
-                    cc_path,
-                    (json.dumps(restored_cc, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+                    cc_path, edit_widgets(cc_raw, removed, rollback["previous"]["cc_widgets"]),
                     True, cc_raw,
                 ))
         atomic_write_many(changes)
