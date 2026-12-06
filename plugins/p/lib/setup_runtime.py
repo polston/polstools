@@ -111,7 +111,6 @@ def teardown_owned(root, selection):
     raw, journal = load(root)
     if raw is None:
         verify_empty_dispatch(root)
-        return []
     if journal.get("legacy_imports"):
         legacy_receipts(journal["legacy_imports"])
     for key, record in journal["installations"].items():
@@ -164,10 +163,14 @@ def entry():
         return 0
     if args[:1] == ["teardown"]:
         from setup_state import load, setup_lock
-        if len(args) > 2:
+        if args[1:2] == ["--installation-key"] and len(args) == 3:
+            selection = args[2]
+        elif len(args) <= 2:
+            selection = args[1] if len(args) == 2 else None
+        else:
             return 2
         with registry_lock(), setup_lock(root):
-            errors = teardown_owned(root, args[1] if len(args) == 2 else None)
+            errors = teardown_owned(root, selection)
             if not errors and not load(root)[1]["installations"]:
                 update_registry(root, False)
         for issue in errors:

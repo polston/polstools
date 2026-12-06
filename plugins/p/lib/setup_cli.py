@@ -67,8 +67,8 @@ def registration_issues(root, journal):
             continue
         try:
             fixed_external(path)
-        except UnsafePath:
-            # Owned paths are checked against their journal record in diagnostics.
+        except UnsafePath as error:
+            issues.append((f"unsafe {harness} hook configuration ({error})", str(path)))
             continue
         try:
             settings = document(path)
@@ -262,6 +262,14 @@ def selected_store(override=None):
     return external_path(external_path(workflow_root()) / "workflow")
 
 
+def apply_store(args, config, journal):
+    if args.store is None:
+        for _, record in profile_records(journal, args.harness, config):
+            if "store" in record:
+                return fixed_external(record["store"])
+    return selected_store(args.store)
+
+
 def validate_profile(harness, config):
     fixed_external(config)
     files = {"claude": ("settings.json",), "codex": ("hooks.json", "config.toml"),
@@ -295,7 +303,9 @@ def validate_destinations(args, root):
     selections = args.statusline or args.hook or args.terminal
     legacy = args.operation == "reconcile" or (args.operation == "apply" and not selections)
     rollback = legacy and external_path(statusline().paths()["rollback"]).is_file()
-    if args.store is not None or (args.operation == "apply" and selections) or rollback:
+    if args.operation == "apply" and selections:
+        return config, apply_store(args, config, load(root)[1])
+    if args.store is not None or rollback:
         return config, selected_store(args.store)
     return config, None
 
@@ -322,11 +332,10 @@ def apply_selected(args, root, config, store):
     if owner is not None and owner != root:
         raise ValueError(f"{args.harness} profile already owned by setup root {owner}")
     identity = enabled_install(args.harness, config)
-    pin = setup_bundle.pin_python()
     with setup_lock(root):
-        if selected_store(args.store) != store:
-            raise ValueError("workflow store moved during setup")
         raw, journal = load_for_mutation(root)
+        if apply_store(args, config, journal) != store:
+            raise ValueError("workflow store moved during setup")
         key, record = record_for(journal, args.harness, config)
         pointer = Path(identity["root"])
         signature = handler_digest(pointer)
@@ -341,7 +350,7 @@ def apply_selected(args, root, config, store):
             raise ValueError("installed copy changed; reconcile this installation first")
         elif args.store and Path(record["store"]) != store:
             raise ValueError("selected store differs from the existing installation")
-        launcher = setup_bundle.install(root, PLUGIN, pin,
+        launcher = setup_bundle.install(root, PLUGIN, setup_bundle.pin_python(),
                                         include_hook=args.hook or setup_bundle.journal_has_hook(journal))
         surfaces = schedule(args, root, record, key, launcher)
         if enabled_install(args.harness, config) != identity:
@@ -505,9 +514,13 @@ def main(argv=None):
         for key, record in journal["installations"].items():
             print(key, record["harness"], record["config_root"])
         print("Setup directory:", root)
+        issue_paths = {detail for _, detail in issues}
         for harness in HARNESSES:
+            profile = config_root(harness)
+            if str(profile / ("settings.json" if harness == "claude" else "hooks.json")) in issue_paths:
+                continue
             support = "available" if (sys.platform, harness) in HOOKS else "unavailable"
-            print(f"{harness}: {config_root(harness)} (SessionStart {support})")
+            print(f"{harness}: {profile} (SessionStart {support})")
         for name, target in terminal_targets().items():
             print(f"Windows Terminal {name}: {target} (registration " +
                   ("available)" if TERMINAL_VERIFIED else "awaiting native verification)"))
@@ -561,6 +574,8 @@ def mutate(args, root):
             profile = {"harness": args.harness, "config_root": str(config_root(args.harness))}
         return reconcile(root, args.scope, args.legacy_target, profile)
     if not root.exists():
+        if args.installation_key is not None:
+            raise ValueError("unknown installation key: " + args.installation_key)
         return 0
     with setup_lock(root):
         issues = teardown_owned(root, args.installation_key)
