@@ -112,19 +112,19 @@ setup_destinations() (
   harness=
   scope=
   operation=apply
-  check_workflow=true
+  statusline=false
   while [ "$#" -gt 0 ]; do
     arg=$1
     shift
     case $arg in
-      check|teardown) operation=$arg; check_workflow=false ;;
-      reconcile|apply) operation=$arg ;;
+      check|teardown|reconcile|apply) operation=$arg ;;
       --setup-root|--store|--legacy-target|--harness|--scope|--installation-key|--terminal)
         [ "$#" -gt 0 ] || return 1
         arg=$arg=$1
         shift ;;
     esac
     case $arg in
+      --statusline) statusline=true ;;
       --harness=*) harness=${arg#*=} ;;
       --scope=*) scope=${arg#*=} ;;
       --setup-root=*) root=${arg#*=}
@@ -194,8 +194,46 @@ setup_destinations() (
     for file in $host_files; do
       external_location "$config/$file" || return 1
     done
+    if [ "$selected" = claude ] && [ "$operation" = apply ] && "$statusline" &&
+       [ -f "$config/settings.json" ]; then
+      system_utility grep || return 1
+      if "$utility" -q ccstatusline "$config/settings.json"; then
+        system_utility perl || return 1
+        widget=$(WINDOWS_PATHS="$system_cygpath" "$utility" -T -MJSON::PP -MText::ParseWords -0777 -ne '
+          $line = decode_json($_)->{statusLine};
+          exit unless ref($line) eq "HASH";
+          $cmd = $line->{command} // "";
+          exit unless $cmd =~ /ccstatusline/;
+          @args = $ENV{WINDOWS_PATHS}
+              ? ($cmd =~ /(?:"[^"]*"|[^"\s]+)+/g) : shellwords($cmd);
+          for ($i = 0; $i < @args; ++$i) {
+              $arg = $args[$i];
+              if ($arg eq "--config") { $arg = $args[++$i] // ""; }
+              elsif ($arg =~ /^--config=/) { print "equals:"; $arg = substr($arg, 9); }
+              else { next; }
+              $arg =~ s/^"(.*)"$/$1/;
+              die "invalid widget path" unless length $arg;
+              binmode STDOUT, ":encoding(UTF-8)";
+              print $arg;
+              exit;
+          }
+          print "DEFAULT";
+        ' "$config/settings.json") || return 1
+        # The renderer currently uses its default for the equals spelling.
+        case $widget in
+          equals:*) external_location "${widget#equals:}" || return 1; widget=DEFAULT ;;
+        esac
+        if [ "$widget" = DEFAULT ]; then
+          config_home=$profile/.config
+          if [ -z "$system_cygpath" ]; then config_home=${XDG_CONFIG_HOME:-$config_home}; fi
+          widget=${STATUSLINE_CCSTATUSLINE_CONFIG:-$config_home/ccstatusline/settings.json}
+          external_location "${STATUSLINE_CCSTATUSLINE_CONFIG:-$profile/.config/ccstatusline/settings.json}" || return 1
+        fi
+        [ -z "$widget" ] || external_location "$widget" || return 1
+      fi
+    fi
   done
-  if "$check_workflow" && [ -z "$store" ]; then
+  if [ "$operation" = apply ] && [ -z "$store" ]; then
     if [ -n "${RETRO_HOME:-}" ]; then
       base=$RETRO_HOME
     else

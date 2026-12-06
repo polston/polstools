@@ -61,6 +61,28 @@ class DiscoveryTests(unittest.TestCase):
                                (PLUGIN / "bin/p-setup").as_posix(), *options],
                               cwd=cwd, env=env, capture_output=True, timeout=30)
 
+    def test_reconcile_uses_recorded_store_with_ambiguous_defaults(self):
+        from home_env import home_vars
+        from test_setup import LauncherTests
+
+        fixture = LauncherTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        shutil.copytree(PLUGIN, fixture.plugin, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        for manifest in ("plugin.json", ".claude-plugin/plugin.json"):
+            (fixture.plugin / manifest).write_text('{"name":"p","version":"2"}')
+        env = dict(os.environ, **home_vars(self.base))
+        env.update(CLAUDE_CONFIG_DIR=str(fixture.config), POLSTOOLS_STATE_DIR=str(self.setup))
+        env.pop("RETRO_HOME", None)
+        for root in (".retro", ".local/share/retro"):
+            workflow = self.base / root / "workflow"
+            workflow.mkdir(parents=True)
+            (workflow / "workflow.sqlite").touch()
+        for options in (["apply", "--hook", "--store", str(self.base / "store")], ["reconcile"]):
+            result = self.launcher(options, env)
+            self.assertEqual(0, result.returncode, result.stderr)
+
     def test_archive_local_python_never_runs_during_setup(self):
         archive = self.base / "archive"
         bindir = archive / "bin"
@@ -108,6 +130,15 @@ class DiscoveryTests(unittest.TestCase):
                                 for line in result.stderr.splitlines()))
         self.assertGreaterEqual(len(marker.read_text().splitlines()), 1)
         marker.unlink()
+        claude = self.base / "claude"
+        claude.mkdir()
+        widget = (self.repo / "widget settings.json").as_posix()
+        for separator in (" ", "="):
+            command = f'ccstatusline --config{separator}"{widget}"'
+            (claude / "settings.json").write_text(json.dumps({"statusLine": {"command": command}}))
+            result = run(["apply", "--harness", "claude", "--statusline"], CLAUDE_CONFIG_DIR=str(claude))
+            self.assertEqual(2, result.returncode, result.stderr)
+            self.assertFalse(marker.exists())
         bare = self.base / "bare"
         metadata = self.base / "metadata"
         worktree = self.base / "linked"
