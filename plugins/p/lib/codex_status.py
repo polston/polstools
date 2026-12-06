@@ -239,10 +239,24 @@ def restore_codex_status(text, previous):
         prior = _layout(prior_text).status
         if not prior:
             raise ValueError("rollback metadata is missing the prior Codex setting")
-        if prior_items == items:
+        start = text.rfind("\n", 0, status.key) + 1
+        end = _line_end(text, status.end)
+        prior_end = _line_end(prior_text, prior.end)
+        saved_array = prior_text[prior.start:prior.end]
+        if (layout.header is not None and text[start:status.start] == "status_line = "
+                and not text[status.end:end].strip() and prior_end == len(prior_text)
+                and prior_text[len("[tui]\n"):prior.key].strip() == ""):
+            # The managed assignment still owns the whole line. Keep its terminator.
+            newline = "\r\n" if "\r\n" in text else "\n"
+            replacement = raw.rstrip("\r\n").replace("\r\n", "\n").replace("\n", newline)
+            if array != saved_array:
+                _check_comments(array)
+            restored = text[:start] + replacement + text[status.end:]
+        elif prior_items == items:
             return text
-        _check_comments(array)
-        restored = text[:status.start] + prior_text[prior.start:prior.end] + text[status.end:]
+        else:
+            _check_comments(array)
+            restored = text[:status.start] + saved_array + text[status.end:]
     else:
         _check_comments(array)
         if layout.inline is not None:
