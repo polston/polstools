@@ -47,12 +47,15 @@ def import_owned(root, ctl, identified=None, scope=None):
     from setup_inventory import enabled_install
     import setup_bundle
     from workflow_badge import workflow_root
+    verified_update = scope is not None and any("root" in entry for entry in scope)
     unresolved = []
     with setup_lock(root):
         retain_legacy(root, backup, original)
         raw, journal = load(root)
-        signature = digest(original)
-        shared = legacy_receipts(journal.get("legacy_imports", {})).get(signature, {})
+        signature = digest(str(backup).encode("utf-8") + b"\0" + original)
+        receipts = legacy_receipts(journal.get("legacy_imports", {}))
+        shared = receipts.get(signature, {})
+        previous = receipts.get(digest(original), {})
         imported = journal.setdefault("legacy_imports", {}).setdefault(signature, {})
         for harness, kind in (("claude", "claude-status"), ("codex", "codex-status"),
                               ("ccstatusline", "cc-widget")):
@@ -62,21 +65,26 @@ def import_owned(root, ctl, identified=None, scope=None):
             h = "claude" if harness == "ccstatusline" else harness
             if scope is not None and not any(entry["harness"] == h for entry in scope):
                 continue
-            if harness in shared:
-                if harness in historical and shared[harness]["target"] != historical[harness]:
-                    raise ValueError("legacy target contradicts its durable import")
-                continue
             config_file = historical.get(h) or targets[h]
             config = external_path(Path(config_file).parent)
             if scope is not None and not any(
                 entry["harness"] == h and Path(entry["config_root"]) == config for entry in scope
             ):
                 continue
+            if harness in shared:
+                if harness in historical and shared[harness]["target"] != historical[harness]:
+                    raise ValueError("legacy target contradicts its durable import")
+                continue
+            # Older receipts only identify the content. Honor them for their
+            # original target, or until an ambiguous rollback is identified.
+            if harness in previous and (harness not in historical or
+                                        historical[harness] == previous[harness]["target"]):
+                continue
             bound = historical.get(harness)
             target = Path(bound) if bound and Path(bound).is_absolute() else None
             owner = owner_for(root, h, config, target)
             if owner is None:
-                owner = default_setup_root() if scope is not None else root
+                owner = default_setup_root() if verified_update else root
             if owner != root:
                 continue
             if not bound or not Path(bound).is_absolute():
@@ -97,7 +105,7 @@ def import_owned(root, ctl, identified=None, scope=None):
             except (ValueError, OSError, KeyError):
                 unresolved.append(harness)
                 continue
-            if scope is not None and not any(
+            if verified_update and not any(
                 entry["harness"] == h and Path(entry["config_root"]) == config
                 and entry["root"] == identity["root"] and entry["version"] == identity["version"]
                 for entry in scope
