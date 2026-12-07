@@ -459,12 +459,15 @@ class DiscoveryTests(unittest.TestCase):
         default = self.base / ".codex" / releases
         repository = default.parent.parent / "checkout"
         subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        checkout = programs / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
         for spelling, target, accepted in (
             (link, default, True),
             (link, configured / releases, True),
             (link, self.base / ".codex/other", False),
             (link, repository / "bin", False),
             (project / "bin", default, False),
+            (checkout / "bin", default, False),
         ):
             with self.subTest(spelling=spelling, target=target):
                 target.mkdir(parents=True, exist_ok=True)

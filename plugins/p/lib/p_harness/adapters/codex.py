@@ -9,6 +9,7 @@ reinstall.
 """
 from __future__ import annotations
 
+from collections import ChainMap
 from contextlib import contextmanager
 import importlib.util
 import json
@@ -18,7 +19,7 @@ import re
 import subprocess
 import sys
 
-from external_state import UnsafePath, external_path
+from external_state import external_path
 from p_harness import base, common
 from p_harness.common import PARTIAL_SUFFIX, SNAPSHOT_RETENTION_SECONDS  # noqa: F401
 
@@ -252,9 +253,11 @@ class CodexAdapter(base.HarnessAdapter):
             for candidate in extras:
                 try:
                     if Path(found) == candidate or (candidate.is_file() and candidate.samefile(found)):
-                        resolved = external_path(found)
+                        from setup_inventory import checked_codex_executable, windows_codex_roots
+                        roots = windows_codex_roots(ChainMap(ctx.env, os.environ))
+                        resolved = checked_codex_executable(found, roots)
                         return str(resolved) if resolved.is_file() else None
-                except (OSError, UnsafePath):
+                except (OSError, ValueError):
                     return None
         return found
 

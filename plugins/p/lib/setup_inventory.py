@@ -80,6 +80,19 @@ def linux_wrapper_targets(wrapper):
             yield root / "bin/codex"
 
 
+def windows_codex_roots(env):
+    from external_state import windows_install_roots
+    profile = env.get("USERPROFILE") or Path.home()
+    releases = Path("packages/standalone/releases")
+    roots = []
+    for base, suffix in ((profile, Path(".codex") / releases), (env.get("CODEX_HOME"), releases),
+                         (env.get("ProgramFiles"), ""), (env.get("ProgramFiles(x86)"), ""),
+                         (env.get("LOCALAPPDATA"), "Programs"), (env.get("APPDATA"), "npm")):
+        if base and Path(base).is_absolute():
+            roots.append(Path(base) / suffix)
+    return tuple(windows_install_roots(roots))
+
+
 def _codex_install_roots():
     home = Path.home()
     roots = [home / name for name in (
@@ -88,16 +101,8 @@ def _codex_install_roots():
         ".local/share/fnm", ".nix-profile",
     )]
     if os.name == "nt":
-        codex_home = os.environ.get("CODEX_HOME")
-        releases = Path("packages/standalone/releases")
-        roots.append(home / ".codex" / releases)
-        if codex_home and Path(codex_home).is_absolute():
-            roots.append(Path(codex_home) / releases)
-        for variable, suffix in (("ProgramFiles", ""), ("ProgramFiles(x86)", ""),
-                                 ("LOCALAPPDATA", "Programs"), ("APPDATA", "npm")):
-            value = os.environ.get(variable)
-            if value and Path(value).is_absolute():
-                roots.append(Path(value) / suffix)
+        from external_state import windows_install_roots
+        return (*windows_install_roots(roots), *windows_codex_roots(os.environ))
     else:
         roots.extend(map(Path, ("/bin", "/usr/bin", "/usr/lib/node_modules",
                                 "/usr/local/bin", "/usr/local/lib/node_modules",
@@ -106,8 +111,29 @@ def _codex_install_roots():
     return roots
 
 
+def checked_codex_executable(path, roots, cwd=None):
+    from external_state import external_path, fixed_external
+    spelling = Path(path)
+    if not spelling.is_absolute() or ".." in spelling.parts:
+        raise ValueError("invalid reader path")
+    if os.name == "nt":
+        # Check the directory controlling the first link independently of its target.
+        prefix = spelling.parent
+        for part in (*reversed(spelling.parents), spelling):
+            if part.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                prefix = part.parent
+                break
+        spelling = fixed_external(prefix)
+    resolved = external_path(path)
+    for location in (spelling, resolved):
+        if not any(location.is_relative_to(root) and
+                   (cwd is None or not location.is_relative_to(cwd) or cwd in root.parents)
+                   for root in roots):
+            raise ValueError("reader outside installation roots")
+    return resolved
+
+
 def codex_inventory_reader():
-    from external_state import external_path, fixed_spelling, windows_install_roots
     linux = sys.platform.startswith("linux")
     executable = "codex.exe" if os.name == "nt" and not linux else "codex"
     candidates = [os.environ.get("P_UPDATE_CODEX")]
@@ -118,34 +144,12 @@ def codex_inventory_reader():
         candidates.extend(windows_candidates())
     cwd = Path.cwd().resolve()
     roots = _codex_install_roots()
-    if os.name == "nt":
-        roots = tuple(windows_install_roots(roots))
-
-    def checked(path):
-        spelling = Path(path)
-        if ".." in spelling.parts:
-            raise ValueError("project-local reader")
-        if os.name == "nt":
-            # Establish where the spelling enters a junction before trusting its target.
-            prefix = spelling
-            for part in (*reversed(spelling.parents), spelling):
-                if part.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                    prefix = part.parent
-                    break
-            spelling = fixed_spelling(prefix, prefix.resolve(strict=True))
-        resolved = external_path(path)
-        for location in (spelling, resolved):
-            if not any(location.is_relative_to(root) and
-                       (not location.is_relative_to(cwd) or cwd in root.parents)
-                       for root in roots):
-                raise ValueError("reader outside installation roots")
-        return resolved
 
     for path in candidates:
         if not path or not Path(path).is_absolute():
             continue
         try:
-            candidate = checked(path)
+            candidate = checked_codex_executable(path, roots, cwd)
             if not candidate.is_file() or (linux and not os.access(candidate, os.X_OK)):
                 continue
             with candidate.open("rb") as file:
@@ -157,7 +161,7 @@ def codex_inventory_reader():
                     try:
                         if not target.is_file():
                             continue
-                        native = checked(target)
+                        native = checked_codex_executable(target, roots, cwd)
                         if os.access(native, os.X_OK):
                             with native.open("rb") as handle:
                                 if handle.read(4) == b"\x7fELF":

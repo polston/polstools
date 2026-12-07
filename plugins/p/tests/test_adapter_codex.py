@@ -135,13 +135,37 @@ class LocateTests(Base):
                 values = {"LOCALAPPDATA": str(appdata), "PATH": str(path), "P_UPDATE_CODEX": ""}
                 with self.subTest(repository=repository, appdata=appdata, path=path), patched_env(values):
                     ctx = self.ctx()
-                    ctx.env = values
+                    ctx.env = dict(values, CODEX_HOME=str(self.root / ".codex"))
                     found = ADAPTER.locate(ctx)
                     if repository:
                         self.assertIsNone(found)
                     else:
                         self.assertEqual(str(binary.resolve()), found)
                         self.assertEqual(binary.resolve(), fixed_external(found))
+
+    @unittest.skipUnless(os.name == "nt", "Windows standalone installer junction")
+    def test_fallback_rejects_untrusted_target_and_repository_prefix(self):
+        local = self.root / "local"
+        values = {"LOCALAPPDATA": str(local), "CODEX_HOME": str(self.codex_home),
+                  "PATH": str(self.root), "P_UPDATE_CODEX": ""}
+        candidate, = codex.windows_candidates(values)
+        candidate.parent.parent.mkdir(parents=True)
+        release = self.codex_home / "packages/standalone/releases/test/bin"
+        for target in (self.root / "downloads", release):
+            with self.subTest(target=target):
+                target.mkdir(parents=True)
+                (target / "codex.exe").write_bytes(b"MZ")
+                if target == release:
+                    subprocess.run(["git", "init", "-q", str(candidate.parent.parent)], check=True)
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", candidate.parent, target],
+                               check=True, capture_output=True)
+                try:
+                    with patched_env(values):
+                        ctx = self.ctx()
+                        ctx.env = values
+                        self.assertIsNone(ADAPTER.locate(ctx))
+                finally:
+                    candidate.parent.rmdir()
 
     @unittest.skipUnless(os.name == "nt", "the fallback applies on Windows")
     def test_windows_fallback_candidate_is_found(self):
