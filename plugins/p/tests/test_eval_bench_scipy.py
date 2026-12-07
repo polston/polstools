@@ -187,6 +187,31 @@ class EvalBenchScipyOracleTests(unittest.TestCase):
         self.assertAlmostEqual(max(0.0, est - t_crit * se), got["ci_lower"], delta=1e-4)
         self.assertAlmostEqual(min(1.0, est + t_crit * se), got["ci_upper"], delta=1e-4)
 
+    @requires("scipy")
+    def test_poisson_rate_ci_matches_scipy_chi2(self):
+        from scipy import stats
+
+        for alpha in (0.05, 0.01):
+            for k in (0, 1, 2, 5, 25, 250, 2500):
+                for n in (1, 36, 162, 1000):
+                    with self.subTest(alpha=alpha, k=k, n=n):
+                        exp_two_lo = 0.0 if k == 0 else float(stats.chi2.ppf(alpha / 2.0, 2 * k)) / 2.0
+                        exp_two_hi = float(stats.chi2.ppf(1.0 - alpha / 2.0, 2 * (k + 1))) / 2.0
+                        exp_one_lo = 0.0 if k == 0 else float(stats.chi2.ppf(alpha, 2 * k)) / 2.0
+                        exp_one_hi = float(stats.chi2.ppf(1.0 - alpha, 2 * (k + 1))) / 2.0
+
+                        self.assertAlmostEqual(exp_two_lo, self.bench._poisson_mean_lower(k, alpha / 2.0), delta=1e-9)
+                        self.assertAlmostEqual(exp_two_hi, self.bench._poisson_mean_upper(k, alpha / 2.0), delta=1e-9)
+                        self.assertAlmostEqual(exp_one_lo, self.bench._poisson_mean_lower(k, alpha), delta=1e-9)
+                        self.assertAlmostEqual(exp_one_hi, self.bench._poisson_mean_upper(k, alpha), delta=1e-9)
+
+                        got = self.bench.poisson_rate_ci(k, n, alpha=alpha)
+                        self.assertEqual("garwood_exact_poisson", got["method"])
+                        self.assertAlmostEqual(exp_two_lo / n, got["ci_lower"], delta=1e-6)
+                        self.assertAlmostEqual(exp_two_hi / n, got["ci_upper"], delta=1e-6)
+                        self.assertAlmostEqual(exp_one_lo / n, got["one_sided_lower"], delta=1e-6)
+                        self.assertAlmostEqual(exp_one_hi / n, got["one_sided_upper"], delta=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

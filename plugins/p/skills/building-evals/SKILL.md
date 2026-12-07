@@ -87,7 +87,7 @@ before its scores can justify changing a prompt, skill, or workflow:
      `>= 100` total independent agent evaluations for multi-case benchmarks)
      when fanning out parallel workers.
    - Score with
-     `<python> <skill-root>/scripts/eval_bench.py score-ab --results <results.json> [--suite-role dev_diagnostic|release_gate] [--betting mixture|agrapa|hedged_capital] [--f-beta <BETA>]`
+     `<python> <skill-root>/scripts/eval_bench.py score-ab --results <results.json> [--suite-role dev_diagnostic|release_gate] [--betting mixture|agrapa|hedged_capital] [--f-beta <BETA>] [--guardrail-non-inferiority-margin <DELTA>]`
      to compute Wilson 95% confidence intervals, Newcombe-Wilson difference CIs,
      exact two-sided Fisher p-values, case-level exact paired sign-flip
      permutation p-values (valid under intra-case correlation), anytime-valid
@@ -99,16 +99,22 @@ before its scores can justify changing a prompt, skill, or workflow:
      cost-efficiency gating
      (`--non-inferiority-margin <delta> --min-cost-reduction <frac>`, enabling
      `efficiency_supported` with optional Tango paired score test), optional
-     exact hypergeometric combinatorial ensemble expectations
+     guardrail non-inferiority gating
+     (`--guardrail-non-inferiority-margin <delta>` in `[0.0, 0.2]`, default
+     `0.0` strict zero-tolerance; when `> 0`, checks one-sided Newcombe /
+     Garwood-MOVER bounds plus `release_gate` case-cluster bounds for FP rates
+     and clean specificity while keeping `harmful_fixes`, missing clean trials,
+     and `precision_supported` strictly zero-tolerance), optional exact
+     hypergeometric combinatorial ensemble expectations
      (`--ensemble-draw <K> --ensemble-mode {pure,hybrid}`, e.g. `4 Core` vs.
      `4 Candidate` or `2 Core + 2 Lens`), rate-normalized guardrails, and a
      per-case/per-defect flip table.
    - Stream/early-stop checks: run
-     `<python> <skill-root>/scripts/eval_bench.py sequential-check --results <results.json> [--split all|heldout|dev --margin 0.0 --alpha 0.05 --suite-role dev_diagnostic|release_gate --betting mixture|agrapa|hedged_capital]`
+     `<python> <skill-root>/scripts/eval_bench.py sequential-check --results <results.json> [--split all|heldout|dev --margin 0.0 --alpha 0.05 --suite-role dev_diagnostic|release_gate --betting mixture|agrapa|hedged_capital --guardrail-non-inferiority-margin <DELTA>]`
      after any batch of cases to decide `stop_supported`, `stop_regression`, or
      `continue` without inflating Type I error from peeking.
    - Generate a zero-dependency interactive HTML report with
-     `<python> <skill-root>/scripts/eval_bench.py report --results <results.json> [--suite <suite.json> --weak-recall <rate> --non-inferiority-margin <delta> --suite-role dev_diagnostic|release_gate --betting mixture|agrapa|hedged_capital --f-beta <BETA>] --out <report.html>`
+     `<python> <skill-root>/scripts/eval_bench.py report --results <results.json> [--suite <suite.json> --weak-recall <rate> --non-inferiority-margin <delta> --guardrail-non-inferiority-margin <delta> --suite-role dev_diagnostic|release_gate --betting mixture|agrapa|hedged_capital --f-beta <BETA>] --out <report.html>`
      to visually inspect ceiling saturation, dev vs. held-out CIs, exact Fisher
      tail bars, case-level paired deltas, anytime-valid e-value curves & CS,
      FDR/reliability/item diagnostics, non-inferiority/cost panels, and
