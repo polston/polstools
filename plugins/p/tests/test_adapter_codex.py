@@ -110,6 +110,40 @@ class LocateTests(Base):
         self.assertEqual([expected], [Path(p) for p in codex.windows_candidates({"LOCALAPPDATA": str(local)})])
 
     @unittest.skipUnless(os.name == "nt", "the fallback applies on Windows")
+    def test_standalone_junction_on_path_and_as_fallback(self):
+        import ctypes
+        from external_state import fixed_external
+
+        local = self.root / "local-application-data"
+        candidate, = codex.windows_candidates({"LOCALAPPDATA": str(local)})
+        candidate.parent.parent.mkdir(parents=True)
+        release = self.root / ".codex/packages/standalone/releases/0.1.0-win"
+        binary = release / "bin/codex.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"MZ")
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", candidate.parent, binary.parent],
+                       check=True, capture_output=True)
+        short = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(local), short, len(short))
+        self.assertTrue(0 < size < len(short))
+        short_bin = Path(short.value) / candidate.parent.relative_to(local)
+        for repository in (False, True):
+            if repository:
+                subprocess.run(["git", "init", "-q", str(release)], check=True)
+            for appdata, path in ((local, self.root), (local, candidate.parent),
+                                  (local, short_bin), (short.value, candidate.parent)):
+                values = {"LOCALAPPDATA": str(appdata), "PATH": str(path), "P_UPDATE_CODEX": ""}
+                with self.subTest(repository=repository, appdata=appdata, path=path), patched_env(values):
+                    ctx = self.ctx()
+                    ctx.env = values
+                    found = ADAPTER.locate(ctx)
+                    if repository:
+                        self.assertIsNone(found)
+                    else:
+                        self.assertEqual(str(binary.resolve()), found)
+                        self.assertEqual(binary.resolve(), fixed_external(found))
+
+    @unittest.skipUnless(os.name == "nt", "the fallback applies on Windows")
     def test_windows_fallback_candidate_is_found(self):
         local = self.root / "local"
         found = local / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe"

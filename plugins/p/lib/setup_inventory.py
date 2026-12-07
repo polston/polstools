@@ -6,6 +6,7 @@ import sys
 import subprocess
 import json
 import os
+import stat
 from pathlib import Path
 import tomllib
 
@@ -87,6 +88,11 @@ def _codex_install_roots():
         ".local/share/fnm", ".nix-profile",
     )]
     if os.name == "nt":
+        codex_home = os.environ.get("CODEX_HOME")
+        releases = Path("packages/standalone/releases")
+        roots.append(home / ".codex" / releases)
+        if codex_home and Path(codex_home).is_absolute():
+            roots.append(Path(codex_home) / releases)
         for variable, suffix in (("ProgramFiles", ""), ("ProgramFiles(x86)", ""),
                                  ("LOCALAPPDATA", "Programs"), ("APPDATA", "npm")):
             value = os.environ.get(variable)
@@ -101,7 +107,7 @@ def _codex_install_roots():
 
 
 def codex_inventory_reader():
-    from external_state import external_path, fixed_external, windows_install_roots
+    from external_state import external_path, fixed_spelling, windows_install_roots
     linux = sys.platform.startswith("linux")
     executable = "codex.exe" if os.name == "nt" and not linux else "codex"
     candidates = [os.environ.get("P_UPDATE_CODEX")]
@@ -117,10 +123,18 @@ def codex_inventory_reader():
 
     def checked(path):
         spelling = Path(path)
-        resolved = fixed_external(spelling) if os.name == "nt" else external_path(spelling)
-        for location in ((resolved,) if os.name == "nt" else (spelling, resolved)):
-            if ".." in location.parts:
-                raise ValueError("project-local reader")
+        if ".." in spelling.parts:
+            raise ValueError("project-local reader")
+        if os.name == "nt":
+            # Establish where the spelling enters a junction before trusting its target.
+            prefix = spelling
+            for part in (*reversed(spelling.parents), spelling):
+                if part.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    prefix = part.parent
+                    break
+            spelling = fixed_spelling(prefix, prefix.resolve(strict=True))
+        resolved = external_path(path)
+        for location in (spelling, resolved):
             if not any(location.is_relative_to(root) and
                        (not location.is_relative_to(cwd) or cwd in root.parents)
                        for root in roots):
