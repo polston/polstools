@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.42.0] (2026-12-08)
+
+### Features
+
+- **building-evals**: add opt-in guardrail non-inferiority margin
+
 ## [1.41.1] (2026-12-06)
 
 ### Bug Fixes
