@@ -50,6 +50,8 @@ CODE_EXTS = frozenset({".py", ".sh", ".ps1", ".js", ".ts", ".tsx", ".go", ".rs",
 DEFAULT_MIN_REPLICATES = 6
 DEFAULT_CEILING_MAX_WEAK_RECALL = 0.85
 DEFAULT_MIN_COST_REDUCTION = 0.15
+DEFAULT_GUARDRAIL_NON_INFERIORITY_MARGIN = 0.0
+MAX_GUARDRAIL_NON_INFERIORITY_MARGIN = 0.20
 DEFAULT_VERIFY_LIMIT = 10
 DEFAULT_VERIFY_TIMEOUT = 60
 DEFAULT_E_LAMBDAS = (0.05, 0.15, 0.30, 0.50, 0.75)
@@ -1619,6 +1621,19 @@ def _require_nonneg_float(value: object, label: str) -> float:
     return float(value)
 
 
+def _require_guardrail_margin(value: object) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not (0.0 <= float(value) <= MAX_GUARDRAIL_NON_INFERIORITY_MARGIN)
+    ):
+        raise ValueError(
+            f"guardrail_non_inferiority_margin must lie in [0.0, {MAX_GUARDRAIL_NON_INFERIORITY_MARGIN}]"
+        )
+    return float(value)
+
+
 def plan_replicates(
     *,
     cases: int,
@@ -1831,6 +1846,23 @@ def wilson_ci(hits: int, total: int, z: float = 1.959964) -> tuple[float, float]
     return (round(lo, 4), round(hi, 4))
 
 
+def _newcombe_one_sided_lower(
+    hits_a: int,
+    total_a: int,
+    hits_b: int,
+    total_b: int,
+    alpha: float,
+) -> float:
+    """Unrounded one-sided (1 - alpha) Newcombe-Wilson lower bound on (p_B - p_A)."""
+    z_one = NormalDist().inv_cdf(1.0 - alpha)
+    pa = hits_a / total_a
+    pb = hits_b / total_b
+    delta = pb - pa
+    _, ua1 = _wilson_bounds(hits_a, total_a, z_one)
+    lb1, _ = _wilson_bounds(hits_b, total_b, z_one)
+    return max(-1.0, delta - math.sqrt((pb - lb1) ** 2 + (ua1 - pa) ** 2))
+
+
 def newcombe_score_ci(
     hits_a: int,
     total_a: int,
@@ -1848,9 +1880,7 @@ def newcombe_score_ci(
         raise ValueError("invalid hits/total counts for newcombe_score_ci")
     alpha = _require_open_unit_float(alpha, "alpha")
 
-    nd = NormalDist()
-    z_two = nd.inv_cdf(1.0 - alpha / 2.0)
-    z_one = nd.inv_cdf(1.0 - alpha)
+    z_two = NormalDist().inv_cdf(1.0 - alpha / 2.0)
     pa = hits_a / total_a
     pb = hits_b / total_b
     delta = pb - pa
@@ -1859,10 +1889,7 @@ def newcombe_score_ci(
     lb2, ub2 = _wilson_bounds(hits_b, total_b, z_two)
     ci_lo = max(-1.0, delta - math.sqrt((pb - lb2) ** 2 + (ua2 - pa) ** 2))
     ci_hi = min(1.0, delta + math.sqrt((ub2 - pb) ** 2 + (pa - la2) ** 2))
-
-    _, ua1 = _wilson_bounds(hits_a, total_a, z_one)
-    lb1, _ = _wilson_bounds(hits_b, total_b, z_one)
-    one_sided_lo = max(-1.0, delta - math.sqrt((pb - lb1) ** 2 + (ua1 - pa) ** 2))
+    one_sided_lo = _newcombe_one_sided_lower(hits_a, total_a, hits_b, total_b, alpha)
 
     return {
         "delta": round(delta, 4),
@@ -1947,6 +1974,376 @@ def tango_paired_noninferiority(
         "ci_upper": round(ci_hi, 4),
         "method": "tango_paired_score",
     }
+
+
+def _gammainc_pq(a: float, x: float) -> tuple[float, float]:
+    """Regularized incomplete gamma pair (P(a, x), Q(a, x)) for a > 0, x >= 0."""
+    if x <= 0.0:
+        return (0.0, 1.0)
+    log_pref = -x + a * math.log(x) - math.lgamma(a)
+    pref = 0.0 if log_pref < -745.0 else math.exp(log_pref)
+    max_iter = max(1000, int(12.0 * math.sqrt(a)) + 200)
+    if x < a + 1.0:
+        ap = a
+        term = 1.0 / a
+        total = term
+        for _ in range(max_iter):
+            ap += 1.0
+            term *= x / ap
+            total += term
+            if abs(term) <= abs(total) * 1e-15:
+                break
+        p = min(1.0, max(0.0, pref * total))
+        return (p, 1.0 - p)
+    tiny = 1e-300
+    b = x + 1.0 - a
+    c = 1.0 / tiny
+    d = 1.0 / (b if abs(b) >= tiny else tiny)
+    h = d
+    for i in range(1, max_iter + 1):
+        an = -i * (i - a)
+        b += 2.0
+        d = an * d + b
+        if abs(d) < tiny:
+            d = tiny
+        c = b + an / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) <= 1e-15:
+            break
+    q = min(1.0, max(0.0, pref * h))
+    return (1.0 - q, q)
+
+
+def _poisson_mean_lower(events: int, tail_p: float) -> float:
+    """Exact Garwood Poisson lower mean limit at lower tail probability tail_p."""
+    if events == 0:
+        return 0.0
+    if events == 1:
+        return -math.log(1.0 - tail_p)
+    lo = 0.0
+    hi = float(events)
+    while _gammainc_pq(float(events), hi)[0] < tail_p:
+        lo = hi
+        hi *= 2.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if _gammainc_pq(float(events), mid)[0] < tail_p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _poisson_mean_upper(events: int, tail_p: float) -> float:
+    """Exact Garwood Poisson upper mean limit at upper tail probability tail_p."""
+    if events == 0:
+        return -math.log(tail_p)
+    lo = 0.0
+    hi = float(events + 1)
+    a = float(events + 1)
+    while _gammainc_pq(a, hi)[1] > tail_p:
+        lo = hi
+        hi *= 2.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if _gammainc_pq(a, mid)[1] > tail_p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def poisson_rate_ci(events: int, exposure: int, *, alpha: float = 0.05) -> dict:
+    """Exact Garwood Poisson rate confidence interval for events over exposure."""
+    _require_nonneg_int(events, "events")
+    _require_nonneg_int(exposure, "exposure")
+    if exposure < 1:
+        raise ValueError("exposure must be >= 1")
+    alpha = _require_open_unit_float(alpha, "alpha")
+    rate = events / exposure
+    ci_lo = _poisson_mean_lower(events, alpha / 2.0) / exposure
+    ci_hi = _poisson_mean_upper(events, alpha / 2.0) / exposure
+    one_lo = _poisson_mean_lower(events, alpha) / exposure
+    one_hi = _poisson_mean_upper(events, alpha) / exposure
+    return {
+        "events": events,
+        "exposure": exposure,
+        "rate": round(rate, 6),
+        "ci_lower": round(ci_lo, 6),
+        "ci_upper": round(ci_hi, 6),
+        "one_sided_lower": round(one_lo, 6),
+        "one_sided_upper": round(one_hi, 6),
+        "alpha": alpha,
+        "method": "garwood_exact_poisson",
+    }
+
+
+def _poisson_rate_diff_bounds(
+    events_a: int,
+    exposure_a: int,
+    events_b: int,
+    exposure_b: int,
+    alpha: float,
+) -> tuple[float, float, float, float, float, float]:
+    """Unrounded Garwood MOVER bounds for Poisson rate difference (rate_B - rate_A)."""
+    rate_a = events_a / exposure_a
+    rate_b = events_b / exposure_b
+    delta = rate_b - rate_a
+    l_a1 = _poisson_mean_lower(events_a, alpha) / exposure_a
+    u_b1 = _poisson_mean_upper(events_b, alpha) / exposure_b
+    one_sided_upper = delta + math.sqrt((u_b1 - rate_b) ** 2 + (rate_a - l_a1) ** 2)
+    l_a2 = _poisson_mean_lower(events_a, alpha / 2.0) / exposure_a
+    u_a2 = _poisson_mean_upper(events_a, alpha / 2.0) / exposure_a
+    l_b2 = _poisson_mean_lower(events_b, alpha / 2.0) / exposure_b
+    u_b2 = _poisson_mean_upper(events_b, alpha / 2.0) / exposure_b
+    ci_lower = delta - math.sqrt((rate_b - l_b2) ** 2 + (u_a2 - rate_a) ** 2)
+    ci_upper = delta + math.sqrt((u_b2 - rate_b) ** 2 + (rate_a - l_a2) ** 2)
+    return (rate_a, rate_b, delta, ci_lower, ci_upper, one_sided_upper)
+
+
+def poisson_rate_diff_upper(
+    events_a: int,
+    exposure_a: int,
+    events_b: int,
+    exposure_b: int,
+    *,
+    alpha: float = 0.05,
+) -> dict:
+    """Newcombe-Garwood MOVER confidence bounds for difference in Poisson event rates (rate_B - rate_A)."""
+    _require_nonneg_int(events_a, "events_a")
+    _require_nonneg_int(exposure_a, "exposure_a")
+    _require_nonneg_int(events_b, "events_b")
+    _require_nonneg_int(exposure_b, "exposure_b")
+    if exposure_a < 1 or exposure_b < 1:
+        raise ValueError("exposure_a and exposure_b must be >= 1")
+    alpha = _require_open_unit_float(alpha, "alpha")
+    rate_a, rate_b, delta, ci_lo, ci_hi, one_upper = _poisson_rate_diff_bounds(
+        events_a, exposure_a, events_b, exposure_b, alpha
+    )
+    return {
+        "arm_a_rate": round(rate_a, 6),
+        "arm_b_rate": round(rate_b, 6),
+        "delta": round(delta, 6),
+        "ci_lower": round(ci_lo, 6),
+        "ci_upper": round(ci_hi, 6),
+        "one_sided_upper": round(one_upper, 6),
+        "alpha": alpha,
+        "method": "garwood_mover_poisson",
+    }
+
+
+def _clean_cluster_one_sided_lower(
+    case_rate_diffs: list[float],
+    ok_a: int,
+    n_a: int,
+    ok_b: int,
+    n_b: int,
+    alpha: float,
+) -> tuple[dict, float | None]:
+    """One-sided (1 - alpha) cluster-t lower bound on clean specificity diff with Jeffreys floor SE."""
+    n_cases = len(case_rate_diffs)
+    if n_cases < 2:
+        return (
+            {
+                "status": "abstained",
+                "n_cases": n_cases,
+                "one_sided_lower": None,
+                "reason": "requires >= 2 independent clean cases",
+            },
+            None,
+        )
+    df = n_cases - 1
+    mean_d = sum(case_rate_diffs) / n_cases
+    var_d = sum((d - mean_d) ** 2 for d in case_rate_diffs) / df
+    se_cluster = math.sqrt(var_d / n_cases)
+    pa_j = (ok_a + 0.5) / (n_a + 1.0)
+    pb_j = (ok_b + 0.5) / (n_b + 1.0)
+    se_j = math.sqrt((pa_j * (1.0 - pa_j)) / (n_a + 1.0) + (pb_j * (1.0 - pb_j)) / (n_b + 1.0))
+    se_used = max(se_cluster, se_j)
+    t_crit_1s = _student_t_quantile(1.0 - alpha, df)
+    lo = max(-1.0, mean_d - t_crit_1s * se_used)
+    return (
+        {
+            "status": "ok",
+            "n_cases": n_cases,
+            "df": df,
+            "mean_delta": round(mean_d, 6),
+            "se_used": round(se_used, 6),
+            "one_sided_lower": round(lo, 6),
+        },
+        lo,
+    )
+
+
+def _fp_cluster_one_sided_upper(
+    case_inc_deltas: list[float],
+    k_a: int,
+    n_a: int,
+    k_b: int,
+    n_b: int,
+    alpha: float,
+) -> tuple[dict, float | None]:
+    """One-sided (1 - alpha) cluster-t upper bound on per-case FP increase with Poisson Jeffreys floor SE."""
+    n_cases = len(case_inc_deltas)
+    if n_cases < 2:
+        return (
+            {
+                "status": "abstained",
+                "n_cases": n_cases,
+                "one_sided_upper": None,
+                "reason": "requires >= 2 independent FP-annotated cases",
+            },
+            None,
+        )
+    df = n_cases - 1
+    mean_d = sum(case_inc_deltas) / n_cases
+    var_d = sum((d - mean_d) ** 2 for d in case_inc_deltas) / df
+    se_cluster = math.sqrt(var_d / n_cases)
+    se_poisson_floor = math.sqrt((k_a + 0.5) / (n_a ** 2) + (k_b + 0.5) / (n_b ** 2))
+    se_used = max(se_cluster, se_poisson_floor)
+    t_crit_1s = _student_t_quantile(1.0 - alpha, df)
+    hi = mean_d + t_crit_1s * se_used
+    return (
+        {
+            "status": "ok",
+            "n_cases": n_cases,
+            "df": df,
+            "mean_delta": round(mean_d, 6),
+            "se_used": round(se_used, 6),
+            "one_sided_upper": round(hi, 6),
+        },
+        hi,
+    )
+
+
+def _eval_clean_guardrail_ni(
+    label: str,
+    ok_a: int,
+    n_a: int,
+    ok_b: int,
+    n_b: int,
+    case_diffs: list[float],
+    has_case_diffs: bool,
+    margin: float,
+    alpha: float,
+    suite_role: str,
+) -> tuple[bool, dict, str | None]:
+    """Evaluate one-sided Newcombe (+ release_gate cluster-t) non-inferiority for clean specificity."""
+    rate_a = ok_a / n_a
+    rate_b = ok_b / n_b
+    delta = rate_b - rate_a
+    nc_lo = _newcombe_one_sided_lower(ok_a, n_a, ok_b, n_b, alpha)
+    cl_summary, cl_lo = (
+        _clean_cluster_one_sided_lower(case_diffs, ok_a, n_a, ok_b, n_b, alpha)
+        if has_case_diffs
+        else (None, None)
+    )
+    point_ok = delta >= -margin - 1e-12
+    pooled_ok = nc_lo >= -margin - 1e-12
+    if suite_role == "release_gate":
+        cluster_ok = has_case_diffs and cl_summary is not None and cl_summary["status"] == "ok" and cl_lo is not None and cl_lo >= -margin - 1e-12
+    else:
+        cluster_ok = True
+    passed = point_ok and pooled_ok and cluster_ok
+    cluster_abstained_only = (
+        not passed
+        and suite_role == "release_gate"
+        and point_ok
+        and pooled_ok
+        and has_case_diffs
+        and cl_summary is not None
+        and cl_summary.get("status") == "abstained"
+    )
+    detail: dict = {
+        "arm_a": f"{ok_a}/{n_a}",
+        "arm_b": f"{ok_b}/{n_b}",
+        "arm_a_rate": round(rate_a, 6),
+        "arm_b_rate": round(rate_b, 6),
+        "delta": round(delta, 6),
+        "newcombe_one_sided_lower": round(nc_lo, 6),
+        "passed": passed,
+    }
+    if cluster_abstained_only:
+        detail["cluster_abstained_only"] = True
+    if cl_summary is not None:
+        detail["cluster_robust"] = cl_summary
+    issue = None
+    if not passed:
+        parts = [f"{ok_a}/{n_a}={round(rate_a, 4)} -> {ok_b}/{n_b}={round(rate_b, 4)}", f"Newcombe 1-sided lower={round(nc_lo, 4)}"]
+        if cl_summary is not None:
+            parts.append(f"cluster lower={round(cl_lo, 4) if cl_lo is not None else cl_summary.get('reason')}")
+        elif suite_role == "release_gate":
+            parts.append("missing split clean_cases for release_gate cluster check")
+        issue = f"{label} exceeded non-inferiority margin -{margin} ({', '.join(parts)})"
+    return passed, detail, issue
+
+
+def _eval_fp_guardrail_ni(
+    label: str,
+    fp_a: int,
+    n_a: int,
+    fp_b: int,
+    n_b: int,
+    case_inc_deltas: list[float] | None,
+    margin: float,
+    alpha: float,
+    suite_role: str,
+) -> tuple[bool, dict, str | None]:
+    """Evaluate one-sided Garwood-MOVER (+ release_gate cluster-t) non-inferiority for FP rates."""
+    _, _, delta, ci_lo, ci_hi, one_upper = _poisson_rate_diff_bounds(fp_a, n_a, fp_b, n_b, alpha)
+    cl_summary, cl_upper = (
+        _fp_cluster_one_sided_upper(case_inc_deltas, fp_a, n_a, fp_b, n_b, alpha)
+        if case_inc_deltas is not None
+        else (None, None)
+    )
+    point_ok = delta <= margin + 1e-12
+    pooled_ok = one_upper <= margin + 1e-12
+    if suite_role == "release_gate":
+        cluster_ok = case_inc_deltas is not None and cl_summary is not None and cl_summary["status"] == "ok" and cl_upper is not None and cl_upper <= margin + 1e-12
+    else:
+        cluster_ok = True
+
+    passed = point_ok and pooled_ok and cluster_ok
+    cluster_abstained_only = (
+        not passed
+        and suite_role == "release_gate"
+        and point_ok
+        and pooled_ok
+        and case_inc_deltas is not None
+        and cl_summary is not None
+        and cl_summary.get("status") == "abstained"
+    )
+    detail: dict = {
+        "arm_a": f"{fp_a}/{n_a}",
+        "arm_b": f"{fp_b}/{n_b}",
+        "arm_a_rate": round(fp_a / n_a, 6),
+        "arm_b_rate": round(fp_b / n_b, 6),
+        "delta": round(delta, 6),
+        "mover_ci": [round(ci_lo, 6), round(ci_hi, 6)],
+        "mover_one_sided_upper": round(one_upper, 6),
+        "passed": passed,
+    }
+    if cluster_abstained_only:
+        detail["cluster_abstained_only"] = True
+    if cl_summary is not None:
+        detail["cluster_robust"] = cl_summary
+
+    issue = None
+    if not passed:
+        parts = [
+            f"{fp_a}/{n_a}={round(fp_a / n_a, 4)} -> {fp_b}/{n_b}={round(fp_b / n_b, 4)}",
+            f"MOVER 1-sided upper={round(one_upper, 4):+}",
+        ]
+        if cl_summary is not None:
+            parts.append(f"cluster upper={f'{round(cl_upper, 4):+}' if cl_upper is not None else cl_summary.get('reason')}")
+        elif suite_role == "release_gate":
+            parts.append("missing complete per-case FP annotations for release_gate cluster check")
+        issue = f"{label} exceeded non-inferiority margin +{margin} ({', '.join(parts)})"
+    return passed, detail, issue
 
 
 def _log_mean_exp(vals: list[float]) -> float:
@@ -2833,6 +3230,7 @@ def score_ab(
     suite_role: str | None = None,
     betting: str = "mixture",
     f_beta: float = 1.0,
+    guardrail_non_inferiority_margin: float = DEFAULT_GUARDRAIL_NON_INFERIORITY_MARGIN,
 ) -> dict:
     """Score multi-replicate A vs. B results with exact statistics, power, non-inferiority, and e-values."""
     if not isinstance(results, dict):
@@ -2861,6 +3259,7 @@ def score_ab(
             raise ValueError("non_inferiority_margin must lie in (0.0, 0.5]")
         non_inferiority_margin = float(non_inferiority_margin)
     min_cost_reduction = _require_open_unit_float(min_cost_reduction, "min_cost_reduction")
+    guardrail_margin = _require_guardrail_margin(guardrail_non_inferiority_margin)
     defects = results.get("defects")
     if not isinstance(defects, list) or not defects:
         raise ValueError("results.defects must be a non-empty list")
@@ -3401,6 +3800,10 @@ def score_ab(
         (c["arm_b_ok"] / c["arm_b_trials"]) - (c["arm_a_ok"] / c["arm_a_trials"])
         for c in parsed_clean_cases
     ]
+    ho_clean_case_rate_diffs = [
+        (c["arm_b_ok"] / c["arm_b_trials"]) - (c["arm_a_ok"] / c["arm_a_trials"])
+        for c in ho_clean_cases
+    ]
     improved_clean_cases = sum(1 for d in clean_case_rate_diffs if d > 1e-12)
     ho_improved_clean_cases = sum(
         1
@@ -3515,29 +3918,9 @@ def score_ab(
     }
 
     guardrail_issues = []
-    if fp_totals_known and fp_rate_b > fp_rate_a + 1e-12:
-        guardrail_issues.append(
-            f"false-positive rate increased ({fp_a}/{agent_runs_a}={round(fp_rate_a, 4)} -> {fp_b}/{agent_runs_b}={round(fp_rate_b, 4)})"
-        )
-    if case_fps:
-        def_fp_a = sum(a_fp for (_, a_fp, _) in case_fps.values())
-        def_fp_b = sum(b_fp for (_, _, b_fp) in case_fps.values())
-        def_n_a = sum(case_runs_a[cid] for cid in case_fps)
-        def_n_b = sum(case_runs_b[cid] for cid in case_fps)
-        if def_fp_b / def_n_b > def_fp_a / def_n_a + 1e-12:
-            guardrail_issues.append(
-                f"defect-case false-positive rate increased ({def_fp_a}/{def_n_a}={round(def_fp_a / def_n_a, 4)} -> {def_fp_b}/{def_n_b}={round(def_fp_b / def_n_b, 4)})"
-            )
-    cc_explicit_fp = [c for c in parsed_clean_cases if c["has_explicit_fp"]]
-    if cc_explicit_fp:
-        cc_fp_a = sum(c["arm_a_fp"] for c in cc_explicit_fp)
-        cc_fp_b = sum(c["arm_b_fp"] for c in cc_explicit_fp)
-        cc_n_a = sum(c["arm_a_trials"] for c in cc_explicit_fp)
-        cc_n_b = sum(c["arm_b_trials"] for c in cc_explicit_fp)
-        if cc_fp_b / cc_n_b > cc_fp_a / cc_n_a + 1e-12:
-            guardrail_issues.append(
-                f"clean-case false-positive rate increased ({cc_fp_a}/{cc_n_a}={round(cc_fp_a / cc_n_a, 4)} -> {cc_fp_b}/{cc_n_b}={round(cc_fp_b / cc_n_b, 4)})"
-            )
+    ni_checks: dict[str, dict] = {}
+    ni_tolerated: list[str] = []
+
     if harm_rate_b > harm_rate_a + 1e-12:
         guardrail_issues.append(
             f"harmful-fix rate increased ({harm_a}/{agent_runs_a}={round(harm_rate_a, 4)} -> {harm_b}/{agent_runs_b}={round(harm_rate_b, 4)})"
@@ -3546,10 +3929,216 @@ def score_ab(
         guardrail_issues.append(
             f"arm B missing clean-negative trials (arm A ran {clean_a_n} clean trials)"
         )
-    elif clean_rate_a is not None and clean_rate_b is not None and clean_rate_b + 1e-9 < clean_rate_a:
-        guardrail_issues.append(f"clean specificity regressed ({round(clean_rate_a, 4)} -> {round(clean_rate_b, 4)})")
-    if ho_clean_rate_a is not None and ho_clean_rate_b is not None and ho_clean_rate_b + 1e-9 < ho_clean_rate_a:
-        guardrail_issues.append(f"held-out clean specificity regressed ({round(ho_clean_rate_a, 4)} -> {round(ho_clean_rate_b, 4)})")
+
+    def_fp_a = sum(a_fp for (_, a_fp, _) in case_fps.values()) if case_fps else 0
+    def_fp_b = sum(b_fp for (_, _, b_fp) in case_fps.values()) if case_fps else 0
+    def_n_a = sum(case_runs_a[cid] for cid in case_fps) if case_fps else 0
+    def_n_b = sum(case_runs_b[cid] for cid in case_fps) if case_fps else 0
+    cc_explicit_fp = [c for c in parsed_clean_cases if c["has_explicit_fp"]]
+    cc_known_fp = (
+        [
+            c for c in parsed_clean_cases
+            if c["has_explicit_fp"] or (c["arm_a_ok"] == c["arm_a_trials"] and c["arm_b_ok"] == c["arm_b_trials"])
+        ]
+        if cc_explicit_fp
+        else []
+    )
+    cc_fp_a = sum(c["arm_a_fp"] for c in cc_known_fp) if cc_known_fp else 0
+    cc_fp_b = sum(c["arm_b_fp"] for c in cc_known_fp) if cc_known_fp else 0
+    cc_n_a = sum(c["arm_a_trials"] for c in cc_known_fp) if cc_known_fp else 0
+    cc_n_b = sum(c["arm_b_trials"] for c in cc_known_fp) if cc_known_fp else 0
+    fp_all_complete = all_defect_cases_have_fp and clean_fp_complete
+
+    if guardrail_margin == 0.0:
+        if fp_totals_known and fp_rate_b > fp_rate_a + 1e-12:
+            guardrail_issues.append(
+                f"false-positive rate increased ({fp_a}/{agent_runs_a}={round(fp_rate_a, 4)} -> {fp_b}/{agent_runs_b}={round(fp_rate_b, 4)})"
+            )
+        if case_fps and def_fp_b / def_n_b > def_fp_a / def_n_a + 1e-12:
+            guardrail_issues.append(
+                f"defect-case false-positive rate increased ({def_fp_a}/{def_n_a}={round(def_fp_a / def_n_a, 4)} -> {def_fp_b}/{def_n_b}={round(def_fp_b / def_n_b, 4)})"
+            )
+        if cc_known_fp and cc_fp_b / cc_n_b > cc_fp_a / cc_n_a + 1e-12:
+            guardrail_issues.append(
+                f"clean-case false-positive rate increased ({cc_fp_a}/{cc_n_a}={round(cc_fp_a / cc_n_a, 4)} -> {cc_fp_b}/{cc_n_b}={round(cc_fp_b / cc_n_b, 4)})"
+            )
+        if clean_rate_a is not None and clean_rate_b is not None and clean_rate_b + 1e-9 < clean_rate_a:
+            guardrail_issues.append(f"clean specificity regressed ({round(clean_rate_a, 4)} -> {round(clean_rate_b, 4)})")
+        if ho_clean_rate_a is not None and ho_clean_rate_b is not None and ho_clean_rate_b + 1e-9 < ho_clean_rate_a:
+            guardrail_issues.append(f"held-out clean specificity regressed ({round(ho_clean_rate_a, 4)} -> {round(ho_clean_rate_b, 4)})")
+    else:
+        def _record_ni(key: str, ok: bool, detail: dict, issue: str | None) -> None:
+            ni_checks[key] = detail
+            if ok:
+                ni_tolerated.append(key)
+            elif issue is not None:
+                guardrail_issues.append(issue)
+
+        def _check_fp_slice(
+            key: str,
+            label: str,
+            items: list[tuple[int, int, int, int]],
+            complete: bool,
+        ) -> None:
+            if not items:
+                return
+            fa = sum(x[0] for x in items)
+            na = sum(x[1] for x in items)
+            fb = sum(x[2] for x in items)
+            nb = sum(x[3] for x in items)
+            if na > 0 and nb > 0 and fb / nb > fa / na + 1e-12:
+                deltas = [(b / rb) - (a / ra) for a, ra, b, rb in items] if complete else None
+                _record_ni(
+                    key,
+                    *_eval_fp_guardrail_ni(
+                        label, fa, na, fb, nb, deltas, guardrail_margin, alpha, resolved_suite_role
+                    ),
+                )
+
+        has_unsplit_clean = (not parsed_clean_cases) and (clean_a_n > 0 or clean_b_n > 0)
+        fp_cluster_all_complete = fp_all_complete and not has_unsplit_clean
+        fp_cluster_ho_complete = fp_ho_complete and not has_unsplit_clean
+
+        if fp_totals_known and fp_rate_b > fp_rate_a + 1e-12:
+            fp_case_inc_all = (
+                [(b_fp / n_b) - (a_fp / n_a) for (_, _, a_fp, n_a, b_fp, n_b) in all_fp_cases]
+                if fp_cluster_all_complete
+                else None
+            )
+            _record_ni(
+                "overall_fp",
+                *_eval_fp_guardrail_ni(
+                    "false-positive rate",
+                    fp_a,
+                    agent_runs_a,
+                    fp_b,
+                    agent_runs_b,
+                    fp_case_inc_all,
+                    guardrail_margin,
+                    alpha,
+                    resolved_suite_role,
+                ),
+            )
+
+        if fp_ho_complete:
+            _check_fp_slice(
+                "heldout_fp",
+                "held-out false-positive rate",
+                [(a_fp, n_a, b_fp, n_b) for (_, sp, a_fp, n_a, b_fp, n_b) in all_fp_cases if sp == "heldout"],
+                fp_cluster_ho_complete,
+            )
+        if case_fps:
+            _check_fp_slice(
+                "defect_fp",
+                "defect-case false-positive rate",
+                [(a_fp, case_runs_a[cid], b_fp, case_runs_b[cid]) for cid, (_, a_fp, b_fp) in case_fps.items()],
+                all_defect_cases_have_fp,
+            )
+            _check_fp_slice(
+                "heldout_defect_fp",
+                "held-out defect-case false-positive rate",
+                [
+                    (a_fp, case_runs_a[cid], b_fp, case_runs_b[cid])
+                    for cid, (sp, a_fp, b_fp) in case_fps.items()
+                    if sp == "heldout"
+                ],
+                ho_defect_fp_complete,
+            )
+        if cc_known_fp:
+            _check_fp_slice(
+                "clean_case_fp",
+                "clean-case false-positive rate",
+                [(c["arm_a_fp"], c["arm_a_trials"], c["arm_b_fp"], c["arm_b_trials"]) for c in cc_known_fp],
+                clean_fp_complete,
+            )
+            _check_fp_slice(
+                "heldout_clean_case_fp",
+                "held-out clean-case false-positive rate",
+                [
+                    (c["arm_a_fp"], c["arm_a_trials"], c["arm_b_fp"], c["arm_b_trials"])
+                    for c in cc_known_fp
+                    if c["split"] == "heldout"
+                ],
+                ho_clean_fp_complete,
+            )
+
+        if resolved_suite_role == "release_gate":
+            if case_fps and not all_defect_cases_have_fp and ("defect_fp" not in ni_checks or ni_checks["defect_fp"].get("passed")):
+                ni_checks["defect_fp_coverage"] = {
+                    "passed": False,
+                    "annotated_cases": len(case_fps),
+                    "total_cases": len(seen_case_splits),
+                }
+                guardrail_issues.append(
+                    f"incomplete defect-case FP annotations ({len(case_fps)}/{len(seen_case_splits)} cases) "
+                    "cannot pass release_gate with guardrail non-inferiority"
+                )
+            unannotated_arm_b_clean_fail = any(
+                (not c["has_explicit_fp"]) and c["arm_b_ok"] < c["arm_b_trials"]
+                for c in parsed_clean_cases
+            )
+            if (cc_explicit_fp or case_fps) and unannotated_arm_b_clean_fail and ("clean_case_fp" not in ni_checks or ni_checks["clean_case_fp"].get("passed")):
+                cc_known_cnt = sum(
+                    1 for c in parsed_clean_cases
+                    if c["has_explicit_fp"] or (c["arm_a_ok"] == c["arm_a_trials"] and c["arm_b_ok"] == c["arm_b_trials"])
+                )
+                ni_checks["clean_case_fp_coverage"] = {
+                    "passed": False,
+                    "annotated_cases": cc_known_cnt,
+                    "total_cases": len(parsed_clean_cases),
+                }
+                guardrail_issues.append(
+                    f"incomplete clean-case FP annotations ({cc_known_cnt}/{len(parsed_clean_cases)} cases) "
+                    "cannot pass release_gate with guardrail non-inferiority"
+                )
+            if (
+                has_explicit_fp_guardrails
+                and fp_b > 0
+                and not fp_cluster_all_complete
+                and ("overall_fp" not in ni_checks or ni_checks["overall_fp"].get("passed"))
+            ):
+                ni_checks["overall_fp_coverage"] = {
+                    "passed": False,
+                    "all_defect_cases_have_fp": all_defect_cases_have_fp,
+                    "clean_fp_complete": clean_fp_complete,
+                    "has_unsplit_clean": has_unsplit_clean,
+                }
+                guardrail_issues.append(
+                    "non-zero arm B aggregate guardrails false positives require complete split-tagged per-case FP annotations "
+                    "in release_gate with guardrail non-inferiority"
+                )
+        if clean_rate_a is not None and clean_rate_b is not None and clean_rate_b + 1e-9 < clean_rate_a:
+            _record_ni(
+                "clean_specificity",
+                *_eval_clean_guardrail_ni(
+                    "clean specificity",
+                    clean_a_ok,
+                    clean_a_n,
+                    clean_b_ok,
+                    clean_b_n,
+                    clean_case_rate_diffs,
+                    bool(parsed_clean_cases),
+                    guardrail_margin,
+                    alpha,
+                    resolved_suite_role,
+                ),
+            )
+        if ho_clean_rate_a is not None and ho_clean_rate_b is not None and ho_clean_rate_b + 1e-9 < ho_clean_rate_a:
+            _record_ni(
+                "heldout_clean_specificity",
+                *_eval_clean_guardrail_ni(
+                    "held-out clean specificity",
+                    ho_clean_a_ok,
+                    ho_clean_a_n,
+                    ho_clean_b_ok,
+                    ho_clean_b_n,
+                    ho_clean_case_rate_diffs,
+                    bool(ho_clean_cases),
+                    guardrail_margin,
+                    alpha,
+                    resolved_suite_role,
+                ),
+            )
 
     underpowered = (min_n_a or 0) < min_replicates or (min_n_b or 0) < min_replicates
     has_heldout = splits["heldout"]["n_defects"] > 0
@@ -3587,7 +4176,6 @@ def score_ab(
             and clean_fisher_p is not None
             and clean_fisher_p < alpha
         )
-    fp_all_complete = all_defect_cases_have_fp and clean_fp_complete
     fp_net_reduced = fp_totals_known and (fp_rate_b < fp_rate_a - 1e-12)
     fp_all_positive = (not fp_all_complete) or (fp_sf_all is not None and fp_sf_all["mean_diff"] > 0)
     fp_ho_sig_win = (
@@ -3854,13 +4442,17 @@ def score_ab(
                     efficiency_gate_issues.append(
                         f"release_gate requires >= 2 held-out costed cases for efficiency_supported (observed {ho_cost_n_cases})"
                     )
-        precision_ready = all_delta >= 0 and heldout_delta >= 0 and (clean_sig_win or fp_ho_sig_win) and not common_gate_issues
+        precision_ready = all_delta >= 0 and heldout_delta >= 0 and (clean_sig_win or fp_ho_sig_win) and not common_gate_issues and not ni_tolerated
+        if precision_candidate and ni_tolerated:
+            precision_gate_issues.append(
+                f"precision_supported requires zero tolerated guardrail degradations (tolerated under margin {guardrail_margin}: {', '.join(ni_tolerated)})"
+            )
         efficiency_ready = efficiency_win and efficiency_stats is not None and not efficiency_gate_issues
     else:
         supported_gate_issues = []
         precision_gate_issues = []
         supported_ready = raw_supported
-        precision_ready = all_delta >= 0 and heldout_delta >= 0 and (clean_sig_win or fp_ho_sig_win)
+        precision_ready = all_delta >= 0 and heldout_delta >= 0 and (clean_sig_win or fp_ho_sig_win) and not ni_tolerated
         efficiency_ready = efficiency_win and efficiency_stats is not None
 
     if underpowered:
@@ -3887,7 +4479,12 @@ def score_ab(
         reason = "no heldout split present; cannot rule out dev overfitting"
     elif supported_ready:
         verdict = "supported"
-        reason = f"statistically significant lift (all delta=+{all_delta}, heldout delta=+{heldout_delta}, Fisher p={p_all}) with clean guardrails"
+        guardrail_note = (
+            f"with guardrails non-inferior within {round(guardrail_margin * 100, 1)} pts"
+            if ni_tolerated
+            else "with clean guardrails"
+        )
+        reason = f"statistically significant lift (all delta=+{all_delta}, heldout delta=+{heldout_delta}, Fisher p={p_all}) {guardrail_note}"
     elif precision_ready:
         verdict = "precision_supported"
         parts = []
@@ -3902,12 +4499,17 @@ def score_ab(
         reason = f"statistically significant precision improvement ({'; '.join(parts)}) with non-inferior recall (all delta={all_delta}, heldout delta={heldout_delta})"
     elif efficiency_ready and efficiency_stats is not None:
         verdict = "efficiency_supported"
+        guardrail_note = (
+            f"and guardrails non-inferior within {round(guardrail_margin * 100, 1)} pts"
+            if ni_tolerated
+            else "and clean guardrails"
+        )
         reason = (
             f"non-inferior within -{round(non_inferiority_margin * 100, 1)} pts margin "
             f"(all Newcombe lower={efficiency_stats['all_newcombe_one_sided_lower']}, "
             f"heldout lower={efficiency_stats['heldout_newcombe_one_sided_lower']}, "
             f"shifted sign-flip p={efficiency_stats['all_shifted_sign_flip']['p_positive']}) "
-            f"with -{round(efficiency_stats['cost_reduction_pct'] * 100, 1)}% {cost_metric} reduction and clean guardrails"
+            f"with -{round(efficiency_stats['cost_reduction_pct'] * 100, 1)}% {cost_metric} reduction {guardrail_note}"
         )
     else:
         if resolved_suite_role == "release_gate":
@@ -3942,6 +4544,12 @@ def score_ab(
                 reason = f"no clear lift over noise (all delta={all_delta}, heldout delta={heldout_delta}, Fisher p={p_all})"
 
     presumption_warnings: list[str] = []
+    if ni_tolerated:
+        presumption_warnings.append(
+            f"Guardrail non-inferiority margin ({guardrail_margin}) tolerated point degradation(s) on: "
+            f"{', '.join(ni_tolerated)} (all one-sided bounds cleared margin at alpha={alpha}); "
+            "inspect guardrails.non_inferiority bounds before shipping."
+        )
     if not fp_totals_known and (case_fps or cc_explicit_fp or clean_a_ok < clean_a_n or clean_b_ok < clean_b_n):
         presumption_warnings.append(
             "Incomplete per-case false-positive reporting (missing defect arm_a_fp/arm_b_fp coverage or clean-case failure FP counts); "
@@ -4125,6 +4733,19 @@ def score_ab(
             "arm_a_clean_specificity": f"{clean_a_ok}/{clean_a_n}" if clean_a_n else "n/a",
             "arm_b_clean_specificity": f"{clean_b_ok}/{clean_b_n}" if clean_b_n else "n/a",
             "issues": guardrail_issues,
+            **(
+                {
+                    "non_inferiority": {
+                        "margin": guardrail_margin,
+                        "alpha": alpha,
+                        "passed": all(c.get("passed", True) for c in ni_checks.values()),
+                        "tolerated": ni_tolerated,
+                        "checks": ni_checks,
+                    }
+                }
+                if guardrail_margin > 0.0
+                else {}
+            ),
         },
         "presumption_warnings": presumption_warnings,
         "per_defect": per_defect,
@@ -4151,6 +4772,7 @@ def sequential_check(
     alpha: float = 0.05,
     suite_role: str | None = None,
     betting: str = "mixture",
+    guardrail_non_inferiority_margin: float = DEFAULT_GUARDRAIL_NON_INFERIORITY_MARGIN,
 ) -> dict:
     """Anytime-valid sequential stopping check over streaming case-level A/B differences."""
     if split not in ("all", "dev", "heldout"):
@@ -4163,8 +4785,16 @@ def sequential_check(
     alpha = _require_open_unit_float(alpha, "alpha")
     if betting not in ("mixture", "agrapa", "hedged_capital"):
         raise ValueError("betting must be 'mixture', 'agrapa', or 'hedged_capital'")
+    guardrail_margin = _require_guardrail_margin(guardrail_non_inferiority_margin)
 
-    scored = score_ab(results, min_replicates=1, alpha=alpha, suite_role=suite_role, betting=betting)
+    scored = score_ab(
+        results,
+        min_replicates=1,
+        alpha=alpha,
+        suite_role=suite_role,
+        betting=betting,
+        guardrail_non_inferiority_margin=guardrail_margin,
+    )
     sp = scored["splits"][split]
     diffs = [item["mean_delta"] for item in sp.get("per_case_deltas", [])]
     e_proc = anytime_e_process(diffs, null_mean=-margin, alpha=alpha, betting=betting)
@@ -4173,9 +4803,23 @@ def sequential_check(
     has_ho = ho_split.get("n_defects", 0) > 0
     ho_regressed = has_ho and ho_split["delta"] < -margin - 1e-12
 
+    ni_info = scored["guardrails"].get("non_inferiority")
+    ni_failed = (
+        [c for c in ni_info.get("checks", {}).values() if not c.get("passed", True)]
+        if ni_info is not None
+        else []
+    )
+    only_cluster_abstained = (
+        bool(guardrail_issues)
+        and ni_info is not None
+        and len(guardrail_issues) == len(ni_failed)
+        and all(c.get("cluster_abstained_only", False) for c in ni_failed)
+    )
+    hard_guardrail_issues = bool(guardrail_issues) and not only_cluster_abstained
+
     action = e_proc["stop_decision"]
     stop_reason = None
-    if guardrail_issues:
+    if hard_guardrail_issues:
         action = "stop_regression"
         stop_reason = "guardrail regression: " + "; ".join(guardrail_issues)
     elif action == "stop_supported":
@@ -4185,6 +4829,9 @@ def sequential_check(
         elif (split == "all" or scored["suite_role"] == "release_gate") and ho_regressed:
             action = "stop_regression"
             stop_reason = f"heldout regressed (delta={ho_split['delta']} < -{margin})"
+        elif only_cluster_abstained:
+            action = "continue"
+            stop_reason = "release_gate guardrail cluster check needs >= 2 independent cases: " + "; ".join(guardrail_issues)
         elif scored["suite_role"] == "release_gate":
             rg_issues: list[str] = []
             if split == "dev":
@@ -4201,6 +4848,8 @@ def sequential_check(
             if rg_issues:
                 action = "continue"
                 stop_reason = "release_gate criteria not yet met: " + "; ".join(rg_issues)
+    elif action == "continue" and only_cluster_abstained:
+        stop_reason = "release_gate guardrail cluster check needs >= 2 independent cases: " + "; ".join(guardrail_issues)
 
     out = {
         "schema_version": 1,
@@ -4214,6 +4863,10 @@ def sequential_check(
         "guardrail_issues": guardrail_issues,
         "e_process": e_proc,
     }
+    if guardrail_margin > 0.0:
+        out["guardrail_non_inferiority_margin"] = guardrail_margin
+        if ni_info is not None:
+            out["guardrail_non_inferiority"] = ni_info
     if stop_reason is not None:
         out["reason"] = stop_reason
     return out
@@ -4629,6 +5282,15 @@ def _parser() -> argparse.ArgumentParser:
         default=1.0,
         help="Positive beta parameter for rate-normalized weighted F_beta inside precision output (default: 1.0)",
     )
+    score.add_argument(
+        "--guardrail-non-inferiority-margin",
+        type=float,
+        default=DEFAULT_GUARDRAIL_NON_INFERIORITY_MARGIN,
+        help=(
+            "Opt-in one-sided non-inferiority margin in [0.0, 0.2] for FP rate and clean specificity guardrails "
+            "(default: 0.0 strict zero-tolerance; harmful fixes and missing clean trials are never relaxed)"
+        ),
+    )
 
     seq = sub.add_parser("sequential-check", help="Anytime-valid sequential e-value stopping check over streaming case-level A/B differences")
     seq.add_argument("--results", type=Path, required=True)
@@ -4642,6 +5304,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Suite strictness tier overriding results.suite_role (default: results.suite_role or dev_diagnostic)",
     )
     seq.add_argument("--betting", choices=("mixture", "agrapa", "hedged_capital"), default="mixture")
+    seq.add_argument(
+        "--guardrail-non-inferiority-margin",
+        type=float,
+        default=DEFAULT_GUARDRAIL_NON_INFERIORITY_MARGIN,
+        help="Opt-in one-sided non-inferiority margin in [0.0, 0.2] for FP/clean guardrails (default: 0.0)",
+    )
 
     rep = sub.add_parser("report", help="Generate a self-contained interactive HTML report explaining stats, power, and presumptions")
     rep.add_argument("--results", type=Path, required=True)
@@ -4658,6 +5326,12 @@ def _parser() -> argparse.ArgumentParser:
     rep.add_argument("--suite-role", choices=("dev_diagnostic", "release_gate"), default=None)
     rep.add_argument("--betting", choices=("mixture", "agrapa", "hedged_capital"), default="mixture")
     rep.add_argument("--f-beta", type=float, default=1.0)
+    rep.add_argument(
+        "--guardrail-non-inferiority-margin",
+        type=float,
+        default=DEFAULT_GUARDRAIL_NON_INFERIORITY_MARGIN,
+        help="Opt-in one-sided non-inferiority margin in [0.0, 0.2] for FP/clean guardrails (default: 0.0)",
+    )
 
     return p
 
@@ -4745,6 +5419,7 @@ def main(argv=None) -> int:
                 alpha=args.alpha,
                 suite_role=args.suite_role,
                 betting=args.betting,
+                guardrail_non_inferiority_margin=args.guardrail_non_inferiority_margin,
             )
             code = 0 if out["recommended_action"] == "stop_supported" else 1
         elif args.command == "report":
@@ -4765,6 +5440,7 @@ def main(argv=None) -> int:
                 suite_role=args.suite_role,
                 betting=args.betting,
                 f_beta=args.f_beta,
+                guardrail_non_inferiority_margin=args.guardrail_non_inferiority_margin,
             )
             weak_recall_val = None
             if args.weak_recall is not None:
@@ -4808,6 +5484,7 @@ def main(argv=None) -> int:
                 suite_role=args.suite_role,
                 betting=args.betting,
                 f_beta=args.f_beta,
+                guardrail_non_inferiority_margin=args.guardrail_non_inferiority_margin,
             )
             code = 0 if out["verdict"] in ("supported", "precision_supported", "efficiency_supported") else 1
     except (ValueError, OSError, UnicodeError, json.JSONDecodeError, subprocess.CalledProcessError) as exc:

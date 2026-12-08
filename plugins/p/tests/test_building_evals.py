@@ -3254,6 +3254,577 @@ class BuildingEvalsTests(unittest.TestCase):
             self.assertEqual(1, len(mined_ren["pairs"]))
             self.assertTrue(mined_ren["pairs"][0]["intro_sha"].startswith(intro_sha))
 
+    def test_guardrail_non_inferiority_margin_gates_and_cli(self):
+        def _make_clean_14(bad_arm_b_ok: int, trials: int = 3, *, fp_bad: int | None = None):
+            rows = []
+            for idx in range(14):
+                is_last = idx == 13
+                ok_b = bad_arm_b_ok if is_last else trials
+                row = {
+                    "case": f"cl{idx + 1}",
+                    "split": "dev" if idx < 2 else "heldout",
+                    "arm_a_ok": trials,
+                    "arm_a_trials": trials,
+                    "arm_b_ok": ok_b,
+                    "arm_b_trials": trials,
+                    "arm_a_fp": 0,
+                    "arm_b_fp": (fp_bad if fp_bad is not None else (trials - ok_b)) if is_last else 0,
+                }
+                rows.append(row)
+            return rows
+
+        def _make_strong_defects(n_cases: int = 12, trials: int = 6):
+            return [
+                {
+                    "case": f"d{i + 1}",
+                    "defect": "k1",
+                    "split": "dev" if i < 2 else "heldout",
+                    "arm_a_hits": 1,
+                    "arm_a_trials": trials,
+                    "arm_b_hits": trials,
+                    "arm_b_trials": trials,
+                    "arm_a_fp": 0,
+                    "arm_b_fp": 0,
+                }
+                for i in range(n_cases)
+            ]
+
+        base = {
+            "suite_role": "release_gate",
+            "defects": _make_strong_defects(),
+            "clean_cases": _make_clean_14(bad_arm_b_ok=2, trials=3),  # 42/42 -> 41/42 overall, 36/36 -> 35/36 heldout
+        }
+
+        # 1. Validation rejects out-of-range, bool, non-finite, and non-numeric margins
+        for bad_margin in (-0.01, 0.201, math.nan, math.inf, True, False, "0.05"):
+            with self.subTest(bad_margin=bad_margin):
+                with self.assertRaises(ValueError):
+                    self.bench.score_ab(base, min_replicates=3, guardrail_non_inferiority_margin=bad_margin)
+                with self.assertRaises(ValueError):
+                    self.bench.sequential_check(base, guardrail_non_inferiority_margin=bad_margin)
+
+        # 2. Default 0.0 preserves exact zero-tolerance regression behavior and omits guardrails.non_inferiority
+        sc_zero = self.bench.score_ab(base, min_replicates=3)
+        self.assertEqual("regression", sc_zero["verdict"])
+        self.assertNotIn("non_inferiority", sc_zero["guardrails"])
+        self.assertTrue(any("held-out clean specificity regressed" in m for m in sc_zero["guardrails"]["issues"]))
+
+        # 3. harmful_fixes and missing Arm B clean trials NEVER relax even at max margin=0.20
+        harm = json.loads(json.dumps(base))
+        harm["clean_cases"][13]["arm_b_ok"] = 3
+        harm["clean_cases"][13]["arm_b_fp"] = 0
+        harm["guardrails"] = {"arm_a_harmful_fixes": 0, "arm_b_harmful_fixes": 1}
+        sc_harm = self.bench.score_ab(harm, min_replicates=3, guardrail_non_inferiority_margin=0.20)
+        self.assertEqual("regression", sc_harm["verdict"])
+        self.assertTrue(any("harmful-fix rate increased" in m for m in sc_harm["guardrails"]["issues"]))
+
+        missing_clean = {
+            "suite_role": "release_gate",
+            "defects": _make_strong_defects(),
+            "guardrails": {"arm_a_clean_ok": 12, "arm_a_clean_trials": 12},
+        }
+        sc_missing = self.bench.score_ab(missing_clean, min_replicates=3, guardrail_non_inferiority_margin=0.20)
+        self.assertEqual("regression", sc_missing["verdict"])
+        self.assertTrue(any("missing clean-negative trials" in m for m in sc_missing["guardrails"]["issues"]))
+
+        # 4. Genuine large regression (27/27 -> 17/27) STILL fails as regression even at max margin=0.20
+        genuine_bad = {
+            "suite_role": "release_gate",
+            "defects": _make_strong_defects(),
+            "clean_cases": [
+                {
+                    "case": f"taint{i + 1}",
+                    "split": "heldout",
+                    "arm_a_ok": 3,
+                    "arm_a_trials": 3,
+                    "arm_b_ok": 1 if i < 5 else 3,  # 17/27 vs 27/27
+                    "arm_b_trials": 3,
+                    "arm_a_fp": 0,
+                    "arm_b_fp": 2 if i < 5 else 0,
+                }
+                for i in range(9)
+            ],
+        }
+        sc_genuine = self.bench.score_ab(genuine_bad, min_replicates=3, guardrail_non_inferiority_margin=0.20)
+        self.assertEqual("regression", sc_genuine["verdict"])
+        self.assertFalse(sc_genuine["guardrails"]["non_inferiority"]["passed"])
+
+        # 5. Small-sample stochastic clean blip (36/36 -> 35/36 heldout): fails at 0.05 & 0.12 (MOVER +0.1318), passes at 0.14
+        sc_05 = self.bench.score_ab(base, min_replicates=3, guardrail_non_inferiority_margin=0.05)
+        self.assertEqual("regression", sc_05["verdict"])
+        self.assertFalse(sc_05["guardrails"]["non_inferiority"]["passed"])
+        sc_12_fail = self.bench.score_ab(base, min_replicates=3, guardrail_non_inferiority_margin=0.12)
+        self.assertEqual("regression", sc_12_fail["verdict"])
+        self.assertFalse(sc_12_fail["guardrails"]["non_inferiority"]["checks"]["heldout_clean_case_fp"]["passed"])
+
+        sc_14 = self.bench.score_ab(base, min_replicates=3, guardrail_non_inferiority_margin=0.14)
+        self.assertEqual("supported", sc_14["verdict"])
+        self.assertTrue(sc_14["guardrails"]["non_inferiority"]["passed"])
+        self.assertEqual([], sc_14["guardrails"]["issues"])
+        self.assertIn("heldout_clean_specificity", sc_14["guardrails"]["non_inferiority"]["tolerated"])
+        self.assertTrue(any("Guardrail non-inferiority margin" in w for w in sc_14["presumption_warnings"]))
+        self.assertIn("guardrails non-inferior within 14.0 pts", sc_14["reason"])
+
+        # 6. Larger-sample stochastic blip (84/84 -> 83/84 across 14 cases): fails at 0.05, passes at 0.07
+        larger = {
+            "suite_role": "release_gate",
+            "defects": _make_strong_defects(trials=6),
+            "clean_cases": _make_clean_14(bad_arm_b_ok=5, trials=6),
+        }
+        self.assertEqual("regression", self.bench.score_ab(larger, min_replicates=3, guardrail_non_inferiority_margin=0.05)["verdict"])
+        sc_72 = self.bench.score_ab(larger, min_replicates=3, guardrail_non_inferiority_margin=0.07)
+        self.assertEqual("supported", sc_72["verdict"])
+
+        # 7. release_gate case-cluster protection + unsplit/incomplete fail-closed + multi-FP per trial safety
+        broken_one_case = {
+            "suite_role": "release_gate",
+            "defects": _make_strong_defects(),
+            "clean_cases": [
+                {
+                    "case": f"cl{i + 1}",
+                    "split": "heldout",
+                    "arm_a_ok": 10,
+                    "arm_a_trials": 10,
+                    "arm_b_ok": 0 if i == 11 else 10,  # 110/120 = 91.7%, cluster mean=-0.083, t_crit*se pushes below -0.20!
+                    "arm_b_trials": 10,
+                    "arm_a_fp": 0,
+                    "arm_b_fp": 10 if i == 11 else 0,
+                }
+                for i in range(12)
+            ],
+        }
+        sc_broken_case = self.bench.score_ab(broken_one_case, min_replicates=3, guardrail_non_inferiority_margin=0.20)
+        self.assertEqual("regression", sc_broken_case["verdict"])
+
+        unsplit_clean = {
+            "suite_role": "release_gate",
+            "defects": _make_strong_defects(),
+            "guardrails": {"arm_a_clean_ok": 72, "arm_a_clean_trials": 72, "arm_b_clean_ok": 71, "arm_b_clean_trials": 72},
+        }
+        sc_unsplit = self.bench.score_ab(unsplit_clean, min_replicates=3, guardrail_non_inferiority_margin=0.10)
+        self.assertEqual("regression", sc_unsplit["verdict"])
+
+        incomplete_fp_agg = {
+            "suite_role": "release_gate",
+            "defects": [
+                {k: v for k, v in row.items() if k not in ("arm_a_fp", "arm_b_fp")}
+                for row in _make_strong_defects()
+            ],
+            "clean_cases": [
+                {k: v for k, v in row.items() if k not in ("arm_a_fp", "arm_b_fp")}
+                for row in _make_clean_14(bad_arm_b_ok=3, trials=3)
+            ],
+            "guardrails": {"arm_a_false_positives": 0, "arm_b_false_positives": 1},
+        }
+        sc_inc_fp = self.bench.score_ab(incomplete_fp_agg, min_replicates=3, guardrail_non_inferiority_margin=0.15)
+        self.assertEqual("regression", sc_inc_fp["verdict"])
+
+        # Multi-FP per trial (> 1.0 FP/trial on one case) must not crash
+        multi_fp_case = {
+            "suite_role": "release_gate",
+            "defects": _make_strong_defects(),
+            "clean_cases": _make_clean_14(bad_arm_b_ok=2, trials=3, fp_bad=5),  # 5 FPs in 3 trials
+        }
+        sc_multifp = self.bench.score_ab(multi_fp_case, min_replicates=3, guardrail_non_inferiority_margin=0.15)
+        self.assertIn(sc_multifp["verdict"], ("regression", "supported"))
+        self.assertIn("clean_case_fp", sc_multifp["guardrails"]["non_inferiority"]["checks"])
+
+        # 8. Anti-gaming: precision_supported is NEVER awarded if any guardrail was tolerated via margin > 0
+        precision_but_def_fp = {
+            "suite_role": "release_gate",
+            "defects": [
+                {
+                    "case": f"d{i + 1}",
+                    "defect": "k1",
+                    "split": "dev" if i < 2 else "heldout",
+                    "arm_a_hits": 4,
+                    "arm_a_trials": 6,
+                    "arm_b_hits": 4,
+                    "arm_b_trials": 6,
+                    "arm_a_fp": 0,
+                    "arm_b_fp": 1 if i == 5 else 0,  # slight defect-case FP uptick (1/72), clean precision improved!
+                }
+                for i in range(12)
+            ],
+            "clean_cases": [
+                {
+                    "case": f"cl{i + 1}",
+                    "split": "heldout",
+                    "arm_a_ok": 2 if i < 6 else 6,
+                    "arm_a_trials": 6,
+                    "arm_b_ok": 6,
+                    "arm_b_trials": 6,
+                    "arm_a_fp": 4 if i < 6 else 0,
+                    "arm_b_fp": 0,
+                }
+                for i in range(12)
+            ],
+        }
+        sc_prec_blocked = self.bench.score_ab(precision_but_def_fp, min_replicates=3, guardrail_non_inferiority_margin=0.10)
+        self.assertNotEqual("precision_supported", sc_prec_blocked["verdict"])
+
+        # 9. Large-N clean specificity (-0.5 pp across 100 cases, 2000/2000 -> 1990/2000) clears 0.05 even with Fisher p < 0.05
+        large_n = {
+            "suite_role": "release_gate",
+            "defects": _make_strong_defects(),
+            "clean_cases": [
+                {
+                    "case": f"ln{i + 1}",
+                    "split": "heldout",
+                    "arm_a_ok": 20,
+                    "arm_a_trials": 20,
+                    "arm_b_ok": 18 if i >= 95 else 20,  # -10/2000 = -0.5 pp across 5/100 cases
+                    "arm_b_trials": 20,
+                    "arm_a_fp": 0,
+                    "arm_b_fp": 2 if i >= 95 else 0,
+                }
+                for i in range(100)
+            ],
+        }
+        sc_large_n = self.bench.score_ab(large_n, min_replicates=3, guardrail_non_inferiority_margin=0.05)
+        self.assertLess(sc_large_n["precision"]["clean_fisher_p"], 0.05)
+        self.assertEqual("supported", sc_large_n["verdict"])
+
+        # 10. CLI end-to-end wiring for score-ab, sequential-check, and report
+        with tempfile.TemporaryDirectory() as tmp:
+            res_p = Path(tmp) / "results.json"
+            html_p = Path(tmp) / "report.html"
+            res_p.write_text(json.dumps(base), encoding="utf-8")
+
+            r_score = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPT_PATH), "score-ab",
+                    "--results", str(res_p), "--min-replicates", "3",
+                    "--guardrail-non-inferiority-margin", "0.14",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_score.returncode, r_score.stderr)
+            self.assertEqual("supported", json.loads(r_score.stdout)["verdict"])
+
+            r_seq_strict = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPT_PATH), "sequential-check",
+                    "--results", str(res_p), "--split", "all",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(1, r_seq_strict.returncode, r_seq_strict.stderr)
+            self.assertEqual("stop_regression", json.loads(r_seq_strict.stdout)["recommended_action"])
+
+            r_seq = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPT_PATH), "sequential-check",
+                    "--results", str(res_p), "--split", "all",
+                    "--guardrail-non-inferiority-margin", "0.14",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_seq.returncode, r_seq.stderr)
+            seq_out = json.loads(r_seq.stdout)
+            self.assertEqual("stop_supported", seq_out["recommended_action"])
+            self.assertEqual(0.14, seq_out["guardrail_non_inferiority_margin"])
+
+            r_rep = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPT_PATH), "report",
+                    "--results", str(res_p), "--min-replicates", "3",
+                    "--guardrail-non-inferiority-margin", "0.14",
+                    "--out", str(html_p),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, r_rep.returncode, r_rep.stderr)
+            html_txt = html_p.read_text(encoding="utf-8")
+            self.assertIn("Guardrail non-inferiority margin", html_txt)
+            self.assertIn("14.0 pts (one-sided)", html_txt)
+            self.assertNotIn("&plusmn;14.0 pts", html_txt)
+            self.assertIn("tolerated:", html_txt)
+            self.assertNotIn("kept false alarms clean", html_txt)
+
+        # 11. Implicit 0/0 FP on 100%-passing clean_cases preserves clean_case_fp denominator & release_gate fails closed when partial
+        implicit_zero_fp = json.loads(json.dumps(base))
+        for row in implicit_zero_fp["clean_cases"][:-1]:
+            row.pop("arm_a_fp", None)
+            row.pop("arm_b_fp", None)
+        sc_implicit = self.bench.score_ab(implicit_zero_fp, min_replicates=3, guardrail_non_inferiority_margin=0.14)
+        self.assertEqual("supported", sc_implicit["verdict"])
+        self.assertEqual("0/42", sc_implicit["guardrails"]["non_inferiority"]["checks"]["clean_case_fp"]["arm_a"])
+        self.assertEqual("1/42", sc_implicit["guardrails"]["non_inferiority"]["checks"]["clean_case_fp"]["arm_b"])
+
+        # Partial clean FP coverage (failing clean case omits arm_a_fp/arm_b_fp) fails closed in release_gate
+        partial_clean_fp = json.loads(json.dumps(implicit_zero_fp))
+        partial_clean_fp["clean_cases"][0]["arm_b_ok"] = 2
+        partial_clean_fp["guardrails"] = {"arm_a_false_positives": 0, "arm_b_false_positives": 2}
+        sc_partial_clean = self.bench.score_ab(partial_clean_fp, min_replicates=3, guardrail_non_inferiority_margin=0.20)
+        self.assertEqual("regression", sc_partial_clean["verdict"])
+
+        # 12. sequential_check treats release_gate cluster abstention (< 2 clean cases, point/pooled within NI) as continue, not stop_regression
+        batch1_abstain = {
+            "suite_role": "release_gate",
+            "defects": _make_strong_defects(n_cases=14, trials=6),
+            "clean_cases": [
+                {
+                    "case": "cl_stream_1",
+                    "split": "heldout",
+                    "arm_a_ok": 50,
+                    "arm_a_trials": 50,
+                    "arm_b_ok": 49,
+                    "arm_b_trials": 50,
+                    "arm_a_fp": 0,
+                    "arm_b_fp": 1,
+                }
+            ],
+        }
+        seq_abstain = self.bench.sequential_check(batch1_abstain, split="heldout", guardrail_non_inferiority_margin=0.12)
+        self.assertEqual("continue", seq_abstain["recommended_action"])
+        self.assertIn("needs >= 2 independent cases", seq_abstain["reason"])
+
+        # Genuine point/pooled regression on 1 clean case STILL returns stop_regression immediately
+        batch1_real_reg = json.loads(json.dumps(batch1_abstain))
+        batch1_real_reg["clean_cases"][0]["arm_b_ok"] = 35
+        batch1_real_reg["clean_cases"][0]["arm_b_fp"] = 15
+        seq_real_reg = self.bench.sequential_check(batch1_real_reg, split="heldout", guardrail_non_inferiority_margin=0.12)
+        self.assertEqual("stop_regression", seq_real_reg["recommended_action"])
+
+        # 13. Garwood-MOVER field uses variable-alpha-safe key 'mover_ci' (no hardcoded 'mover_ci_95')
+        sc_alpha01 = self.bench.score_ab(base, min_replicates=3, alpha=0.01, guardrail_non_inferiority_margin=0.15)
+        self.assertEqual(0.01, sc_alpha01["guardrails"]["non_inferiority"]["alpha"])
+        ov_chk = sc_alpha01["guardrails"]["non_inferiority"]["checks"]["overall_fp"]
+        self.assertIn("mover_ci", ov_chk)
+        self.assertNotIn("mover_ci_95", ov_chk)
+
+        # 14. Partial defect FP coverage (missing aggregate FP & missing arm_a_fp/arm_b_fp on some defect cases) fails closed under release_gate
+        partial_def_fp = {
+            "suite_role": "release_gate",
+            "defects": [
+                {
+                    "case": f"d{i + 1}",
+                    "defect": "k1",
+                    "split": "dev" if i < 2 else "heldout",
+                    "arm_a_hits": 1,
+                    "arm_a_trials": 6,
+                    "arm_b_hits": 6,
+                    "arm_b_trials": 6,
+                    **({"arm_a_fp": 0, "arm_b_fp": 1 if i == 2 else 0} if i < 11 else {}),
+                }
+                for i in range(12)
+            ],
+            "clean_cases": _make_clean_14(bad_arm_b_ok=3, trials=3),
+        }
+        sc_partial_def = self.bench.score_ab(partial_def_fp, min_replicates=3, guardrail_non_inferiority_margin=0.15)
+        self.assertEqual("regression", sc_partial_def["verdict"])
+        self.assertIn("defect_fp", sc_partial_def["guardrails"]["non_inferiority"]["checks"])
+        self.assertFalse(sc_partial_def["guardrails"]["non_inferiority"]["checks"]["defect_fp"]["passed"])
+
+        # 15. sequential_check with e-process stop_regression + only_cluster_abstained keeps stop_regression without abstention reason
+        batch_e_reg = {
+            "suite_role": "release_gate",
+            "defects": [
+                {
+                    "case": f"d{i + 1}",
+                    "defect": "k1",
+                    "split": "dev" if i < 2 else "heldout",
+                    "arm_a_hits": 6,
+                    "arm_a_trials": 6,
+                    "arm_b_hits": 0,
+                    "arm_b_trials": 6,
+                    "arm_a_fp": 0,
+                    "arm_b_fp": 0,
+                }
+                for i in range(14)
+            ],
+            "clean_cases": batch1_abstain["clean_cases"],
+        }
+        seq_e_reg = self.bench.sequential_check(batch_e_reg, split="heldout", guardrail_non_inferiority_margin=0.12)
+        self.assertEqual("stop_regression", seq_e_reg["recommended_action"])
+        self.assertNotIn("needs >= 2 independent cases", seq_e_reg.get("reason") or "")
+
+        # 16. Held-out FP spikes are NEVER masked by dev zero-FP volume or dev FP drops
+        dev_dilutes_ho_clean = {
+            "suite_role": "release_gate",
+            "defects": [
+                {k: v for k, v in row.items() if k not in ("arm_a_fp", "arm_b_fp")}
+                for row in _make_strong_defects()
+            ],
+            "clean_cases": [
+                {"case": f"dcl{i + 1}", "split": "dev", "arm_a_ok": 20, "arm_a_trials": 20, "arm_b_ok": 20, "arm_b_trials": 20, "arm_a_fp": 0, "arm_b_fp": 0}
+                for i in range(20)
+            ] + [
+                {"case": f"hcl{i + 1}", "split": "heldout", "arm_a_ok": 20, "arm_a_trials": 20, "arm_b_ok": 19, "arm_b_trials": 20, "arm_a_fp": 0, "arm_b_fp": 5}
+                for i in range(3)
+            ],
+        }
+        sc_ho_cl_spike = self.bench.score_ab(dev_dilutes_ho_clean, min_replicates=3, guardrail_non_inferiority_margin=0.20)
+        self.assertEqual("regression", sc_ho_cl_spike["verdict"])
+        self.assertIn("heldout_clean_case_fp", sc_ho_cl_spike["guardrails"]["non_inferiority"]["checks"])
+        self.assertFalse(sc_ho_cl_spike["guardrails"]["non_inferiority"]["checks"]["heldout_clean_case_fp"]["passed"])
+
+        dev_drop_hides_ho_def = {
+            "suite_role": "release_gate",
+            "defects": [
+                {"case": f"d_dev_{i + 1}", "defect": "k1", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6, "arm_a_fp": 5, "arm_b_fp": 0}
+                for i in range(2)
+            ] + [
+                {"case": f"d_ho_{i + 1}", "defect": "k1", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6, "arm_a_fp": 0, "arm_b_fp": 2 if i < 4 else 0}
+                for i in range(10)
+            ],
+            "clean_cases": _make_clean_14(bad_arm_b_ok=3, trials=3),
+        }
+        sc_ho_def_spike = self.bench.score_ab(dev_drop_hides_ho_def, min_replicates=3, guardrail_non_inferiority_margin=0.10)
+        self.assertEqual("regression", sc_ho_def_spike["verdict"])
+        self.assertIn("heldout_defect_fp", sc_ho_def_spike["guardrails"]["non_inferiority"]["checks"])
+        self.assertFalse(sc_ho_def_spike["guardrails"]["non_inferiority"]["checks"]["heldout_defect_fp"]["passed"])
+
+        # 17. Unconditional partial FP coverage rejection in release_gate even when annotated subset improved (fp_b <= fp_a)
+        partial_subset_improved = {
+            "suite_role": "release_gate",
+            "defects": _make_strong_defects(),
+            "clean_cases": _make_clean_14(bad_arm_b_ok=3, trials=3),
+        }
+        partial_subset_improved["clean_cases"][12]["arm_a_ok"] = 2
+        partial_subset_improved["clean_cases"][12]["arm_a_fp"] = 1
+        partial_subset_improved["clean_cases"][12]["arm_b_fp"] = 0
+        partial_subset_improved["clean_cases"][13]["arm_b_ok"] = 2
+        partial_subset_improved["clean_cases"][13].pop("arm_a_fp", None)
+        partial_subset_improved["clean_cases"][13].pop("arm_b_fp", None)
+        sc_partial_cov = self.bench.score_ab(partial_subset_improved, min_replicates=3, guardrail_non_inferiority_margin=0.15)
+        self.assertEqual("regression", sc_partial_cov["verdict"])
+        self.assertIn("clean_case_fp_coverage", sc_partial_cov["guardrails"]["non_inferiority"]["checks"])
+
+        # 18. Unsplit legacy 100%-passing clean guardrails omit distorted defect-only cluster bounds under dev_diagnostic and fail closed under release_gate
+        unsplit_legacy_with_fp = {
+            "defects": [
+                {
+                    "case": f"d{i + 1}",
+                    "defect": "k1",
+                    "split": "dev" if i < 2 else "heldout",
+                    "arm_a_hits": 1,
+                    "arm_a_trials": 6,
+                    "arm_b_hits": 6,
+                    "arm_b_trials": 6,
+                    "arm_a_fp": 0,
+                    "arm_b_fp": 1 if i == 21 else 0,
+                }
+                for i in range(22)
+            ],
+            "guardrails": {
+                "arm_a_false_positives": 0,
+                "arm_b_false_positives": 1,
+                "arm_a_clean_ok": 100,
+                "arm_a_clean_trials": 100,
+                "arm_b_clean_ok": 100,
+                "arm_b_clean_trials": 100,
+            },
+        }
+        sc_dev_unsplit = self.bench.score_ab(unsplit_legacy_with_fp, min_replicates=3, suite_role="dev_diagnostic", guardrail_non_inferiority_margin=0.05)
+        self.assertEqual("supported", sc_dev_unsplit["verdict"])
+        self.assertNotIn("cluster_robust", sc_dev_unsplit["guardrails"]["non_inferiority"]["checks"]["overall_fp"])
+        sc_rg_unsplit = self.bench.score_ab(unsplit_legacy_with_fp, min_replicates=3, suite_role="release_gate", guardrail_non_inferiority_margin=0.05)
+        self.assertEqual("regression", sc_rg_unsplit["verdict"])
+
+        # 19. guardrails.non_inferiority.passed reports NI check status independently of hard never-relaxed guardrail failures
+        harm_plus_tolerated = json.loads(json.dumps(base))
+        harm_plus_tolerated["guardrails"] = {"arm_a_harmful_fixes": 0, "arm_b_harmful_fixes": 1}
+        sc_harm_ni = self.bench.score_ab(harm_plus_tolerated, min_replicates=3, guardrail_non_inferiority_margin=0.14)
+        self.assertEqual("regression", sc_harm_ni["verdict"])
+        self.assertTrue(sc_harm_ni["guardrails"]["non_inferiority"]["passed"])
+        self.assertTrue(any("harmful-fix rate increased" in msg for msg in sc_harm_ni["guardrails"]["issues"]))
+
+        # 20. Explicit non-zero aggregate FPs with incomplete split per-case FP coverage fail closed under release_gate even when fp_b <= fp_a
+        agg_masks_ho_partial_clean = {
+            "suite_role": "release_gate",
+            "defects": [
+                {
+                    "case": f"d{i + 1}",
+                    "defect": "k1",
+                    "split": "dev" if i < 2 else "heldout",
+                    "arm_a_hits": 1,
+                    "arm_a_trials": 6,
+                    "arm_b_hits": 6,
+                    "arm_b_trials": 6,
+                    "arm_a_fp": 5 if i == 0 else 0,
+                    "arm_b_fp": 0,
+                }
+                for i in range(12)
+            ],
+            "clean_cases": _make_clean_14(bad_arm_b_ok=2, trials=3),
+            "guardrails": {"arm_a_false_positives": 5, "arm_b_false_positives": 5},
+        }
+        agg_masks_ho_partial_clean["clean_cases"][-1].pop("arm_a_fp", None)
+        agg_masks_ho_partial_clean["clean_cases"][-1].pop("arm_b_fp", None)
+        sc_agg_mask_1 = self.bench.score_ab(agg_masks_ho_partial_clean, min_replicates=3, guardrail_non_inferiority_margin=0.14)
+        self.assertEqual("regression", sc_agg_mask_1["verdict"])
+        self.assertFalse(sc_agg_mask_1["guardrails"]["non_inferiority"]["passed"])
+        self.assertIn("overall_fp_coverage", sc_agg_mask_1["guardrails"]["non_inferiority"]["checks"])
+
+        agg_masks_ho_no_case_fps = {
+            "suite_role": "release_gate",
+            "defects": [
+                {k: v for k, v in row.items() if k not in ("arm_a_fp", "arm_b_fp")}
+                for row in _make_strong_defects()
+            ],
+            "clean_cases": [
+                {k: v for k, v in row.items() if k not in ("arm_a_fp", "arm_b_fp")}
+                for row in _make_clean_14(bad_arm_b_ok=3, trials=3)
+            ],
+            "guardrails": {"arm_a_false_positives": 5, "arm_b_false_positives": 5},
+        }
+        sc_agg_mask_2 = self.bench.score_ab(agg_masks_ho_no_case_fps, min_replicates=3, guardrail_non_inferiority_margin=0.14)
+        self.assertEqual("regression", sc_agg_mask_2["verdict"])
+        self.assertFalse(sc_agg_mask_2["guardrails"]["non_inferiority"]["passed"])
+        self.assertIn("overall_fp_coverage", sc_agg_mask_2["guardrails"]["non_inferiority"]["checks"])
+
+        # 21. Coverage and formatting edge invariants: omitted clean_cases / zero Arm B clean failures skip bogus 0/0 FP coverage;
+        # fp_b == 0 aggregate FPs stay supported; negative cluster upper formats cleanly without "+-"
+        omitted_clean_improving = {
+            "suite_role": "release_gate",
+            "defects": _make_strong_defects(),
+            "guardrails": {
+                "arm_a_clean_ok": 10,
+                "arm_a_clean_trials": 12,
+                "arm_b_clean_ok": 12,
+                "arm_b_clean_trials": 12,
+            },
+        }
+        sc_omit_clean = self.bench.score_ab(omitted_clean_improving, min_replicates=3, guardrail_non_inferiority_margin=0.05)
+        self.assertEqual("supported", sc_omit_clean["verdict"])
+        self.assertNotIn("clean_case_fp_coverage", sc_omit_clean["guardrails"]["non_inferiority"]["checks"])
+
+        clean_b_100pct = {
+            "suite_role": "release_gate",
+            "defects": _make_strong_defects(),
+            "clean_cases": _make_clean_14(bad_arm_b_ok=3, trials=3),
+        }
+        clean_b_100pct["clean_cases"][0]["arm_a_ok"] = 2
+        clean_b_100pct["clean_cases"][0].pop("arm_a_fp", None)
+        clean_b_100pct["clean_cases"][0].pop("arm_b_fp", None)
+        sc_clean_b_100 = self.bench.score_ab(clean_b_100pct, min_replicates=3, guardrail_non_inferiority_margin=0.05)
+        self.assertEqual("supported", sc_clean_b_100["verdict"])
+        self.assertNotIn("clean_case_fp_coverage", sc_clean_b_100["guardrails"]["non_inferiority"]["checks"])
+
+        agg_zero_arm_b_fp = json.loads(json.dumps(agg_masks_ho_no_case_fps))
+        agg_zero_arm_b_fp["guardrails"]["arm_b_false_positives"] = 0
+        sc_agg_zero_b = self.bench.score_ab(agg_zero_arm_b_fp, min_replicates=3, guardrail_non_inferiority_margin=0.14)
+        self.assertEqual("supported", sc_agg_zero_b["verdict"])
+        self.assertNotIn("overall_fp_coverage", sc_agg_zero_b["guardrails"]["non_inferiority"]["checks"])
+
+        neg_ok, _, neg_issue = self.bench._eval_fp_guardrail_ni(
+            "defect-case false-positive rate",
+            1,
+            40,
+            8,
+            40,
+            [-0.5, -0.5, -0.4],
+            0.05,
+            0.05,
+            "release_gate",
+        )
+        self.assertFalse(neg_ok)
+        self.assertIsNotNone(neg_issue)
+        self.assertIn("cluster upper=-", neg_issue)
+        self.assertNotIn("+-", neg_issue)
+
 
 if __name__ == "__main__":
     unittest.main()
