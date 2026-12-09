@@ -140,6 +140,12 @@ class AdequacyReviewContractTests(unittest.TestCase):
         for leaked_history in ("Progress log", "Codex review", "review-fix", "commit `"):
             self.assertNotIn(leaked_history, adr)
 
+    def test_skill_documents_single_pass_and_bounded_re_review_semantics(self):
+        skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("single-pass", skill)
+        self.assertIn("1–2 passes", skill)
+        self.assertIn("correlated blind spots", skill)
+
 
 class AdequacyReviewParityTests(unittest.TestCase):
     @classmethod
@@ -1240,6 +1246,126 @@ class AdequacyReviewParityTests(unittest.TestCase):
         secondary_3 = [marker in req["prompt"] for req in packet_3["canonical"]["review_requests"]]
         self.assertEqual([False, False, True], secondary_3)
 
+    def test_clean_report_with_agreed_suggestions_uses_non_blocking_heading(self):
+        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        sugg_reviews = self._bound_reviews(
+            [
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [
+                        {
+                            "title": "Clarify helper naming",
+                            "issue": "Rename internal helper for clarity.",
+                            "severity": "suggestion",
+                            "where": "helper.py:12",
+                        }
+                    ],
+                },
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [
+                        {
+                            "title": "Clarify helper naming",
+                            "issue": "Helper name is slightly ambiguous.",
+                            "severity": "suggestion",
+                            "where": "helper.py:12",
+                        }
+                    ],
+                },
+            ],
+            packet,
+        )
+        req = self.helper.build_distiller_request(sugg_reviews, packet)
+        clusters = self._bound_clusters(
+            {"clusters": [{"finding_refs": [{"review": 1, "finding": 1}, {"review": 2, "finding": 1}]}]},
+            req,
+        )
+        res = self.helper.distill_reviews(sugg_reviews, clusters, packet=packet)
+        self.assertEqual("suggestion", res["stable"][0]["severity"])
+        self.assertIn("Clean: no important or critical finding reached ensemble agreement.", res["distilled"])
+        self.assertIn("## Agreed suggestions (2+ reviewers; non-blocking)", res["distilled"])
+        self.assertNotIn("## Fix first", res["distilled"])
+
+        empty_reviews = self._bound_reviews(
+            [
+                {"verdict": "good", "unchecked": [], "findings": []},
+                {"verdict": "good", "unchecked": [], "findings": []},
+            ],
+            packet,
+        )
+        empty_req = self.helper.build_distiller_request(empty_reviews, packet)
+        empty_clusters = self._bound_clusters({"clusters": []}, empty_req)
+        empty_res = self.helper.distill_reviews(empty_reviews, empty_clusters, packet=packet)
+        self.assertIn("Clean: no important or critical finding reached ensemble agreement.", empty_res["distilled"])
+        self.assertIn("## Fix first (agreed by 2+ reviewers)\nNone.", empty_res["distilled"])
+
+    def test_overflow_index_lists_omitted_titles_and_unchecked_items(self):
+        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        stable_reviews = self._bound_reviews(
+            [
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [],
+                    "findings": [
+                        {"title": "Stable nit %d" % idx, "issue": "Detail %d." % idx, "severity": "suggestion"}
+                        for idx in range(1, 7)
+                    ],
+                }
+                for _ in range(2)
+            ],
+            packet,
+        )
+        stable_req = self.helper.build_distiller_request(stable_reviews, packet)
+        stable_clusters = self._bound_clusters(
+            {
+                "clusters": [
+                    {"finding_refs": [{"review": 1, "finding": idx}, {"review": 2, "finding": idx}]}
+                    for idx in range(1, 7)
+                ]
+            },
+            stable_req,
+        )
+        stable_res = self.helper.distill_reviews(stable_reviews, stable_clusters, packet=packet)
+        self.assertIn("Additional agreed findings omitted by cap: 1.\nOmitted: Stable nit 6", stable_res["distilled"])
+
+        contested_reviews = self._bound_reviews(
+            [
+                {
+                    "verdict": "has-issues",
+                    "unchecked": [
+                        "Alpha service live HTTP probe did not run.",
+                        "Beta queue failover integration was skipped.",
+                        "Gamma cache eviction benchmark stayed unread.",
+                        "Delta Windows symlink permissions remained unverified.",
+                        "Epsilon migration rollback timing was not measured.",
+                        "Zeta long external telemetry stream integration was never exercised under production backpressure.",
+                    ],
+                    "findings": [
+                        {"title": "Contested note %d" % idx, "issue": "Note %d." % idx, "severity": "suggestion"}
+                        for idx in range(1, 8)
+                    ],
+                },
+                {"verdict": "good", "unchecked": [], "findings": []},
+            ],
+            packet,
+        )
+        contested_req = self.helper.build_distiller_request(contested_reviews, packet)
+        contested_clusters = self._bound_clusters(
+            {"clusters": [{"finding_refs": [{"review": 1, "finding": idx}]} for idx in range(1, 8)]},
+            contested_req,
+        )
+        contested_res = self.helper.distill_reviews(contested_reviews, contested_clusters, packet=packet)
+        self.assertIn(
+            "Additional single-reviewer findings omitted by cap: 2.\nOmitted: Contested note 6; Contested note 7",
+            contested_res["distilled"],
+        )
+        self.assertIn(
+            "Additional unchecked items omitted by cap: 1.\nOmitted: Zeta long external telemetry stream integration was never exercised...",
+            contested_res["distilled"],
+        )
+
 
 class AdequacyReviewInstalledCopyTests(unittest.TestCase):
     @classmethod
@@ -1411,6 +1537,15 @@ class AdequacyReviewInstalledCopyTests(unittest.TestCase):
             ),
             "empty finding separator": lambda value: value["distillation"].update(
                 finding_separator=""
+            ),
+            "missing omitted index placeholder": lambda value: value["distillation"].update(
+                omitted_index_template="Omitted."
+            ),
+            "empty omitted index separator": lambda value: value["distillation"].update(
+                omitted_index_separator=""
+            ),
+            "empty non-blocking stable heading": lambda value: value["distillation"].update(
+                stable_non_blocking_heading="   "
             ),
         }
         for label, mutate in mutations.items():
