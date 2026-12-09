@@ -463,12 +463,15 @@ def load_contract(path=CONTRACT_PATH):
         "summary_line_template",
         "summary_none_label",
         "stable_heading",
+        "stable_non_blocking_heading",
         "contested_heading",
         "filtered_heading",
         "unchecked_heading",
         "stable_omitted_line",
         "contested_omitted_line",
         "unchecked_omitted_line",
+        "omitted_index_template",
+        "omitted_index_separator",
         "heading_template",
         "finding_line_template",
         "verified_agreement_template",
@@ -532,7 +535,11 @@ def load_contract(path=CONTRACT_PATH):
         or severity_schema["enum"] != severity_order
     ):
         raise ContractError("severity order is invalid")
-    separator_fields = {"finding_separator", "verdict_separator"}
+    separator_fields = {
+        "finding_separator",
+        "verdict_separator",
+        "omitted_index_separator",
+    }
     for field in separator_fields:
         if not isinstance(distillation.get(field), str) or not distillation[field]:
             raise ContractError("distillation separator is invalid")
@@ -593,6 +600,9 @@ def load_contract(path=CONTRACT_PATH):
     )
     _validate_template(
         distillation["unchecked_omitted_line"], {"count"}, "unchecked_omitted_line"
+    )
+    _validate_template(
+        distillation["omitted_index_template"], {"items"}, "omitted_index"
     )
     _validate_template(distillation["heading_template"], {"heading"}, "heading")
     _validate_template(
@@ -1338,7 +1348,30 @@ def _dedupe_unchecked(items):
     )
 
 
-def _render_findings(distillation, title, findings, omitted_line=None):
+def _omitted_finding_titles(groups, reviewer_count, severity_rank, title_max_chars):
+    return [
+        _display_finding(
+            item["group"],
+            reviewer_count,
+            severity_rank,
+            title_max_chars,
+            severity_override=item["severity_override"],
+        )["title"]
+        for item in groups
+    ]
+
+
+def _omitted_index_line(distillation, items):
+    if not items:
+        return None
+    return distillation["omitted_index_template"].format(
+        items=distillation["omitted_index_separator"].join(items)
+    )
+
+
+def _render_findings(
+    distillation, title, findings, omitted_line=None, omitted_index_line=None
+):
     lines = [distillation["heading_template"].format(heading=title)]
     if not findings:
         lines.append(distillation["empty_findings_line"])
@@ -1380,6 +1413,8 @@ def _render_findings(distillation, title, findings, omitted_line=None):
     if omitted_line:
         lines.append("")
         lines.append(omitted_line)
+        if omitted_index_line:
+            lines.append(omitted_index_line)
     return lines
 
 
@@ -1535,11 +1570,13 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
     contested_cap = distillation["contested_cap"]
     unchecked_cap = distillation["unchecked_cap"]
     uncapped = set(distillation["stable_uncapped_severities"])
-    stable_selected = [
-        item
-        for idx, item in enumerate(stable_groups)
-        if severity_order[item["ranking"]["severity"]] in uncapped or idx < stable_cap
-    ]
+    stable_selected = []
+    stable_omitted_groups = []
+    for idx, item in enumerate(stable_groups):
+        if severity_order[item["ranking"]["severity"]] in uncapped or idx < stable_cap:
+            stable_selected.append(item)
+        else:
+            stable_omitted_groups.append(item)
     stable = [
         _display_finding(
             item["group"],
@@ -1555,6 +1592,8 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
         )
         for item in stable_selected
     ]
+    contested_selected_groups = contested_groups[:contested_cap]
+    contested_omitted_groups = contested_groups[contested_cap:]
     contested = [
         _display_finding(
             item["group"],
@@ -1563,7 +1602,7 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
             title_max_chars,
             severity_override=item["severity_override"],
         )
-        for item in contested_groups[:contested_cap]
+        for item in contested_selected_groups
     ]
     if unchecked is None:
         unchecked = []
@@ -1573,14 +1612,15 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
     combined_unchecked = [item for review in checked for item in review["unchecked"]]
     combined_unchecked.extend(item.strip() for item in unchecked if item.strip())
     deduped_unchecked = _dedupe_unchecked(combined_unchecked)
-    unchecked_omitted = max(0, len(deduped_unchecked) - unchecked_cap)
+    unchecked_omitted_items = deduped_unchecked[unchecked_cap:]
+    unchecked_omitted = len(unchecked_omitted_items)
     unchecked = deduped_unchecked[:unchecked_cap]
     important = any(
         item["severity"] in distillation["clean_blocking_severities"]
         for item in stable
     )
-    stable_omitted = len(stable_groups) - len(stable_selected)
-    contested_omitted = max(0, len(contested_groups) - contested_cap)
+    stable_omitted = len(stable_omitted_groups)
+    contested_omitted = len(contested_omitted_groups)
     sections = []
     if not important:
         sections.append(distillation["clean_line"])
@@ -1589,15 +1629,31 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
         if stable_omitted
         else None
     )
+    stable_omitted_index_text = _omitted_index_line(
+        distillation,
+        _omitted_finding_titles(
+            stable_omitted_groups, len(checked), severity_rank, title_max_chars
+        ),
+    )
     contested_omitted_text = (
         distillation["contested_omitted_line"].format(count=contested_omitted)
         if contested_omitted
         else None
     )
+    contested_omitted_index_text = _omitted_index_line(
+        distillation,
+        _omitted_finding_titles(
+            contested_omitted_groups, len(checked), severity_rank, title_max_chars
+        ),
+    )
     unchecked_omitted_text = (
         distillation["unchecked_omitted_line"].format(count=unchecked_omitted)
         if unchecked_omitted
         else None
+    )
+    unchecked_omitted_index_text = _omitted_index_line(
+        distillation,
+        [_clip_headline(text, title_max_chars) for text in unchecked_omitted_items],
     )
     verdict_enum = contract["reviewer_schema"]["properties"]["verdict"]["enum"]
     verdict_items = [
@@ -1621,6 +1677,13 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
     ]
     if unchecked_omitted_text:
         unchecked_lines.extend(["", unchecked_omitted_text])
+        if unchecked_omitted_index_text:
+            unchecked_lines.append(unchecked_omitted_index_text)
+    stable_heading = (
+        distillation["stable_heading"]
+        if (important or not stable)
+        else distillation["stable_non_blocking_heading"]
+    )
     section_lines = {
         "summary": _render_summary(
             distillation,
@@ -1631,15 +1694,17 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
         ),
         "stable": _render_findings(
             distillation,
-            distillation["stable_heading"],
+            stable_heading,
             stable,
             omitted_line=stable_omitted_text,
+            omitted_index_line=stable_omitted_index_text,
         ),
         "contested": _render_findings(
             distillation,
             distillation["contested_heading"],
             contested,
             omitted_line=contested_omitted_text,
+            omitted_index_line=contested_omitted_index_text,
         ),
         "unchecked": unchecked_lines,
         "verdicts": [
