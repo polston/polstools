@@ -33,9 +33,11 @@ recognise a project name, so that half is on the writer.
 
 ## Commit messages and pull requests
 
-Commit subjects and PR titles feed `CHANGELOG.md` directly (via
-`.github/scripts/release_bump.py`, which strips the Conventional Commits prefix
-and groups entries by category). Write them for a human reader, not a diff dump:
+Commit subjects and PR titles feed `CHANGELOG.md` directly (`.github/scripts/release_bump.py`
+walks first-parent history and reads PR titles from GitHub merge commits or
+direct commit subjects, stripping the Conventional Commits prefix and grouping
+entries by category so branch commits stay intact without leaking pre-merge
+fixes into releases). Write them for a human reader, not a diff dump:
 
 - **Subject / PR title:** `type(scope): plain-English outcome`, at most 72
   characters, single focus, consistent kebab-case scope (`adequacy-review`,
@@ -50,6 +52,17 @@ and groups entries by category). Write them for a human reader, not a diff dump:
   and paste their output into repository metadata. Use `git commit -F -` fed by
   a single-quoted heredoc, or write no backticks at all, and read the message
   back afterwards.
+- **Merges and eval-ready bug fixes:** prefer regular merge commits (`--no-ff`
+  locally and standard merge commits on GitHub PRs) over squash or rebase
+  merges so individual commit SHAs and bug-introduction history stay intact.
+  Commit small logical checkpoints before review or testing; when catching a
+  real bug in an already-committed slice, commit the fix on top rather than
+  amending or squashing it away. Reserve `fix(scope): ...` strictly for real
+  behavioral bug fixes, include a regression test when practical, and add a
+  `Fixes: <intro-sha>` footer trailer (7–40 hex commit SHA, not `#issue`)
+  pointing to the introducing commit so `eval_bench.py mine-history` can resolve
+  it directly. Do not rebase commits already referenced by a `Fixes: <sha>`
+  trailer without updating the trailer.
 
 ## No behavioral merge without benchmark proof
 
