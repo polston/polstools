@@ -3825,6 +3825,81 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertIn("cluster upper=-", neg_issue)
         self.assertNotIn("+-", neg_issue)
 
+    def test_mine_history_traverses_no_ff_merged_branch_commits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "tester")
+            _git(repo, "config", "user.name", "Tester")
+
+            (repo / "README.md").write_text("# repo\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "chore: initial commit")
+            main_branch = subprocess.check_output(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, text=True
+            ).strip()
+
+            _git(repo, "checkout", "-b", "b1")
+            (repo / "core.py").write_text("def parse(items):\n    return items[0]\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat(core): add parser")
+            sha1 = subprocess.check_output(["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, text=True).strip()
+
+            (repo / "core.py").write_text(
+                "def parse(items):\n    return items[0] if items else None\n",
+                encoding="utf-8",
+            )
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_core.py").write_text(
+                "from core import parse\nassert parse([]) is None\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix(core): handle empty input", "-m", f"Fixes: {sha1}")
+
+            _git(repo, "checkout", main_branch)
+            _git(
+                repo,
+                "merge",
+                "--no-ff",
+                "-m",
+                "Merge pull request #10 from test/b1",
+                "-m",
+                "feat(core): add parser",
+                "b1",
+            )
+
+            _git(repo, "checkout", "-b", "b2")
+            (repo / "util.py").write_text("def identity(v):\n    return v\n", encoding="utf-8")
+            (repo / "tests" / "test_util.py").write_text(
+                "from util import identity\nassert identity(1) == 1\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat(util): add helper")
+
+            _git(repo, "checkout", main_branch)
+            _git(
+                repo,
+                "merge",
+                "--no-ff",
+                "-m",
+                "Merge pull request #11 from test/b2",
+                "-m",
+                "feat(util): add helper",
+                "b2",
+            )
+
+            mined = self.bench.mine_history(repo)
+            self.assertEqual(1, len(mined["pairs"]))
+            pair = mined["pairs"][0]
+            self.assertEqual("fix(core): handle empty input", pair["fix_subject"])
+            self.assertEqual("feat(core): add parser", pair["intro_subject"])
+            self.assertEqual("trailer", pair["attribution_source"])
+            self.assertTrue(pair["has_regression_test"])
+            clean_subjs = [c["subject"] for c in mined["clean_candidates"]]
+            self.assertIn("feat(util): add helper", clean_subjs)
+
 
 if __name__ == "__main__":
     unittest.main()
