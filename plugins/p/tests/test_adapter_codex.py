@@ -110,6 +110,64 @@ class LocateTests(Base):
         self.assertEqual([expected], [Path(p) for p in codex.windows_candidates({"LOCALAPPDATA": str(local)})])
 
     @unittest.skipUnless(os.name == "nt", "the fallback applies on Windows")
+    def test_standalone_junction_on_path_and_as_fallback(self):
+        import ctypes
+        from external_state import fixed_external
+
+        local = self.root / "local-application-data"
+        candidate, = codex.windows_candidates({"LOCALAPPDATA": str(local)})
+        candidate.parent.parent.mkdir(parents=True)
+        release = self.root / ".codex/packages/standalone/releases/0.1.0-win"
+        binary = release / "bin/codex.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"MZ")
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", candidate.parent, binary.parent],
+                       check=True, capture_output=True)
+        short = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(local), short, len(short))
+        self.assertTrue(0 < size < len(short))
+        short_bin = Path(short.value) / candidate.parent.relative_to(local)
+        for repository in (False, True):
+            if repository:
+                subprocess.run(["git", "init", "-q", str(release)], check=True)
+            for appdata, path in ((local, self.root), (local, candidate.parent),
+                                  (local, short_bin), (short.value, candidate.parent)):
+                values = {"LOCALAPPDATA": str(appdata), "PATH": str(path), "P_UPDATE_CODEX": ""}
+                with self.subTest(repository=repository, appdata=appdata, path=path), patched_env(values):
+                    ctx = self.ctx()
+                    ctx.env = dict(values, CODEX_HOME=str(self.root / ".codex"))
+                    found = ADAPTER.locate(ctx)
+                    if repository:
+                        self.assertIsNone(found)
+                    else:
+                        self.assertEqual(str(binary.resolve()), found)
+                        self.assertEqual(binary.resolve(), fixed_external(found))
+
+    @unittest.skipUnless(os.name == "nt", "Windows standalone installer junction")
+    def test_fallback_rejects_untrusted_target_and_repository_prefix(self):
+        local = self.root / "local"
+        values = {"LOCALAPPDATA": str(local), "CODEX_HOME": str(self.codex_home),
+                  "PATH": str(self.root), "P_UPDATE_CODEX": ""}
+        candidate, = codex.windows_candidates(values)
+        candidate.parent.parent.mkdir(parents=True)
+        release = self.codex_home / "packages/standalone/releases/test/bin"
+        for target in (self.root / "downloads", release):
+            with self.subTest(target=target):
+                target.mkdir(parents=True)
+                (target / "codex.exe").write_bytes(b"MZ")
+                if target == release:
+                    subprocess.run(["git", "init", "-q", str(candidate.parent.parent)], check=True)
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", candidate.parent, target],
+                               check=True, capture_output=True)
+                try:
+                    with patched_env(values):
+                        ctx = self.ctx()
+                        ctx.env = values
+                        self.assertIsNone(ADAPTER.locate(ctx))
+                finally:
+                    candidate.parent.rmdir()
+
+    @unittest.skipUnless(os.name == "nt", "the fallback applies on Windows")
     def test_windows_fallback_candidate_is_found(self):
         local = self.root / "local"
         found = local / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe"
