@@ -751,7 +751,7 @@ def mine_history(
     )
 
     raw = _git(
-        "log", "--first-parent", "--no-merges", "-n", str(limit),
+        "log", "--no-merges", "-n", str(limit),
         "--format=%h%x1f%H%x1f%s%x1f%B%x1e", ref, cwd=repo_root,
     )
     commits: list[tuple[str, str, str, str]] = []

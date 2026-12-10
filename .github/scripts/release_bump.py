@@ -48,6 +48,8 @@ BREAKING_FOOTER_RE = re.compile(r"(?m)^BREAKING[ -]CHANGE:")
 TRAILING_P_TAG_RE = re.compile(
     r"\s*\(p\s+\d+\.\d+\.\d+\)(?=\s*(?:\(#\d+\))?\s*$)"
 )
+GH_PR_MERGE_RE = re.compile(r"^Merge pull request #(?P<num>\d+) from \S+")
+LOCAL_BRANCH_MERGE_RE = re.compile(r"^Merge branch\b")
 SKIP_MARKERS = ("[skip release]", "[skip ci]")
 LOW_IMPACT_TYPES = frozenset({"docs", "test", "ci", "style"})
 BUMP_RANK = {"none": 0, "patch": 1, "minor": 2, "major": 3}
@@ -135,18 +137,61 @@ def discover_base_sha(repo: Path, head: str) -> str:
     return last_same_sha
 
 
+def normalize_commit_for_release(
+    sha: str, subject: str, body: str, is_merge: bool
+) -> dict[str, str]:
+    """Normalize a merge commit to its PR title/body when present."""
+    if is_merge:
+        lines = body.splitlines()
+        first_idx = next((idx for idx, line in enumerate(lines) if line.strip()), None)
+        if first_idx is not None:
+            first_line = lines[first_idx].strip()
+            rest_body = "\n".join(lines[first_idx + 1 :]).strip()
+            pr_match = GH_PR_MERGE_RE.match(subject)
+            if pr_match:
+                suffix = f"(#{pr_match.group('num')})"
+                effective_subject = (
+                    first_line if suffix in first_line else f"{first_line} {suffix}"
+                )
+                for marker in SKIP_MARKERS:
+                    if marker in subject.lower() and marker not in (
+                        effective_subject + "\n" + rest_body
+                    ).lower():
+                        rest_body = f"{rest_body}\n{marker}".strip()
+                return {"sha": sha, "subject": effective_subject, "body": rest_body}
+            if LOCAL_BRANCH_MERGE_RE.match(subject) and CONVENTIONAL_RE.match(first_line):
+                for marker in SKIP_MARKERS:
+                    if marker in subject.lower() and marker not in (
+                        first_line + "\n" + rest_body
+                    ).lower():
+                        rest_body = f"{rest_body}\n{marker}".strip()
+                return {"sha": sha, "subject": first_line, "body": rest_body}
+    return {"sha": sha, "subject": subject, "body": body}
+
+
 def list_commits(repo: Path, base_sha: str, head_sha: str) -> list[dict[str, str]]:
-    raw = run_git(repo, "log", "--format=%H%x1f%s%x1f%b%x1e", f"{base_sha}..{head_sha}")
+    raw = run_git(
+        repo,
+        "log",
+        "--first-parent",
+        "--format=%H%x1f%P%x1f%s%x1f%b%x1e",
+        f"{base_sha}..{head_sha}",
+    )
     commits = []
     for record in raw.split("\x1e"):
         record = record.strip("\n")
         if not record:
             continue
-        parts = record.split("\x1f", 2)
-        if len(parts) != 3:
+        parts = record.split("\x1f", 3)
+        if len(parts) != 4:
             continue
-        sha, subject, body = parts
-        commits.append({"sha": sha.strip(), "subject": subject.strip(), "body": body.strip()})
+        sha, parents, subject, body = parts
+        is_merge = len(parents.split()) >= 2
+        commits.append(
+            normalize_commit_for_release(
+                sha.strip(), subject.strip(), body.strip(), is_merge
+            )
+        )
     return commits
 
 

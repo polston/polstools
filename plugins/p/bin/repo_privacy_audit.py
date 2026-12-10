@@ -198,6 +198,7 @@ TRAILER = re.compile(
     r"^co-authored-by:[ \t]*[^<>@\s][^<>@\n]*<" + _EMAIL + r">[ \t]*$",
     re.IGNORECASE,
 )
+NON_EMAIL_TRAILER = re.compile(r"^[A-Za-z][A-Za-z0-9-]*:[ \t]+\S.*$")
 
 POSIX_CLASSES = {
     "[:alpha:]": "A-Za-z", "[:digit:]": "0-9", "[:alnum:]": "A-Za-z0-9",
@@ -501,8 +502,17 @@ def main(argv):
                 stop = body.find(b"\n\n", start)
                 end = stop if stop >= 0 else len(body)
                 lines = body[start:end].decode("utf-8", "replace").split("\n")
-                if all(TRAILER.match(text) and len(email_re.findall(text)) == 1
-                       for text in lines):
+                has_coauthor = False
+                valid_trailer_para = True
+                for text in lines:
+                    if TRAILER.match(text) and len(email_re.findall(text)) == 1:
+                        has_coauthor = True
+                    elif NON_EMAIL_TRAILER.match(text) and not email_re.findall(text):
+                        continue
+                    else:
+                        valid_trailer_para = False
+                        break
+                if has_coauthor and valid_trailer_para:
                     for offset in [o for o in found["email"] if start <= o < end]:
                         accepted_trailers += 1
                         found["email"].discard(offset)
