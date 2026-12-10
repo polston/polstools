@@ -47,6 +47,10 @@ fixes into releases). Write them for a human reader, not a diff dump:
   **why**, **how**, and **how it affects users, operators, or harnesses**
   (breaking changes, behavior changes, migration steps, or "none"). Do not dump
   raw `* sub-commit` logs or symbol-by-symbol tours of internal helpers.
+- **Cold-reader check:** before posting public PR descriptions, issue updates,
+  or docs, run a cold-reader subagent on the draft to cut AI fluff, insider
+  jargon, and unverified commit or benchmark claims so a stranger understands
+  what changed, why, and the real impact in 30 seconds.
 - **Shell safety:** never pass commit messages through a double-quoted shell
   string (`git commit -m "…"`), because backticks and `$(…)` execute silently
   and paste their output into repository metadata. Use `git commit -F -` fed by
