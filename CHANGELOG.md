@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.42.1] (2026-12-10)
+
+### Bug Fixes
+
+- **adequacy-review**: clarify clean headings, overflow, and loop docs
+
 ## [1.42.0] (2026-12-08)
 
 ### Features
