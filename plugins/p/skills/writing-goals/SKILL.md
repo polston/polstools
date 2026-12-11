@@ -39,7 +39,7 @@ Include only fields and precautions controlling the run; omit inapplicable boile
 | Objective | One coherent outcome, larger than a prompt, smaller than a backlog |
 | Baseline | *(Optional)* Verified metrics/defects so discovery isn't repeated |
 | Read first | Milestone-scoped governing durable plan (exact path/sections) or files, never cross-phase dumps |
-| Evidence | Existing or plan-authorized checks; in a standalone goal, keep the test case distinguishing success from a plausible wrong result and its expected result |
+| Evidence | One check per required outcome of the request or plan, from existing or plan-authorized checks; in a standalone goal, keep the test case distinguishing success from a plausible wrong result and its expected result |
 | Protected scope | Invariants, repo rule reconciliation, and applicable git/live-host boundaries |
 | Execution loop | Checkpoints, validation after meaningful changes, short progress record |
 | Other exits | Exact review gate, stop/kill rules, blocker resume check, hard bounds |
@@ -55,7 +55,8 @@ Include only fields and precautions controlling the run; omit inapplicable boile
    `Read first`; cite durable plan sections (exact path/sections, retaining
    finish conditions and discriminating checks without copying procedure lists),
    or summarize non-inferable contracts concisely when no plan exists.
-2. Never invent wrappers or success phrases; establish greenfield checks first.
+2. Never invent wrappers, file paths, or success phrases (the run finds a path
+   its inputs leave open); establish greenfield checks first.
    Verify CLI syntax and flag-separator (`--`, `'--'` in PowerShell),
    syntax-check inline commands (no cross-shell vars; require exit code `1` on
    negated greps), map invariants to recursive tracked+untracked checks (clear
@@ -82,9 +83,11 @@ Include only fields and precautions controlling the run; omit inapplicable boile
    hands the operator a step the run can take itself.
 5. Keep terminal states (`Completed`, `Review needed`, `Blocked`, reached bound)
    mutually exclusive; a reached bound pauses, not completes. A finding the plan
-   already repairs continues under that repair; `Review needed` is for a
-   difference no plan section covers. Every re-check states what each result
-   does: continue, apply a named repair, or stop.
+   already repairs continues under that repair; `Review needed` names each
+   difference no plan section covers that would change what gets built, never a
+   catch-all such as "any other difference"; smaller ones are recorded and work
+   continues. Every re-check states what each result does: continue, apply a
+   named repair, or stop.
 6. A blocked exit names the failure, attempted remedies, missing authority or
    external state, and the resume check.
 7. Preserve completed work across pauses, compaction, and handoffs; hide
