@@ -1,5 +1,6 @@
 """Exercise setup through the documented shell launcher and Python entry point."""
 import json
+from contextlib import chdir
 import os
 from pathlib import Path
 import shutil
@@ -443,6 +444,49 @@ class DiscoveryTests(unittest.TestCase):
                         self.assertEqual(["-I -S -B -c", "-I -S -B -B"], marker.read_text().splitlines())
                     else:
                         self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows Codex installation layout")
+    def test_standalone_reader_requires_trusted_spelling_and_target(self):
+        from external_state import fixed_external
+
+        programs = self.base / "local/Programs"
+        link = programs / "OpenAI/Codex/bin"
+        project = programs / "project"
+        project.mkdir(parents=True)
+        link.parent.mkdir(parents=True)
+        configured = self.base / "configured"
+        releases = Path("packages/standalone/releases/0.1.0-win/bin")
+        default = self.base / ".codex" / releases
+        repository = default.parent.parent / "checkout"
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        checkout = programs / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        for spelling, target, accepted in (
+            (link, default, True),
+            (link, configured / releases, True),
+            (link, self.base / ".codex/other", False),
+            (link, repository / "bin", False),
+            (project / "bin", default, False),
+            (checkout / "bin", default, False),
+        ):
+            with self.subTest(spelling=spelling, target=target):
+                target.mkdir(parents=True, exist_ok=True)
+                binary = target / "codex.exe"
+                binary.write_bytes(b"MZ")
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", spelling, target],
+                               check=True, capture_output=True)
+                try:
+                    with patch.dict(os.environ, PATH="", CODEX_HOME=str(configured),
+                                    P_UPDATE_CODEX=str(spelling / "codex.exe")), chdir(project):
+                        if accepted:
+                            found = setup_inventory.codex_inventory_reader()
+                            self.assertEqual(str(binary.resolve()), found)
+                            self.assertEqual(binary.resolve(), fixed_external(found))
+                        else:
+                            with self.assertRaises(ValueError):
+                                setup_inventory.codex_inventory_reader()
+                finally:
+                    spelling.rmdir()
 
     @unittest.skipUnless(os.name == "nt", "Windows Codex installation layout")
     def test_native_codex_fallback_after_unusable_path_candidates(self):
