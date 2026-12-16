@@ -47,7 +47,7 @@ flowchart TD
     SEQ -- "continue" --> RUN
     SEQ -- "stop_supported /<br/>stop_regression /<br/>batch complete" --> SCORE["6. Statistical scoring & report<br/>score-ab + report (interactive HTML)<br/>Wilson/Newcombe CIs, exact Fisher & paired sign-flip,<br/>e-values, BH/e-BH FDR, pass^k/pass@k, guardrails"]
 
-    SCORE --> V{"Held-out verdict"}
+    SCORE --> V{"score-ab verdict"}
     V -- "supported /<br/>precision_supported /<br/>efficiency_supported" --> SHIP["Promote / merge change"]
     V -- "regression" --> REJ["Reject change & diagnose root cause"]
     V -- "underpowered /<br/>inconclusive /<br/>directional_positive" --> ITER["Error-analysis loop (dev split only)<br/>Fix oracle/fixture issues, add cases/replicates,<br/>or refine system under test"]
@@ -56,12 +56,12 @@ flowchart TD
 
 ## The six gates
 
-1. **Real failure-mode corpus over toy fixtures (`mine-history`).** Extracts historical `(intro -> later_fix)` pairs using git blame (`-w -M -C`, `.git-blame-ignore-revs`, AST/`-W` attribution, `Fixes:`/`Introduced-by:` trailers) and optional fail-to-pass worktree verification. Keeps multi-repo corpora strictly user-local outside Git so no private history leaks.
+1. **Real failure-mode corpus over toy fixtures (`mine-history`).** Extracts historical `(intro -> later_fix)` pairs using git blame (`-w -M -C`, `.git-blame-ignore-revs`, AST/`-W` attribution, `Fixes:`/`Introduced-by:` trailers) and optional fail-to-pass worktree verification. Because it traverses merged branches rather than only first-parent history, non-squash merge commits do not hide fix commits or `Fixes:`/`Introduced-by:` pairs on feature branches. Keeps multi-repo corpora strictly user-local outside Git so no private history leaks.
 2. **Paired positives, audited clean negatives, and a sealed held-out split.** Requires at least 2 manually audited, test-verified clean negatives (never assume an untouched commit is bug-free) plus separate `dev` and `heldout` (`>= 2` cases) splits. Error analysis inspects `dev` only; promotion requires gains to hold on `heldout`.
 3. **Executable ground truth first; group-blinded semantic grading.** Prefer deterministic checks (failing-to-passing tests, AST/schema/exit-code assertions). When semantic grading is unavoidable, anonymize and coin-flip arm labels (`Group X` / `Group Y`) per case, spot-check with `audit-sample`, and calibrate noisy LLM graders with `calibrate-grader`.
 4. **Three-tier discrimination & ceiling gate (`sanity-gate`).** Rejects suites where dummy baselines pass, the gold oracle misses `1.0`, or a weak baseline reaches `>= 0.85` recall (ceiling-saturated). Separates valid `hard_items` from `impossible_floor_items`.
-5. **High-power multi-replicate runs & cluster-aware statistics (`plan-replicates`, `score-ab`, `sequential-check`).** Enforces a floor of at least `6` independent runs per arm per case, models intra-case correlation (`--icc`, Kish's design effect) so you know when more independent cases are required rather than extra replicates of the same cases, and computes exact case-level paired sign-flip p-values plus anytime-valid e-values (Ville's inequality) so streaming checks do not inflate Type I error.
-6. **Error-analysis refinement loop with guardrails.** Separates target metrics from guardrails (`false_positives`, `clean_specificity`, `harmful_fixes`). Any change that lifts recall by spiking false positives or breaking clean negatives is rejected.
+5. **High-power multi-replicate runs & cluster-aware statistics (`plan-replicates`, `score-ab`, `sequential-check`).** Enforces a floor of at least `6` independent runs per arm per case, models intra-case correlation (`--icc`, Kish's design effect) so you know when more independent cases are required rather than extra replicates of the same cases, and computes case-level paired sign-flip p-values (exact up to `16` cases) plus anytime-valid e-values (Ville's inequality) so streaming checks do not inflate Type I error.
+6. **Error-analysis refinement loop with guardrails.** Separates target metrics from safety guardrails (`false_positives`, `clean_specificity`, `harmful_fixes`) so a change cannot pass by trading accuracy for false alarms. By default (`--guardrail-non-inferiority-margin 0.0`), any increase in false positives or drop in clean-case pass rate fails the run as a `regression`. Passing `--guardrail-non-inferiority-margin <delta>` (up to `0.2`) allows bounded one-sided non-inferiority on false-positive rates and clean specificity so a minor noisy blip does not block an otherwise clear win—while keeping `harmful_fixes`, missing clean-negative trials, and eligibility for `precision_supported` strictly unrelaxed.
 
 ## CLI subcommands (`scripts/eval_bench.py`)
 
@@ -72,9 +72,9 @@ flowchart TD
 | `plan-replicates` | Compute replicates/cases required for target power under optional ICC | `--target-lift`, `--cases`, `--baseline-rate`, `--icc`, `--paired-corr`, `--from-pilot` |
 | `audit-sample` | Draw a deterministic stratified sample for manual grading audit | `--results`, `--size`, `--seed`, `--strata {split_and_outcome,split,lang}` |
 | `calibrate-grader` | Calibrate noisy automated grader prevalence (Rogan-Gladen + PPI++) | `--input`, `--alpha` |
-| `score-ab` | Score multi-replicate A/B results with CIs, p-values, e-values, FDR, guardrails, and optional ensemble or non-inferiority checks | `--results`, `--suite-role {dev_diagnostic,release_gate}`, `--betting {mixture,agrapa,hedged_capital}`, `--f-beta`, `--ensemble-draw`, `--ensemble-mode {pure,hybrid}`, `--non-inferiority-margin`, `--min-cost-reduction` |
-| `sequential-check` | Anytime-valid early-stopping check across streaming case batches (`stop_supported`, `stop_regression`, `continue`) | `--results`, `--split {all,dev,heldout}`, `--margin`, `--alpha`, `--suite-role`, `--betting` |
-| `report` | Generate a zero-dependency interactive HTML report with charts, flip table, and power/ICC explorer | `--results`, `--out`, `--suite`, `--weak-recall`, `--suite-role`, `--non-inferiority-margin` |
+| `score-ab` | Score multi-replicate A/B results with CIs, p-values, e-values, FDR, guardrails, and optional ensemble or non-inferiority checks | `--results`, `--suite-role {dev_diagnostic,release_gate}`, `--betting {mixture,agrapa,hedged_capital}`, `--f-beta`, `--ensemble-draw`, `--ensemble-mode {pure,hybrid}`, `--non-inferiority-margin`, `--guardrail-non-inferiority-margin`, `--min-cost-reduction` |
+| `sequential-check` | Anytime-valid early-stopping check across streaming case batches (`stop_supported`, `stop_regression`, `continue`) | `--results`, `--split {all,dev,heldout}`, `--margin`, `--alpha`, `--suite-role`, `--betting`, `--guardrail-non-inferiority-margin` |
+| `report` | Generate a zero-dependency interactive HTML report with charts, flip table, and power/ICC explorer | `--results`, `--out`, `--suite`, `--weak-recall`, `--suite-role`, `--non-inferiority-margin`, `--guardrail-non-inferiority-margin` |
 
 ### Exit codes
 

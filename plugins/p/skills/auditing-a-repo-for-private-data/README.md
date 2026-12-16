@@ -52,7 +52,7 @@ flowchart TD
 
     ACC --> D{"Any category > 0<br/>or sensitive filename?"}
     D -- "No" --> OK["Exit 0: clean<br/>Report places swept, accepted counts,<br/>and any unscanned notes"]
-    D -- "Yes" --> HIT["Exit 1: findings<br/>Report category, place, count &<br/>safe locations (never raw values)"]
+    D -- "Yes" --> HIT["Exit 1: findings<br/>Report category/place counts<br/>(& safe locations with -v; never raw values)"]
 
     HIT --> FIX["Backup with git bundle,<br/>scrub via git filter-repo<br/>(--invert-paths / --replace-text /<br/>--replace-message)"]
     FIX --> A
@@ -80,7 +80,7 @@ Plus two structural reports below the table:
 
 ### Accepted metadata & unscanned boundaries
 
-- **Accepted authorship line:** Author, committer, and tagger email addresses plus well-formed `Co-authored-by` trailers are counted on a separate `accepted` line rather than flagged. If your repository should not publish author emails at all, treat a non-zero `accepted` count as a finding.
+- **Accepted authorship line:** Author, committer, and tagger email addresses plus well-formed `Co-authored-by` trailers are counted on a separate `accepted` line rather than flagged. A commit's trailer paragraph qualifies when it contains at least one well-formed `Co-authored-by` line and any other lines in that paragraph are non-email git trailers (such as `Fixes: <sha>`); other email trailers remain flagged. If your repository should not publish author emails at all, treat a non-zero `accepted` count as a finding.
 - **Unscanned boundaries (reported via `note:` lines when present):** Reflog-only commits, submodule contents (audit each submodule separately), embedded repositories, unreadable working-tree files (`OSError`), and bare repositories (no index or working tree). Ignored files are never read.
 - **No allowlist:** There is intentionally no committed allowlist file, because allowlists become hiding places for real secrets and embed sensitive literals in tracked history.
 - **What mechanical scans cannot recognize:** Real names, other project names, and bare passwords have no reliable regex shape — pass them with `-p` and review filenames/blobs manually.

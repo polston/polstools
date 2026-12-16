@@ -20,7 +20,7 @@ It catches reinvention, over-complex choices, subtle specification mismatches, o
 |---|---|---|
 | `<target>` | Yes | A file path, directory path, or Git range (e.g., `main..HEAD`). For a Git range whose right side looks like a filename, append ` --`; for a file path containing `..`, prefix with `./`. |
 | `spec:<path>` | No | A sealed requirements-only specification the target must satisfy. Must exclude author rationale, progress logs, prior reviews, and remediation history. If omitted, reviewers infer intended behavior from docstrings, types, names, and tests. |
-| `exclude:<path>` | No (repeatable) | Paths containing author rationale, progress, prior reviews, or remediation history. Excluded from both the diff (via Git `:(exclude)` pathspecs) and repository grounding. |
+| `exclude:<path>` | No (repeatable) | Paths containing author rationale, progress, prior reviews, or remediation history. Excluded from repository grounding and, for Git ranges, appended to the target via `:(exclude)` pathspecs. |
 | Reviewer count | No | Defaults to `4` (configured in `contract-v1.json`). Setting `4` or more enables the paired Core + Operational lenses. |
 
 ### Examples
@@ -37,15 +37,22 @@ All review policy lives in `contract-v1.json`. The deterministic helper (`script
 
 ```mermaid
 flowchart TD
-    A["Operator invokes adequacy-review<br/>(target, optional spec, exclusions, reviewers=4)"] --> B["Stage 0: adequacy_review.py packet<br/>Appends Git :(exclude) pathspecs<br/>Hashes contract + inputs -> run_id & request_ids"]
+    A["Operator invokes adequacy-review<br/>(target, optional spec, exclusions, reviewers=4)"] --> B["Stage 0: adequacy_review.py packet<br/>Applies exclusions (Git :(exclude) for ranges)<br/>Hashes contract + inputs -> run_id & request_ids"]
 
-    B --> C1["Core Reviewer 1<br/>(blinded, read-only)"]
-    B --> C2["Core Reviewer 2<br/>(blinded, read-only)"]
-    B --> O1["Operational Reviewer 3<br/>(blinded, read-only)"]
-    B --> O2["Operational Reviewer 4<br/>(blinded, read-only)"]
+    subgraph Core["Core lens (2 reviewers): GROUND 1-hop callers/configs · TRACE boundaries & errors"]
+        C1["Core Reviewer 1<br/>(blinded, read-only)"]
+        C2["Core Reviewer 2<br/>(blinded, read-only)"]
+    end
 
-    C1 -. "GROUND 1-hop callers/callees/configs<br/>TRACE boundaries, errors, OS assumptions" .- C2
-    O1 -. "CHALLENGE state, CWD/OS, fail-open exits<br/>QUESTION workarounds & error boundaries" .- O2
+    subgraph Ops["Operational lens (2 reviewers): CHALLENGE state, CWD/OS, fail-open · QUESTION workarounds"]
+        O1["Operational Reviewer 3<br/>(blinded, read-only)"]
+        O2["Operational Reviewer 4<br/>(blinded, read-only)"]
+    end
+
+    B --> C1
+    B --> C2
+    B --> O1
+    B --> O2
 
     C1 --> D["Stage 1 validation: adequacy_review.py distiller-packet<br/>Checks count, canonical order, schema, request_ids<br/>Computes reviews_sha256"]
     C2 --> D
@@ -57,10 +64,12 @@ flowchart TD
     V --> E["Stage 3: adequacy_review.py distill (deterministic)<br/>Verifies reviews_sha256 & 1-to-1 finding coverage"]
 
     E --> R1{"Verification &<br/>agreement"}
-    R1 -- "confirmed blocking (2+ or 1/N promoted)<br/>or 2+ agreed suggestion" --> S1["Fix first<br/>(capped at 5 total;<br/>critical/important uncapped)"]
-    R1 -- "downgrade_to_suggestion<br/>or unpromoted 1-reviewer" --> S2["Single-reviewer / contested<br/>(capped at 5)"]
+    R1 -- "confirmed blocking (2+ or 1/N, verified)<br/>(+ any 2+ suggestions if present)" --> S1["Fix first (agreed by 2+ reviewers)<br/>(cap 5, critical/important uncapped;<br/>+ Omitted: title index if capped)"]
+    R1 -- "only 2+ agreed suggestions<br/>(zero blocking)" --> S1B["Prepends Clean: line +<br/>Agreed suggestions (2+ reviewers; non-blocking)<br/>(cap 5 + Omitted: title index if capped)"]
+    R1 -- "zero blocking &<br/>zero 2+ agreed" --> S1C["Prepends Clean: line +<br/>Fix first (agreed by 2+ reviewers):<br/>None."]
+    R1 -- "downgrade_to_suggestion<br/>or unpromoted 1-reviewer" --> S2["Single-reviewer / contested<br/>(cap 5 + Omitted: title index if capped)"]
     R1 -- "refuted (or downgraded record)" --> S3["Filtered / downgraded by verification<br/>(audit trail with 1-line code reason)"]
-    E --> S4["Not checked (deduped, capped at 5)<br/>+ Summary & Reviewer verdicts"]
+    E --> S4["Not checked (deduped, cap 5 + Omitted:)<br/>+ Summary & Reviewer verdicts"]
 ```
 
 ### Why the pipeline is shaped this way
@@ -78,14 +87,17 @@ flowchart TD
 
 | Section | Meaning |
 |---|---|
+| `Clean:` line *(top of report)* | Printed above `Summary` whenever zero `critical` or `important` findings survived agreement or Stage-2 verification. |
 | `Summary` | Verdict tally, count and severity breakdown of agreed/verified findings, and single-reviewer count. |
-| `Fix first (agreed by 2+ reviewers)` | Blocking defects confirmed by Stage 2 (including `1/N, verified` promotions) plus any finding agreed by `2+` reviewers. `critical` and `important` entries are never truncated by the cap; when none exist, the report prints a clean line. |
-| `Single-reviewer / contested` | Unpromoted single-reviewer findings and downgraded suggestions (capped at 5). |
+| `Fix first (agreed by 2+ reviewers)` | Blocking defects confirmed by Stage 2 (including `1/N, verified` promotions), plus any `2+`-agreed suggestions when blocking defects exist. `critical` and `important` entries are never truncated; `suggestion` entries past the `5`-item section cap move to an omission count and `Omitted:` title index. Prints `None.` if there are zero `2+`-agreed or promoted findings. |
+| `Agreed suggestions (2+ reviewers; non-blocking)` | Replaces the `Fix first` heading when zero blocking defects remain and only `2+`-agreed non-blocking `suggestion` items exist (capped at `5`, with an `Omitted:` title index if exceeded). |
+| `Single-reviewer / contested` | Unpromoted single-reviewer findings and downgraded suggestions (capped at `5`, with an `Omitted:` title index if exceeded). |
 | `Filtered / downgraded by verification` | Shown when Stage 2 refuted or downgraded any cluster, citing the factual basis. |
-| `Not checked` | Deduplicated runtime, integration, or external-contract behavior reviewers could not verify (capped at 5). |
+| `Not checked` | Deduplicated runtime, integration, or external-contract behavior reviewers could not verify (capped at `5`, with an `Omitted:` index of clipped items if exceeded). |
 | `Reviewer verdicts` | Per-reviewer `good` / `has-issues` summary. |
 
 ## Safety and cross-harness notes
 
 - **No host execution:** `scripts/adequacy_review.py` never runs reviewed code. Reviewers may run a small confirmation only inside an isolated harness sandbox; otherwise they reason by reading and list gaps under `Not checked`.
+- **Single-pass review (bound re-reviews):** `adequacy-review` is a single-pass check, not an unbounded fix-and-recheck loop. If you fix findings and re-run it, stop after `1–2` passes, and never treat a `Clean:` result on a repeated pass of the same ensemble as proof that all design flaws are gone—identical passes hit correlated blind spots.
 - **Cross-harness parity:** `references/claude-code.md`, `references/codex.md`, and `references/antigravity.md` use each harness's native parallel subagents while calling the exact same contract and Python helper. See also [ADR 0004](https://github.com/polston/polstools/blob/main/docs/adr/0004-portable-blinded-adequacy-review.md).
