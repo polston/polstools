@@ -4,6 +4,16 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.43.1] (2026-12-16)
+
+### Bug Fixes
+
+- **codex**: discover Windows standalone releases through junctions (#80)
+
+### Documentation
+
+- **workflow**: add cold-reader check for public PRs, issues, and docs (#88)
+
 ## [1.43.0] (2026-12-10)
 
 ### Features
