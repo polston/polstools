@@ -120,6 +120,7 @@ def _build_plain_tldr(scored: dict, sanity_gate: dict | None, weak_recall: float
             f"The standard bar to call a win 'proven' is under 5% (less than 1 in 20)."
         )
 
+    ni_tol = (gr.get("non_inferiority") or {}).get("tolerated") or []
     gate_failed = (
         (sanity_gate is not None and not sanity_gate.get("passed", True))
         or (sanity_gate is None and weak_recall is not None and weak_recall >= 0.85)
@@ -130,20 +131,32 @@ def _build_plain_tldr(scored: dict, sanity_gate: dict | None, weak_recall: float
             "so you shouldn't trust this score to make a ship/no-ship decision yet."
         )
     elif verdict == "supported":
-        next_step = (
-            "Looks solid to keep: New beat Old on unseen tests, cleared the <5% luck bar, "
-            "and kept false alarms clean."
-        )
+        if ni_tol:
+            next_step = (
+                "Looks promising within guardrail margin: New beat Old on unseen tests and cleared the <5% luck bar, "
+                f"while tolerated guardrail check(s) ({', '.join(str(x) for x in ni_tol)}) stayed inside your non-inferiority margin."
+            )
+        else:
+            next_step = (
+                "Looks solid to keep: New beat Old on unseen tests, cleared the <5% luck bar, "
+                "and kept false alarms clean."
+            )
     elif verdict == "precision_supported":
         next_step = (
             "Proven precision win — safe to ship: New dramatically cut false alarms / improved clean-code accuracy "
             "below the 5% luck bar without losing bug-catching recall on unseen tests."
         )
     elif verdict == "efficiency_supported":
-        next_step = (
-            "Proven efficiency win — safe to ship: New stayed non-inferior within the allowed margin with clean safety guardrails "
-            "while delivering a substantial cost/token reduction."
-        )
+        if ni_tol:
+            next_step = (
+                "Efficiency win within guardrail margin — inspect tolerated blips before shipping: New stayed non-inferior "
+                f"and kept {', '.join(str(x) for x in ni_tol)} inside the guardrail non-inferiority margin while delivering a substantial cost/token reduction."
+            )
+        else:
+            next_step = (
+                "Proven efficiency win — safe to ship: New stayed non-inferior within the allowed margin with clean safety guardrails "
+                "while delivering a substantial cost/token reduction."
+            )
     elif verdict == "directional_positive":
         rg_fails = scored.get("release_gate_failures") or []
         if rg_fails:
@@ -913,6 +926,20 @@ def render_html_report(
             f'{_render_per_case_cost_svg(pcc)}'
             '</div>'
         )
+    gr_ni = gr.get("non_inferiority")
+    ni_banner_html = ""
+    if gr_ni:
+        ni_m_pts = float(gr_ni.get("margin", 0.0)) * 100
+        ni_status = "Passed" if gr_ni.get("passed") else "Failed"
+        ni_tol_list = gr_ni.get("tolerated") or []
+        ni_tol_txt = f" (tolerated: {', '.join(str(x) for x in ni_tol_list)})" if ni_tol_list else ""
+        ni_cls = "dir-up" if gr_ni.get("passed") else "dir-down"
+        ni_banner_html = (
+            f'<p class="sub" style="margin-top:8px;">Guardrail non-inferiority margin: '
+            f'<strong>{ni_m_pts:.1f} pts (one-sided)</strong> &mdash; '
+            f'<span class="{ni_cls}">{_esc(ni_status)}</span>{_esc(ni_tol_txt)}.</p>'
+        )
+
     precision_section_html = (
         '<div class="grid2" style="margin-top:16px;">'
         '<div class="card" style="margin-bottom:0;">'
@@ -920,6 +947,7 @@ def render_html_report(
         '<div class="howto"><strong>How to read this:</strong> Catching bugs is useless if New cries wolf on clean code. '
         'For <strong>Clean-Code Accuracy</strong>, a longer green bar is better. For <strong>False Alarms</strong>, a shorter green bar is better.</div>'
         f'{_render_precision_svg(scored)}'
+        f'{ni_banner_html}'
         '</div>'
         + (
             '<div class="card" style="margin-bottom:0;">'

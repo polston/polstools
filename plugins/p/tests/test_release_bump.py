@@ -61,6 +61,12 @@ class ReleaseBumpTests(unittest.TestCase):
         )
         return self.git("rev-parse", "HEAD")
 
+    def merge_no_ff(self, branch, message):
+        msg_file = Path(self.tmp.name) / "merge_msg.txt"
+        msg_file.write_text(message, encoding="utf-8", newline="\n")
+        self.git("merge", "--no-ff", "-F", str(msg_file), branch)
+        return self.git("rev-parse", "HEAD")
+
     def run_bump(self, *args):
         return subprocess.run(
             [sys.executable, "-B", str(SCRIPT), "--repo", str(self.repo), *args],
@@ -295,6 +301,92 @@ class ReleaseBumpTests(unittest.TestCase):
         proc = self.run_bump("--apply")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("already contains heading", proc.stderr)
+
+    def test_github_pr_merge_commit_uses_pr_title_and_hides_pre_merge_fixes(self):
+        main_branch = self.git("rev-parse", "--abbrev-ref", "HEAD")
+        self.git("checkout", "-b", "pr88")
+        self.write("plugins/p/bin/tool.py", "print('slice1')\n")
+        slice_sha = self.commit("feat(eval): slice 1")
+        self.write("plugins/p/bin/tool.py", "print('fixed')\n")
+        self.commit(f"fix(eval): caught pre-merge\n\nFixes: {slice_sha[:7]}")
+        self.git("checkout", main_branch)
+        self.merge_no_ff(
+            "pr88",
+            "Merge pull request #88 from owner/pr88\n\nfeat(eval): add metric",
+        )
+
+        proc = self.run_bump("--apply", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["bump"], "minor")
+        self.assertEqual(data["new_version"], "1.3.0")
+        changelog = (self.repo / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("### Features\n\n- **eval**: add metric (#88)", changelog)
+        self.assertNotIn("Bug Fixes", changelog)
+        self.assertNotIn("Merge pull request", changelog)
+
+    def test_skip_release_on_pr_merge_commit_does_not_leak_into_next_pr(self):
+        main_branch = self.git("rev-parse", "--abbrev-ref", "HEAD")
+        self.git("checkout", "-b", "pr89")
+        self.write("plugins/p/bin/tool.py", "print('skip')\n")
+        self.commit("feat(tool): checkpoint inside skipped pr")
+        self.git("checkout", main_branch)
+        self.merge_no_ff(
+            "pr89",
+            "Merge pull request #89 from owner/pr89\n\nci: tweak [skip release]",
+        )
+
+        self.git("checkout", "-b", "pr90")
+        self.write("plugins/p/bin/tool.py", "print('real-fix')\n")
+        self.commit("chore: work on pr90")
+        self.git("checkout", main_branch)
+        self.merge_no_ff(
+            "pr90",
+            "Merge pull request #90 from owner/pr90\n\nfix(tool): real fix",
+        )
+
+        proc = self.run_bump("--apply", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["bump"], "patch")
+        self.assertEqual(data["new_version"], "1.2.4")
+        changelog = (self.repo / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("- **tool**: real fix (#90)", changelog)
+        self.assertNotIn("#89", changelog)
+
+    def test_tests_only_pr_merge_with_chore_checkpoint_skips_bump(self):
+        main_branch = self.git("rev-parse", "--abbrev-ref", "HEAD")
+        self.git("checkout", "-b", "pr91")
+        self.write("plugins/p/tests/test_tool.py", "assert 1 == 1\n")
+        self.commit("chore: checkpoint")
+        self.git("checkout", main_branch)
+        self.merge_no_ff(
+            "pr91",
+            "Merge pull request #91 from owner/pr91\n\ntest(tool): add cases",
+        )
+
+        proc = self.run_bump("--dry-run", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertFalse(data["bumped"])
+        self.assertEqual(data["bump"], "none")
+
+    def test_breaking_pr_merge_commit_triggers_major(self):
+        main_branch = self.git("rev-parse", "--abbrev-ref", "HEAD")
+        self.git("checkout", "-b", "pr92")
+        self.write("plugins/p/bin/tool.py", "print('breaking')\n")
+        self.commit("feat(cli): slice")
+        self.git("checkout", main_branch)
+        self.merge_no_ff(
+            "pr92",
+            "Merge pull request #92 from owner/pr92\n\nfeat(cli)!: drop old flag",
+        )
+
+        proc = self.run_bump("--dry-run", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["bump"], "major")
+        self.assertEqual(data["new_version"], "2.0.0")
 
 
 if __name__ == "__main__":

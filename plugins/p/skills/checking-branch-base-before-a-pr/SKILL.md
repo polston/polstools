@@ -86,6 +86,12 @@ local is ahead. After a squash, sync with `git fetch origin && git reset --hard
 origin/main` — the local commits' content is already inside the squash commit
 on the remote.
 
+**Rebasing after recording intra-branch `Fixes: <sha>` trailers.** Rewriting
+branch commits changes their SHAs and breaks ancestor checks in
+`eval_bench.py mine-history`; avoid rebasing commits already referenced by
+`Fixes:` trailers (or refresh those trailers). After a non-squash PR merge
+commit, `git pull --ff-only` syncs `main` directly.
+
 **Assuming a fresh clone is in sync.** It is, at clone time. It stops being so
 the first time you commit locally without pushing.
 

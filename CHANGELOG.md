@@ -4,6 +4,34 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.43.1] (2026-12-16)
+
+### Bug Fixes
+
+- **codex**: discover Windows standalone releases through junctions (#80)
+
+### Documentation
+
+- **workflow**: add cold-reader check for public PRs, issues, and docs (#88)
+
+## [1.43.0] (2026-12-10)
+
+### Features
+
+- **workflow**: support non-squash merges and Fixes SHA eval mining (#87)
+
+## [1.42.1] (2026-12-10)
+
+### Bug Fixes
+
+- **adequacy-review**: clarify clean headings, overflow, and loop docs
+
+## [1.42.0] (2026-12-08)
+
+### Features
+
+- **building-evals**: add opt-in guardrail non-inferiority margin
+
 ## [1.41.1] (2026-12-06)
 
 ### Bug Fixes

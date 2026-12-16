@@ -314,6 +314,36 @@ class PlacesTests(AuditCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(self.rows(result.stdout)["email"][0], 1)
 
+    def test_coauthor_trailer_paired_with_non_email_trailers_is_accepted(self):
+        self.commit(
+            "fix(core): guard edge case\n\n"
+            "Fixes: a1b2c3d\n"
+            "Introduced-by: deadbee\n"
+            "Co-Authored-By: Automation <" + self.email("automation") + ">"
+        )
+
+        result = self.audit()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("1 co-author trailer(s).", result.stdout)
+
+    def test_non_coauthor_email_trailer_in_same_paragraph_is_a_finding(self):
+        for idx, line in enumerate((
+            "Signed-off-by: Person <" + self.email("leak") + ">",
+            "Fixes: <" + self.email("leak") + ">",
+        )):
+            with self.subTest(line=line):
+                sub_repo = self.root / f"sub_{idx}"
+                self.init(sub_repo)
+                self.commit(
+                    f"subject\n\n{line}\nCo-Authored-By: Automation <"
+                    + self.email("automation") + ">",
+                    repo=sub_repo,
+                )
+                res = self.audit(cwd=sub_repo)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertEqual(self.rows(res.stdout)["email"][0], 2)
+
     def test_commit_message_email_remains_a_finding(self):
         self.commit("contact " + self.email("private"))
 
