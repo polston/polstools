@@ -4528,7 +4528,7 @@ def score_ab(
         and (resolved_suite_role != "release_gate" or fp_sf_ho["n_units"] >= 2)
     )
 
-    if agg_providers is not None and not case_breakdowns:
+    if agg_providers is not None:
         for prov, info in agg_providers[0].items():
             if not info["priced"]:
                 unpriced_a.add(prov)
@@ -4538,6 +4538,8 @@ def score_ab(
 
     cost_breakdown_stats: dict | None = None
     cost_complete = True
+    all_bd_entries: list[tuple[str, dict[str, dict], dict[str, dict]]] = []
+    ho_bd_entries: list[tuple[str, dict[str, dict], dict[str, dict]]] = []
     if case_breakdowns or clean_case_breakdowns or agg_providers is not None:
         cost_complete = not unpriced_a and not unpriced_b
         if case_breakdowns or clean_case_breakdowns:
@@ -4741,6 +4743,22 @@ def score_ab(
             cost_met = False
             per_case_cost_sig = False
             heldout_cost_met = False
+        clean_cost_offset_blocked = False
+        overall_bd_red_pct: float | None = None
+        ho_bd_red_pct: float | None = None
+        if cost_complete and clean_case_breakdowns and all_bd_entries:
+            bd_a_mean = sum(float(v["usd"]) for (_, a, _) in all_bd_entries for v in a.values()) / len(all_bd_entries)
+            bd_b_mean = sum(float(v["usd"]) for (_, _, b) in all_bd_entries for v in b.values()) / len(all_bd_entries)
+            overall_bd_red_pct = ((bd_a_mean - bd_b_mean) / bd_a_mean) if bd_a_mean > 0.0 else None
+            if ho_bd_entries:
+                ho_bd_a = sum(float(v["usd"]) for (_, a, _) in ho_bd_entries for v in a.values()) / len(ho_bd_entries)
+                ho_bd_b = sum(float(v["usd"]) for (_, _, b) in ho_bd_entries for v in b.values()) / len(ho_bd_entries)
+                ho_bd_red_pct = ((ho_bd_a - ho_bd_b) / ho_bd_a) if ho_bd_a > 0.0 else None
+            if overall_bd_red_pct is None or overall_bd_red_pct < min_cost_reduction - 1e-12 or (
+                ho_bd_red_pct is not None and ho_bd_red_pct < min_cost_reduction - 1e-12
+            ):
+                clean_cost_offset_blocked = True
+                cost_met = False
         efficiency_win = non_inferior_all and non_inferior_ho and cost_met and cost_complete
 
         efficiency_stats = {
@@ -4877,7 +4895,13 @@ def score_ab(
             and raw_cost_reduction_pct is not None
             and raw_cost_reduction_pct >= min_cost_reduction - 1e-12
         )
-        if efficiency_win or unpriced_blocked:
+        clean_offset_gate_blocked = (
+            non_inferiority_margin is not None
+            and clean_cost_offset_blocked
+            and non_inferior_all
+            and non_inferior_ho
+        )
+        if efficiency_win or unpriced_blocked or clean_offset_gate_blocked:
             if unpriced_blocked:
                 parts = [
                     f"{arm}: {', '.join(provs)}"
@@ -4886,6 +4910,10 @@ def score_ab(
                 ]
                 efficiency_gate_issues.append(
                     f"release_gate forbids efficiency_supported while cost breakdown has unpriced provider spend ({'; '.join(parts)})"
+                )
+            if clean_offset_gate_blocked:
+                efficiency_gate_issues.append(
+                    "release_gate forbids efficiency_supported because combined cost across defect and clean cases did not meet min_cost_reduction"
                 )
             if per_case_cost_stats is None:
                 efficiency_gate_issues.append(
@@ -4975,7 +5003,7 @@ def score_ab(
                 release_gate_failures = supported_gate_issues
             elif precision_candidate and precision_gate_issues:
                 release_gate_failures = precision_gate_issues
-            elif (efficiency_win or unpriced_blocked) and efficiency_gate_issues:
+            elif (efficiency_win or unpriced_blocked or clean_offset_gate_blocked) and efficiency_gate_issues:
                 release_gate_failures = efficiency_gate_issues
         if all_delta > 0 and heldout_delta > 0 and splits["all"]["regressed"] == 0:
             verdict = "directional_positive"
@@ -5082,6 +5110,11 @@ def score_ab(
             presumption_warnings.append(
                 f"Partial provider cost breakdown coverage: {len(case_breakdowns)}/{len(seen_case_splits)} "
                 f"defect cases reported arm_a_cost_breakdown/arm_b_cost_breakdown (total cases={total_distinct_cases})."
+            )
+        if non_inferiority_margin is not None and clean_cost_offset_blocked and overall_bd_red_pct is not None:
+            presumption_warnings.append(
+                f"Clean-case cost spend offset defect-case savings: combined mean cost across defects + clean_cases "
+                f"changed by {-overall_bd_red_pct * 100:+.1f}% (below -{min_cost_reduction * 100:.0f}% target), blocking efficiency_supported."
             )
     if per_case_cost_stats is not None:
         if len(case_costs) < len(seen_case_splits):

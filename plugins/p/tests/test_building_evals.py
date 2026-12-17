@@ -1383,6 +1383,37 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertNotEqual("efficiency_supported", sc_agg_unpriced["verdict"])
         self.assertFalse(sc_agg_unpriced["cost_breakdown"]["complete"])
 
+        # Probe 1: Unpriced aggregate cost.arm_b_providers alongside priced defect rows also blocks efficiency_supported
+        agg_plus_defects = json.loads(json.dumps(priced_payload))
+        agg_plus_defects["cost"]["arm_a_providers"] = {"claude": {"usd": 0.40}}
+        agg_plus_defects["cost"]["arm_b_providers"] = {
+            "claude": {"usd": 0.16},
+            "unlisted_provider": {"input_tokens": 50000, "output_tokens": 1000},
+        }
+        sc_apd = self.bench.score_ab(
+            agg_plus_defects,
+            min_replicates=6,
+            non_inferiority_margin=0.10,
+            min_cost_reduction=0.15,
+        )
+        self.assertFalse(sc_apd["cost_breakdown"]["complete"])
+        self.assertEqual(["unlisted_provider"], sc_apd["cost_breakdown"]["unpriced_providers"]["arm_b"])
+        self.assertNotEqual("efficiency_supported", sc_apd["verdict"])
+
+        # Probe 2: Priced clean-case cost regressions offsetting defect savings block efficiency_supported
+        clean_offset = json.loads(json.dumps(priced_payload))
+        for crow in clean_offset["clean_cases"]:
+            crow["arm_a_cost_breakdown"] = {"claude": {"usd": 0.10}}
+            crow["arm_b_cost_breakdown"] = {"claude": {"usd": 2.00}}
+        sc_co = self.bench.score_ab(
+            clean_offset,
+            min_replicates=6,
+            non_inferiority_margin=0.10,
+            min_cost_reduction=0.15,
+        )
+        self.assertNotEqual("efficiency_supported", sc_co["verdict"])
+        self.assertTrue(any("Clean-case cost spend offset defect-case savings" in w for w in sc_co["presumption_warnings"]))
+
         # 6. HTML report renders provider breakdown and unpriced warning without external URLs
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
