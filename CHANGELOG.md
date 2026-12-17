@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.43.2] (2026-12-17)
+
+### Documentation
+
+- **skills**: add user-facing guides and pipeline flowcharts (#85)
+
 ## [1.43.1] (2026-12-16)
 
 ### Bug Fixes
