@@ -152,6 +152,13 @@ class CrossHarnessGoalGuidanceTests(unittest.TestCase):
                     f"Private host path found in {path.name}",
                 )
 
+    def test_shared_rules_distinguish_absence_greps_from_negated_greps(self):
+        rules = " ".join(
+            section(SKILL.read_text(encoding="utf-8"), "## Shared rules").lower().split()
+        )
+        self.assertIn("expect exit code `1` on absence greps", rules)
+        self.assertNotIn("negated greps", rules)
+
 
 if __name__ == "__main__":
     unittest.main()
