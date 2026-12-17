@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.43.5] (2026-12-17)
+
+### Bug Fixes
+
+- **retro**: handle non-UTF-8 stdout and isolate test environment (#90)
+
 ## [1.43.4] (2026-12-17)
 
 ### Bug Fixes
