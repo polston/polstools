@@ -178,6 +178,29 @@ class ControlCharacters(Sandbox):
             self.assertIn("\t", out)
             self.assertIn("\n", out)
 
+    def test_retro_skills_survives_ascii_stdout(self):
+        self.write_session([
+            claude_user("do work", NOW),
+            claude_assistant("working on it " * 20, NOW + timedelta(seconds=2)),
+        ])
+        self.assertIn(self.run_tool("retro.py", "extract").returncode, (0, 1))
+        buf = io.BytesIO()
+        stream = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(sys, "argv", ["retro.py", "skills"]), \
+                mock.patch.object(sys, "stdout", stream), \
+                mock.patch.object(sys, "stderr", err), \
+                self.assertRaises(SystemExit) as stop:
+            retro = _load("retro_ascii_under_test", "retro.py")
+            retro.main()
+        stream.flush()
+        output = buf.getvalue().decode("ascii")
+        stream.detach()
+        self.assertIn(stop.exception.code, (0, 1), err.getvalue())
+        self.assertEqual("", err.getvalue())
+        self.assertIn("No observed attribution", output)
+
 
 class MalformedUsageRows(Sandbox):
     MODEL = "claude-sonnet-5-5"
