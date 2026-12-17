@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.43.3] (2026-12-17)
+
+### Bug Fixes
+
+- **writing-goals**: expect exit code 1 on absence greps (#46)
+
 ## [1.43.2] (2026-12-17)
 
 ### Documentation
