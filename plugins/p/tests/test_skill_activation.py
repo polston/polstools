@@ -10,6 +10,8 @@ import time
 import unittest
 from unittest import mock
 
+from home_env import strip_harness_env
+
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = PLUGIN_ROOT.parents[1]
@@ -405,9 +407,7 @@ class NativeSyncFileTests(unittest.TestCase):
 
 class ActivationCliTests(unittest.TestCase):
     def env(self, root, session="session-a"):
-        env = dict(os.environ)
-        for name in ("CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID"):
-            env.pop(name, None)
+        env = strip_harness_env(os.environ)
         env.update(
             {
                 "P_SKILL_CONFIG_FILE": str(root / "global.json"),
@@ -418,7 +418,6 @@ class ActivationCliTests(unittest.TestCase):
                 "CODEX_THREAD_ID": session,
             }
         )
-        env.pop("P_SKILL_PROFILE", None)
         return env
 
     def run_ctl(self, args, env):
@@ -529,6 +528,20 @@ class ActivationCliTests(unittest.TestCase):
             self.assertIn("Path(__file__).resolve().parents[3]", text)
             self.assertNotIn("CLAUDE_PLUGIN_ROOT", text)
 
+    def test_cli_helper_isolates_ambient_antigravity_and_harness_override(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ,
+            {
+                "ANTIGRAVITY_CONVERSATION_ID": "outer-agy",
+                "P_SKILL_HARNESS": "antigravity",
+                "P_SKILL_PROFILE": "work",
+            },
+        ):
+            env = self.env(Path(tmp))
+            result = self.run_ctl(["status", "--json"], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual("home", json.loads(result.stdout)["profile"])
+
 
 class ControllerExitContractTests(unittest.TestCase):
     """Runs a copy of the controller in a scratch plugin layout so its
@@ -552,9 +565,7 @@ class ControllerExitContractTests(unittest.TestCase):
                 path = self.plugin / "commands" / (component + ".md")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("x\n", encoding="utf-8")
-        self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID",
-                                 "P_SKILL_PROFILE", "P_SKILL_SKIP_STATUS_SYNC")}
+        self.env = strip_harness_env(os.environ, extra=("P_SKILL_SKIP_STATUS_SYNC",))
         self.env.update({
             "P_SKILL_CONFIG_FILE": str(self.root / "global.json"),
             "P_SKILL_STATE_DIR": str(self.root / "sessions"),

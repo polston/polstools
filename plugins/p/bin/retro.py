@@ -2851,6 +2851,10 @@ def main():
     p_rules.set_defaults(func=cmd_rules)
 
     args = parser.parse_args()
+    # Reports include non-ASCII punctuation (for example em dashes); a legacy
+    # console code page would otherwise raise UnicodeEncodeError on stdout.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     try:
         code = args.func(args)
     except Exception as error:  # noqa: BLE001 -- the exit-code contract

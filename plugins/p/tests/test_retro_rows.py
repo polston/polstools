@@ -52,7 +52,8 @@ class SelfExclusion(unittest.TestCase):
         retro = load_retro()
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "tid-1",
                                           "CODEX_SESSION_ID": "sid-1",
-                                          "CLAUDE_CODE_SESSION_ID": "cid-1"}):
+                                          "CLAUDE_CODE_SESSION_ID": "cid-1"},
+                             clear=True):
             ids = retro.reporting_session_ids(["extra-1"])
         self.assertEqual({"extra-1", "tid-1", "sid-1", "cid-1"}, ids)
 

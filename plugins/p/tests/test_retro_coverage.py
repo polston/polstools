@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+from home_env import session_env_vars
 from test_retro_extract import load_retro
 from test_retro_reporting import base_row
 
@@ -29,11 +30,11 @@ class RetroRun(unittest.TestCase):
                 fh.write(json.dumps(row) + "\n")
 
     def run_retro(self, *argv):
-        env = {"RETRO_HOME": str(self.work),
+        env = {**{name: "" for name in session_env_vars()},
+               "RETRO_HOME": str(self.work),
                "CLAUDE_CONFIG_DIR": str(self.claude_home),
                "CODEX_HOME": str(Path(self.tmp.name) / "absent-cx"),
-               "RETRO_ANTIGRAVITY_HOME": str(Path(self.tmp.name) / "absent-agy"),
-               "CLAUDE_CODE_SESSION_ID": ""}
+               "RETRO_ANTIGRAVITY_HOME": str(Path(self.tmp.name) / "absent-agy")}
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, env), \
                 mock.patch("sys.argv", ["retro", *argv]), \

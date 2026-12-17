@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from home_env import home_vars
+from home_env import home_vars, strip_harness_env
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -94,10 +94,11 @@ class StatuslineUnitTests(unittest.TestCase):
     def test_powershell_profile_with_only_per_user_git(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            env = {**os.environ, **home_vars(root), "LOCALAPPDATA": tmp,
-                   "POLSTOOLS_PYTHON": sys.executable, "P_STATUSLINE_NO_REFRESH": "1",
-                   "P_SKILL_CONFIG_FILE": str(root / "profile.json"),
-                   "P_SKILL_STATE_DIR": str(root / "sessions"), "COLUMNS": "200"}
+            env = strip_harness_env(os.environ)
+            env.update({**home_vars(root), "LOCALAPPDATA": tmp,
+                        "POLSTOOLS_PYTHON": sys.executable, "P_STATUSLINE_NO_REFRESH": "1",
+                        "P_SKILL_CONFIG_FILE": str(root / "profile.json"),
+                        "P_SKILL_STATE_DIR": str(root / "sessions"), "COLUMNS": "200"})
             git_core = subprocess.check_output(["git", "--exec-path"], text=True).strip()
             git_bin = Path(git_core).parents[1] / "bin"
             candidate = root / "Programs/Git/cmd/git.exe"
@@ -192,7 +193,7 @@ class StatuslineCliTests(unittest.TestCase):
         cls.ctl = load_ctl()
 
     def make_env(self, root):
-        env = dict(os.environ)
+        env = strip_harness_env(os.environ)
         env.pop("RETRO_HOME", None)
         env.pop("P_STATUSLINE_NUDGE", None)
         env.update(
@@ -647,8 +648,6 @@ class StatuslineCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = self.make_env(root)
-            for name in ("CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID"):
-                env.pop(name, None)
             env.update(
                 {
                     "CODEX_THREAD_ID": "test-session",
