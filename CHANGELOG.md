@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.44.0] (2026-12-17)
+
+### Features
+
+- **building-evals**: track multi-provider cost, block unpriced wins (#91)
+
 ## [1.43.5] (2026-12-17)
 
 ### Bug Fixes
