@@ -203,6 +203,84 @@ def _verify_blinded_context_files(key_data: dict, blinded_dir: Path) -> list[dic
     return verified
 
 
+def _verify_blinded_candidates(key_data: dict, x_path: Path, y_path: Path) -> None:
+    """Verify candidate-X.md and candidate-Y.md against sealed-key hashes when recorded."""
+    for sha_key, label, path in (
+        ("candidate_x_sha256", "candidate-X.md", x_path),
+        ("candidate_y_sha256", "candidate-Y.md", y_path),
+    ):
+        expected_sha = key_data.get(sha_key)
+        if not expected_sha:
+            continue
+        actual_sha = _sha256_bytes(path.read_bytes())
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"blinded artifact tampered ({label}): expected {expected_sha}, got {actual_sha}"
+            )
+
+
+def _wrap_judge_file(src: Path, dest: Path, role: str, display_name: str, bundle_tag: str) -> dict:
+    """Copy a blinded artifact to dest wrapped with self-identifying role/hash banners."""
+    raw_bytes = src.read_bytes()
+    body = raw_bytes.decode("utf-8")
+    sha = _sha256_bytes(raw_bytes)
+    n_lines = len(body.splitlines())
+    header = (
+        f"=== SPARRING ARTIFACT: {role} | file={display_name} | "
+        f"content_lines={n_lines} | sha256={sha[:12]} | bundle={bundle_tag} ==="
+    )
+    footer = (
+        f"=== END SPARRING ARTIFACT: {role} | file={display_name} | bundle={bundle_tag} ==="
+    )
+    if not body:
+        wrapped = f"{header}\n{footer}\n"
+    elif body.endswith("\n"):
+        wrapped = f"{header}\n{body}{footer}\n"
+    else:
+        wrapped = f"{header}\n{body}\n{footer}\n"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(wrapped.encode("utf-8"))
+    return {
+        "role": role,
+        "name": display_name,
+        "path": str(dest.resolve()),
+        "content_lines": n_lines,
+        "sha256": sha,
+    }
+
+
+def _write_wrapped_judge_files(
+    blinded_dir: Path,
+    bundle_tag: str,
+    brief_path: Path,
+    x_path: Path,
+    y_path: Path,
+    all_context: list[dict],
+) -> dict:
+    """Write self-identifying judge-read copies under blinded/judge-files/ without altering blinded/."""
+    judge_files_dir = (blinded_dir / "judge-files").resolve()
+    if judge_files_dir.exists():
+        shutil.rmtree(judge_files_dir)
+    judge_files_dir.mkdir(parents=True, exist_ok=True)
+
+    return {
+        "judge_files_dir": judge_files_dir,
+        "brief": _wrap_judge_file(brief_path, judge_files_dir / "brief.md", "SHARED BRIEF", "brief.md", bundle_tag),
+        "candidate_x": _wrap_judge_file(x_path, judge_files_dir / "candidate-X.md", "CANDIDATE X", "candidate-X.md", bundle_tag),
+        "candidate_y": _wrap_judge_file(y_path, judge_files_dir / "candidate-Y.md", "CANDIDATE Y", "candidate-Y.md", bundle_tag),
+        "context_files": [
+            _wrap_judge_file(
+                Path(rec["path"]),
+                judge_files_dir / "context" / rec["name"],
+                f"CONTEXT ({rec['name']})",
+                rec["name"],
+                bundle_tag,
+            )
+            for rec in all_context
+        ],
+    }
+
+
 def _validate_judge_payload(payload: dict, expected_request_id: str, expected_sha: str) -> None:
     required = {
         "request_id",
@@ -737,11 +815,11 @@ def cmd_anonymize(args) -> int:
     blinded_dir.mkdir(parents=True, exist_ok=True)
     brief_src = round_dir / "brief.md"
     if brief_src.is_file():
-        (blinded_dir / "brief.md").write_text(brief_src.read_text(encoding="utf-8"), encoding="utf-8")
+        (blinded_dir / "brief.md").write_bytes(brief_src.read_text(encoding="utf-8").encode("utf-8"))
     x_path = blinded_dir / "candidate-X.md"
     y_path = blinded_dir / "candidate-Y.md"
-    x_path.write_text(x_txt, encoding="utf-8")
-    y_path.write_text(y_txt, encoding="utf-8")
+    x_path.write_bytes(x_txt.encode("utf-8"))
+    y_path.write_bytes(y_txt.encode("utf-8"))
 
     # Auto-inherit round.json context files plus any CLI --context-file inputs
     inherited_sources: list[Path] = []
@@ -825,6 +903,7 @@ def cmd_judge_packet(args) -> int:
     if not brief_path.is_file() or not x_path.is_file() or not y_path.is_file():
         raise FileNotFoundError("anonymized brief and candidate files not found")
 
+    _verify_blinded_candidates(key_data, x_path, y_path)
     verified_context = _verify_blinded_context_files(key_data, blinded_dir)
     late_sources = list(getattr(args, "context_file", None) or [])
     all_context = _stage_context_files(
@@ -841,6 +920,38 @@ def cmd_judge_packet(args) -> int:
 
     schema_json = json.dumps(contract["judge_schema"], indent=2)
     inline_mode = bool(getattr(args, "inline", False))
+    wrapped_files = None
+    if not inline_mode:
+        bundle_tag = str(key_data["artifacts_sha256"])[:12]
+        wrapped_files = _write_wrapped_judge_files(
+            blinded_dir,
+            bundle_tag,
+            brief_path,
+            x_path,
+            y_path,
+            all_context,
+        )
+        integrity_note = contract["judge_prompt"]["file_backed_integrity_instruction"]
+
+        def _format_wrapped_line(label: str, rec: dict) -> str:
+            return f"- {label}: {rec['path']} ({rec['content_lines']} lines)"
+
+        file_lines = [
+            _format_wrapped_line("Brief", wrapped_files["brief"]),
+            _format_wrapped_line("Candidate X", wrapped_files["candidate_x"]),
+            _format_wrapped_line("Candidate Y", wrapped_files["candidate_y"]),
+            *[
+                _format_wrapped_line(f"Context ({rec['name']})", rec)
+                for rec in wrapped_files["context_files"]
+            ],
+        ]
+        file_header = (
+            "Read ONLY these listed files (do NOT list or read parent directories):"
+            if all_context
+            else "Read ONLY these three files (do NOT list or read parent directories):"
+        )
+        file_backed_body = f"{file_header}\n" + "\n".join(file_lines) + f"\n\n{integrity_note}\n\n"
+
     requests = []
     for idx in range(1, judges + 1):
         req_id = f"judge-{idx}-{secrets.token_hex(4)}"
@@ -860,19 +971,7 @@ def cmd_judge_packet(args) -> int:
                 f"=== CANDIDATE Y ===\n{y_txt}\n\n"
             )
         else:
-            file_lines = [
-                f"- Brief: {brief_path}",
-                f"- Candidate X: {x_path}",
-                f"- Candidate Y: {y_path}",
-            ]
-            for rec in all_context:
-                file_lines.append(f"- Context ({rec['name']}): {rec['path']}")
-            header = (
-                "Read ONLY these listed files (do NOT list or read parent directories):"
-                if all_context
-                else "Read ONLY these three files (do NOT list or read parent directories):"
-            )
-            body = f"{header}\n" + "\n".join(file_lines) + "\n\n"
+            body = file_backed_body
         prompt = (
             f"{contract['judge_prompt']['preamble']}\n\n"
             f"REQUEST_ID: {req_id}\n"
@@ -912,6 +1011,8 @@ def cmd_judge_packet(args) -> int:
         "judges": judges,
         "requests": requests,
     }
+    if wrapped_files is not None:
+        packet["judge_files_dir"] = str(wrapped_files["judge_files_dir"])
     if all_context:
         packet["context_files"] = all_context
     out_path = round_dir / "judge-packets.json"
@@ -1241,6 +1342,9 @@ def cmd_self_check(_args) -> int:
         entry = stage_deliverables.get(stage)
         if not isinstance(entry, str) or not entry.strip():
             raise ValueError(f"contract-v1.json missing stage_deliverables entry for stage {stage!r}")
+    integrity_instruction = contract["judge_prompt"].get("file_backed_integrity_instruction")
+    if not isinstance(integrity_instruction, str) or not integrity_instruction.strip():
+        raise ValueError("contract-v1.json missing judge_prompt.file_backed_integrity_instruction")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -1289,7 +1393,22 @@ def cmd_self_check(_args) -> int:
         rc = cmd_judge_packet(argparse.Namespace(round_dir=round_dir, judges=2, inline=False, context_file=[]))
         if rc != 0:
             raise ValueError("self-check judge-packet failed")
+        judge_files = round_dir / "blinded" / "judge-files"
+        for expected_wrapped in (
+            judge_files / "brief.md",
+            judge_files / "candidate-X.md",
+            judge_files / "candidate-Y.md",
+            judge_files / "context" / "promoted-plan.md",
+        ):
+            if not expected_wrapped.is_file():
+                raise ValueError(f"self-check missing wrapped judge artifact: {expected_wrapped}")
+            text = expected_wrapped.read_text(encoding="utf-8")
+            if not text.startswith("=== SPARRING ARTIFACT:") or "=== END SPARRING ARTIFACT:" not in text:
+                raise ValueError(f"self-check missing role banners in wrapped judge artifact: {expected_wrapped}")
         packets = json.loads((round_dir / "judge-packets.json").read_text(encoding="utf-8"))
+        for req in packets["requests"]:
+            if integrity_instruction not in req.get("prompt", ""):
+                raise ValueError("self-check judge prompt missing file_backed_integrity_instruction")
         responses = [
             {
                 "request_id": req["request_id"],
