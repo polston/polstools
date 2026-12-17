@@ -2353,6 +2353,37 @@ class SparringSkillsTests(unittest.TestCase):
         self.assertEqual(77, m_branch["number"])
         self.assertEqual("head_branch", m_branch["match_reason"])
 
+    def test_init_constrains_control_and_treatment_prompts_to_stage_deliverable(self):
+        contract = json.loads((SKILL_ROOT / "contract-v1.json").read_text(encoding="utf-8"))
+        deliverables = contract["worker_isolation"]["stage_deliverables"]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            brief = tmp_path / "brief.md"
+            brief.write_text("Perform a read-only audit of helper error exits.\n", encoding="utf-8")
+            work = tmp_path / "spar"
+            for stage in contract["stages"]:
+                expected = deliverables[stage]
+                self.assertTrue(isinstance(expected, str) and expected.strip())
+                with self.subTest(stage=stage):
+                    r_init = _run_helper(
+                        "init",
+                        "--work-dir", str(work),
+                        "--stage", stage,
+                        "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
+                        "--brief", str(brief),
+                        "--harness", "antigravity",
+                        "--round-id", f"round-{stage}",
+                    )
+                    self.assertEqual(0, r_init.returncode, r_init.stderr)
+                    packet = json.loads(r_init.stdout)
+                    self.assertIn(expected, packet["control_prompt"])
+                    self.assertIn(expected, packet["treatment_prompt"])
+                    if stage in ("plan", "goal", "review"):
+                        self.assertIn("Do NOT", packet["control_prompt"])
+                        self.assertIn("modify repository files", packet["control_prompt"])
+                    elif stage == "execute":
+                        self.assertIn("Execute the scoped work", packet["control_prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()

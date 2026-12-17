@@ -76,7 +76,15 @@
   "worker_isolation": {
     "control_preamble": "You are producing an artifact using ONLY default harness engineering instincts and read-only inspection of the target codebase. Do NOT read or follow the candidate skill under evaluation. Produce a clean standalone artifact with zero meta-commentary about comparative testing.",
     "treatment_preamble": "Read and follow the candidate skill at {skill_path} (including any required preflight check) using the identical grounded brief below. Produce a clean standalone artifact with zero meta-commentary identifying the skill methodology or comparative testing.",
-    "leak_ban": "Never mention 'Arm A', 'Arm B', 'control arm', 'treatment arm', 'A/B sparring', or 'produced by <skill>' inside your output artifact."
+    "leak_ban": "Never mention 'Arm A', 'Arm B', 'control arm', 'treatment arm', 'A/B sparring', or 'produced by <skill>' inside your output artifact.",
+    "stage_deliverables": {
+      "plan": "STAGE DELIVERABLE (plan): Produce an executable plan artifact for the brief below using read-only inspection only. Do NOT execute the planned task or modify repository files; write the plan to OUTPUT_PATH.",
+      "goal": "STAGE DELIVERABLE (goal): Draft a bounded autonomous /goal contract artifact for the brief below using read-only inspection only. Do NOT execute the goal or modify repository files; write the goal contract to OUTPUT_PATH.",
+      "review": "STAGE DELIVERABLE (review): Produce a read-only code or design review report for the brief below. Do NOT modify repository files; write the review report to OUTPUT_PATH.",
+      "skill": "STAGE DELIVERABLE (skill): Produce the requested skill or instruction artifact for the brief below without executing unrelated repository changes; write the artifact to OUTPUT_PATH.",
+      "execute": "STAGE DELIVERABLE (execute): Execute the scoped work requested in the brief below and write the resulting summary/evidence artifact to OUTPUT_PATH.",
+      "pilot-handoff": "STAGE DELIVERABLE (pilot-handoff): Draft a pilot registration and follow-up handoff artifact for the brief below using read-only inspection only; write the artifact to OUTPUT_PATH."
+    }
   },
   "blinding_leak_patterns": [
     "\\b(?:control|treatment)\\s+arm\\b",

@@ -652,14 +652,18 @@ def cmd_init(args) -> int:
         context_block = f"CONTEXT_FILES:\n{lines}\n\n"
 
     iso = contract["worker_isolation"]
+    stage_deliverables = iso.get("stage_deliverables") or {}
+    stage_deliverable = stage_deliverables.get(args.stage)
+    if not isinstance(stage_deliverable, str) or not stage_deliverable.strip():
+        raise ValueError(f"missing stage_deliverables entry in contract for stage {args.stage!r}")
     control_prompt = (
-        f"{iso['control_preamble']}\n{iso['leak_ban']}\n\n"
+        f"{iso['control_preamble']}\n{iso['leak_ban']}\n{stage_deliverable}\n\n"
         f"OUTPUT_PATH: {round_dir / 'control.md'}\n\n"
         f"{context_block}"
         f"SHARED_BRIEF:\n{brief_text}"
     )
     treatment_prompt = (
-        f"{iso['treatment_preamble'].format(skill_path=skill_md)}\n{iso['leak_ban']}\n\n"
+        f"{iso['treatment_preamble'].format(skill_path=skill_md)}\n{iso['leak_ban']}\n{stage_deliverable}\n\n"
         f"OUTPUT_PATH: {round_dir / 'treatment.md'}\n\n"
         f"{context_block}"
         f"SHARED_BRIEF:\n{brief_text}"
@@ -1232,6 +1236,11 @@ def cmd_self_check(_args) -> int:
     ):
         if key not in contract:
             raise ValueError(f"contract-v1.json missing required key: {key}")
+    stage_deliverables = contract["worker_isolation"].get("stage_deliverables") or {}
+    for stage in contract["stages"]:
+        entry = stage_deliverables.get(stage)
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError(f"contract-v1.json missing stage_deliverables entry for stage {stage!r}")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -1255,6 +1264,11 @@ def cmd_self_check(_args) -> int:
         if rc != 0:
             raise ValueError("self-check init failed")
         round_dir = work_dir / "round1"
+        init_packets = json.loads((round_dir / "worker-packets.json").read_text(encoding="utf-8"))
+        goal_deliverable = stage_deliverables["goal"]
+        for field in ("control_prompt", "treatment_prompt"):
+            if goal_deliverable not in init_packets.get(field, ""):
+                raise ValueError(f"self-check missing stage deliverable in {field}")
         ctrl = round_dir / "control.md"
         treat = round_dir / "treatment.md"
         ctrl.write_text("# Goal One\nRun unit tests.\n", encoding="utf-8")
