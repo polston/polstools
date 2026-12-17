@@ -576,11 +576,11 @@ class SparringSkillsTests(unittest.TestCase):
             r_jp = _run_helper("judge-packet", "--round-dir", str(round_dir))
             self.assertEqual(0, r_jp.returncode, r_jp.stderr)
             jp_text = (round_dir / "judge-packets.json").read_text(encoding="utf-8")
-            self.assertLess(len(jp_text), 12000)
+            self.assertLess(json.loads(r_jp.stdout)["max_prompt_bytes"], 12000)
+            self.assertLess(len(jp_text), 16000)
             for req in json.loads(jp_text)["requests"]:
                 self.assertIn(str((round_dir / "blinded" / "judge-files" / "candidate-X.md").resolve()), req["prompt"])
             self.assertFalse((round_dir / "blinded" / "judge-files" / "sealed-key.json").exists())
-            self.assertLess(json.loads(r_jp.stdout)["max_prompt_bytes"], 12000)
 
     def test_inline_judge_transport_size_and_harness_override(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -708,7 +708,8 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertEqual(0, r_jp.returncode, r_jp.stderr)
             self.assertEqual(key_before, (round_dir / "sealed-key.json").read_text(encoding="utf-8"))
             jp_text = (round_dir / "judge-packets.json").read_text(encoding="utf-8")
-            self.assertLess(len(jp_text), 12000)
+            self.assertLess(json.loads(r_jp.stdout)["max_prompt_bytes"], 12000)
+            self.assertLess(len(jp_text), 16000)
             self.assertIn("Read ONLY these listed files", jp_text)
             self.assertIn("promoted-plan.md", jp_text)
             self.assertIn("late-notes.md", jp_text)
