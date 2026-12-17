@@ -15,7 +15,7 @@ import unittest
 import unicodedata
 from unittest import mock
 
-from home_env import home_vars
+from home_env import home_vars, strip_harness_env
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +24,6 @@ CONTRACT = json.loads(
     (Path(__file__).resolve().parent / "fixtures" / "statusline-contract.json").read_text("utf-8")
 )
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-SESSION_VARS = ("CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID")
 
 
 def load_renderer():
@@ -72,8 +71,8 @@ class FakeHome:
     NOW = 1_800_000_000_000
 
     def env(self, columns=None, no_refresh=False):
-        env = dict(os.environ)
-        for name in SESSION_VARS + (
+        env = strip_harness_env(os.environ)
+        for name in (
             "COLUMNS",
             "USERPROFILE",
             "CLAUDE_CONFIG_DIR",

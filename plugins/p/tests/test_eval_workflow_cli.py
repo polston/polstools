@@ -20,6 +20,7 @@ from retro_eval.workflow.records import Record
 from retro_eval.workflow.errors import WorkflowError
 from retro_eval.workflow.packs import Pack, PackRegistry, default_packs
 from retro_eval.adapters.registry import AdapterRegistry, default_registry
+from home_env import session_env_vars
 from test_eval_workflow_sources import source_fixture
 from test_eval_workflow_records import TIME, case, analysis_payload
 
@@ -817,10 +818,11 @@ class CliTests(unittest.TestCase):
                 return {'status': 'budget_exhausted', 'reason': 'authored_interruption'}
             return original_unit(runner, *args, **kwargs)
         roots = {'antigravity': source}
-        with patch.dict(os.environ, {'CODEX_THREAD_ID': 'SAMPLE'}), patch.object(Runner, 'unit', interrupt):
+        cleared = {name: "" for name in session_env_vars()}
+        with patch.dict(os.environ, {**cleared, 'CODEX_THREAD_ID': 'SAMPLE'}), patch.object(Runner, 'unit', interrupt):
             first = run_automatic(self.store, roots=roots, captured_at=TIME)
         self.assertEqual(first['state'], 'partial')
-        with patch.dict(os.environ, {'CODEX_THREAD_ID': 'new-reporter'}):
+        with patch.dict(os.environ, {**cleared, 'CODEX_THREAD_ID': 'new-reporter'}):
             resumed = run_automatic(self.store, roots=roots, resume=first['run_id'])
         self.assertEqual(resumed['state'], 'completed')
         self.assertEqual(resumed['plan'], first['plan'])

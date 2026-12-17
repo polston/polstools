@@ -48,6 +48,7 @@ class Sandbox(unittest.TestCase):
             "CLAUDE_CONFIG_DIR": str(self.cc), "CODEX_HOME": str(self.cx),
             "RETRO_ANTIGRAVITY_HOME": str(self.agy),
             "RETRO_HOME": str(self.work), "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONUTF8": "1",
         }
 
     def write_session(self, rows, name="s1"):
@@ -57,11 +58,12 @@ class Sandbox(unittest.TestCase):
     def run_tool(self, script, *argv):
         return subprocess.run(
             ["sh", str(LAUNCHER), "-B", str(BIN / script), *argv],
-            env=self.env, capture_output=True, text=True, timeout=120)
+            env=self.env, capture_output=True, text=True, encoding="utf-8",
+            timeout=120)
 
     def ledger(self):
         path = self.work / "metrics.jsonl"
-        return [json.loads(l) for l in path.read_text().splitlines() if l]
+        return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l]
 
 
 class WrongTypedFields(Sandbox):
@@ -150,13 +152,18 @@ class ControlCharacters(Sandbox):
         self.assertIn(self.run_tool("retro.py", "extract").returncode, (0, 1))
         skills = self.run_tool("retro.py", "skills")
         self.assertEqual(0, skills.returncode, skills.stderr)
+        self.assertIsInstance(skills.stdout, str)
+        self.assertIn("—", skills.stdout)
         self.assert_clean(skills.stdout, "skills stdout")
         self.assertIn("sk", skills.stdout)
         pack = self.run_tool("retro.py", "pack", "--days", "30")
         self.assert_clean(pack.stdout, "pack stdout")
         for path in self.work.rglob("*"):
             if path.is_file():
-                self.assert_clean(path.read_text(errors="replace"), path.name)
+                self.assert_clean(
+                    path.read_text(encoding="utf-8", errors="replace"),
+                    path.name,
+                )
 
     def test_cache_ttl_unpriced_model(self):
         rows = [usage_row("r%d" % i, ESCAPE, 1000, 0, 500, 10,
