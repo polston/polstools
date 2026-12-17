@@ -576,10 +576,11 @@ class SparringSkillsTests(unittest.TestCase):
             r_jp = _run_helper("judge-packet", "--round-dir", str(round_dir))
             self.assertEqual(0, r_jp.returncode, r_jp.stderr)
             jp_text = (round_dir / "judge-packets.json").read_text(encoding="utf-8")
-            self.assertLess(len(jp_text), 12000)
-            for req in json.loads(jp_text)["requests"]:
-                self.assertIn(str((round_dir / "blinded" / "candidate-X.md").resolve()), req["prompt"])
             self.assertLess(json.loads(r_jp.stdout)["max_prompt_bytes"], 12000)
+            self.assertLess(len(jp_text), 16000)
+            for req in json.loads(jp_text)["requests"]:
+                self.assertIn(str((round_dir / "blinded" / "judge-files" / "candidate-X.md").resolve()), req["prompt"])
+            self.assertFalse((round_dir / "blinded" / "judge-files" / "sealed-key.json").exists())
 
     def test_inline_judge_transport_size_and_harness_override(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -707,7 +708,8 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertEqual(0, r_jp.returncode, r_jp.stderr)
             self.assertEqual(key_before, (round_dir / "sealed-key.json").read_text(encoding="utf-8"))
             jp_text = (round_dir / "judge-packets.json").read_text(encoding="utf-8")
-            self.assertLess(len(jp_text), 12000)
+            self.assertLess(json.loads(r_jp.stdout)["max_prompt_bytes"], 12000)
+            self.assertLess(len(jp_text), 16000)
             self.assertIn("Read ONLY these listed files", jp_text)
             self.assertIn("promoted-plan.md", jp_text)
             self.assertIn("late-notes.md", jp_text)
@@ -2352,6 +2354,129 @@ class SparringSkillsTests(unittest.TestCase):
         self.assertIsNotNone(m_branch)
         self.assertEqual(77, m_branch["number"])
         self.assertEqual("head_branch", m_branch["match_reason"])
+
+    def test_init_constrains_control_and_treatment_prompts_to_stage_deliverable(self):
+        contract = json.loads((SKILL_ROOT / "contract-v1.json").read_text(encoding="utf-8"))
+        deliverables = contract["worker_isolation"]["stage_deliverables"]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            brief = tmp_path / "brief.md"
+            brief.write_text("Perform a read-only audit of helper error exits.\n", encoding="utf-8")
+            work = tmp_path / "spar"
+            for stage in contract["stages"]:
+                expected = deliverables[stage]
+                self.assertTrue(isinstance(expected, str) and expected.strip())
+                with self.subTest(stage=stage):
+                    r_init = _run_helper(
+                        "init",
+                        "--work-dir", str(work),
+                        "--stage", stage,
+                        "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
+                        "--brief", str(brief),
+                        "--harness", "antigravity",
+                        "--round-id", f"round-{stage}",
+                    )
+                    self.assertEqual(0, r_init.returncode, r_init.stderr)
+                    packet = json.loads(r_init.stdout)
+                    self.assertIn(expected, packet["control_prompt"])
+                    self.assertIn(expected, packet["treatment_prompt"])
+                    if stage in ("plan", "goal", "review"):
+                        self.assertIn("Do NOT", packet["control_prompt"])
+                        self.assertIn("modify repository files", packet["control_prompt"])
+                    elif stage == "execute":
+                        self.assertIn("Execute the scoped work", packet["control_prompt"])
+
+    def test_file_backed_judge_artifacts_wrap_role_banners_and_fail_on_candidate_tamper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            brief = tmp_path / "brief.md"
+            brief.write_text("# Brief Heading\nEvaluate two plans cleanly.\n", encoding="utf-8")
+            ctx = tmp_path / "promoted-plan.md"
+            ctx.write_text("# Promoted Context\nContext line 2\nContext line 3\n", encoding="utf-8")
+            late = tmp_path / "late-ref.md"
+            late.write_text("# Late Ref\nExtra note.\n", encoding="utf-8")
+
+            work = tmp_path / "spar"
+            r_init = _run_helper(
+                "init",
+                "--work-dir", str(work),
+                "--stage", "goal",
+                "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-goals"),
+                "--brief", str(brief),
+                "--harness", "antigravity",
+                "--round-id", "g-wrap",
+                "--context-file", str(ctx),
+            )
+            self.assertEqual(0, r_init.returncode, r_init.stderr)
+            round_dir = work / "g-wrap"
+            ctrl = round_dir / "control.md"
+            treat = round_dir / "treatment.md"
+            ctrl_text = "# Short Option\nRun tests without trailing newline"
+            treat_text = "# Detailed Goal\nLine 2\nLine 3\nLine 4\n"
+            ctrl.write_text(ctrl_text, encoding="utf-8")
+            treat.write_text(treat_text, encoding="utf-8")
+
+            r_anon = _run_helper(
+                "anonymize",
+                "--round-dir", str(round_dir),
+                "--control-file", str(ctrl),
+                "--treatment-file", str(treat),
+                "--seed", "7",
+            )
+            self.assertEqual(0, r_anon.returncode, r_anon.stderr)
+            anon_data = json.loads(r_anon.stdout)
+            bundle_tag = anon_data["artifacts_sha256"][:12]
+
+            r_jp = _run_helper("judge-packet", "--round-dir", str(round_dir), "--context-file", str(late))
+            self.assertEqual(0, r_jp.returncode, r_jp.stderr)
+            jp_meta = json.loads(r_jp.stdout)
+            self.assertLess(jp_meta["max_prompt_bytes"], 12000)
+
+            packets = json.loads((round_dir / "judge-packets.json").read_text(encoding="utf-8"))
+            judge_dir = round_dir / "blinded" / "judge-files"
+            self.assertEqual(str(judge_dir.resolve()), packets["judge_files_dir"])
+
+            # Wrapped files carry unmistakable line-1 opening banners & closing banners while raw blinded/ stays untouched
+            wrapped_specs = (
+                ("SHARED BRIEF", "brief.md", judge_dir / "brief.md", round_dir / "blinded" / "brief.md", 2),
+                ("CANDIDATE X", "candidate-X.md", judge_dir / "candidate-X.md", round_dir / "blinded" / "candidate-X.md", None),
+                ("CANDIDATE Y", "candidate-Y.md", judge_dir / "candidate-Y.md", round_dir / "blinded" / "candidate-Y.md", None),
+                ("CONTEXT (promoted-plan.md)", "promoted-plan.md", judge_dir / "context" / "promoted-plan.md", round_dir / "blinded" / "context" / "promoted-plan.md", 3),
+                ("CONTEXT (late-ref.md)", "late-ref.md", judge_dir / "context" / "late-ref.md", round_dir / "blinded" / "context" / "late-ref.md", 2),
+            )
+            prompt = packets["requests"][0]["prompt"]
+            self.assertIn("verify line-1 banners before attributing headings/lines", prompt.lower())
+            self.assertIn("read sequentially", prompt.lower())
+
+            for role, name, w_path, raw_path, expected_lines in wrapped_specs:
+                raw_content = raw_path.read_text(encoding="utf-8")
+                self.assertFalse(raw_content.startswith("=== SPARRING ARTIFACT:"))
+                lines = w_path.read_text(encoding="utf-8").splitlines()
+                line_count = len(raw_content.splitlines()) if expected_lines is None else expected_lines
+                self.assertTrue(lines[0].startswith(f"=== SPARRING ARTIFACT: {role} | file={name} | content_lines={line_count} |"))
+                self.assertIn(f"| bundle={bundle_tag} ===", lines[0])
+                self.assertEqual(f"=== END SPARRING ARTIFACT: {role} | file={name} | bundle={bundle_tag} ===", lines[-1])
+                self.assertEqual(raw_content.splitlines(), lines[1:-1])
+                self.assertIn(str(w_path.resolve()), prompt)
+                self.assertIn(f"({line_count} lines)", prompt)
+
+            # Re-running judge-packet without --context-file removes stale late wrapped files
+            r_jp2 = _run_helper("judge-packet", "--round-dir", str(round_dir))
+            self.assertEqual(0, r_jp2.returncode, r_jp2.stderr)
+            self.assertFalse((judge_dir / "context" / "late-ref.md").exists())
+            self.assertTrue((judge_dir / "context" / "promoted-plan.md").is_file())
+
+            # Inline mode leaves integrity instruction out and remains unaffected
+            r_inline = _run_helper("judge-packet", "--round-dir", str(round_dir), "--inline")
+            self.assertEqual(0, r_inline.returncode, r_inline.stderr)
+            inline_packets = json.loads((round_dir / "judge-packets.json").read_text(encoding="utf-8"))
+            self.assertNotIn("judge_files_dir", inline_packets)
+            self.assertNotIn("=== SPARRING ARTIFACT:", inline_packets["requests"][0]["prompt"])
+
+            # Tampering with candidate-X.md fails closed with exit 2
+            (round_dir / "blinded" / "candidate-X.md").write_text("tampered\n", encoding="utf-8")
+            r_tamper = _run_helper("judge-packet", "--round-dir", str(round_dir))
+            self.assertEqual(2, r_tamper.returncode)
 
 
 if __name__ == "__main__":
