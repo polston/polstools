@@ -3171,6 +3171,282 @@ def _round_cost(val: float) -> float:
     return round(val, 4)
 
 
+COST_PRICING_KEYS = frozenset({
+    "input_per_1m",
+    "cached_input_per_1m",
+    "cache_write_per_1m",
+    "output_per_1m",
+    "reasoning_per_1m",
+})
+COST_COMPONENT_KEYS = frozenset({
+    "usd",
+    "input_tokens",
+    "uncached_input_tokens",
+    "cached_input_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+})
+_TOKEN_COMPONENT_FIELDS = (
+    "input_tokens",
+    "uncached_input_tokens",
+    "cached_input_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+)
+
+
+def _parse_cost_pricing(raw: object) -> dict[str, dict[str, float]]:
+    """Validate optional per-provider token pricing map (USD per 1M tokens)."""
+    if not isinstance(raw, dict):
+        raise ValueError("cost.pricing must be an object mapping provider names to rate objects")
+    pricing: dict[str, dict[str, float]] = {}
+    for raw_provider, raw_rates in raw.items():
+        if not isinstance(raw_provider, str) or not raw_provider.strip():
+            raise ValueError("cost.pricing keys must be non-empty provider names")
+        provider = raw_provider.strip()
+        if provider in pricing:
+            raise ValueError(f"duplicate provider in cost.pricing after stripping: {provider!r}")
+        if not isinstance(raw_rates, dict) or not raw_rates:
+            raise ValueError(f"cost.pricing[{provider!r}] must be a non-empty object")
+        unknown = set(raw_rates) - COST_PRICING_KEYS
+        if unknown:
+            raise ValueError(f"cost.pricing[{provider!r}] has unknown rate key(s): {sorted(unknown)}")
+        pricing[provider] = {
+            k: _require_nonneg_float(v, f"cost.pricing[{provider!r}].{k}")
+            for k, v in raw_rates.items()
+        }
+    return pricing
+
+
+def _parse_provider_breakdown(
+    raw: object,
+    pricing: dict[str, dict[str, float]],
+    label: str,
+) -> dict[str, dict]:
+    """Normalize per-provider cost & token usage and resolve USD where possible."""
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"{label} must be a non-empty object mapping provider names to usage objects")
+    normalized: dict[str, dict] = {}
+    for raw_provider, comp in raw.items():
+        if not isinstance(raw_provider, str) or not raw_provider.strip():
+            raise ValueError(f"{label} provider keys must be non-empty strings")
+        provider = raw_provider.strip()
+        if provider in normalized:
+            raise ValueError(f"{label} has duplicate provider after stripping: {provider!r}")
+        if not isinstance(comp, dict) or not comp:
+            raise ValueError(f"{label}[{provider!r}] must be a non-empty object")
+        unknown = set(comp) - COST_COMPONENT_KEYS
+        if unknown:
+            raise ValueError(f"{label}[{provider!r}] has unknown field(s): {sorted(unknown)}")
+
+        parsed_usd = (
+            _require_nonneg_float(comp["usd"], f"{label}[{provider!r}].usd")
+            if "usd" in comp and comp["usd"] is not None
+            else None
+        )
+        tokens = {
+            field: (
+                _require_nonneg_int(comp[field], f"{label}[{provider!r}].{field}")
+                if field in comp and comp[field] is not None
+                else None
+            )
+            for field in _TOKEN_COMPONENT_FIELDS
+        }
+        cached = tokens["cached_input_tokens"] or 0
+        if tokens["uncached_input_tokens"] is not None:
+            uncached = tokens["uncached_input_tokens"]
+            total_input = uncached + cached
+            if tokens["input_tokens"] is not None and tokens["input_tokens"] != total_input:
+                raise ValueError(
+                    f"{label}[{provider!r}] input_tokens ({tokens['input_tokens']}) != "
+                    f"uncached_input_tokens + cached_input_tokens ({total_input})"
+                )
+        elif tokens["input_tokens"] is not None:
+            total_input = tokens["input_tokens"]
+            if cached > total_input:
+                raise ValueError(
+                    f"{label}[{provider!r}] cached_input_tokens ({cached}) exceeds input_tokens ({total_input})"
+                )
+            uncached = total_input - cached
+        else:
+            uncached = 0
+            total_input = cached
+
+        cache_write = tokens["cache_write_tokens"] or 0
+        output_tok = tokens["output_tokens"] or 0
+        reasoning_tok = tokens["reasoning_tokens"] or 0
+        total_tokens = total_input + cache_write + output_tok + reasoning_tok
+
+        if parsed_usd is not None:
+            usd: float | None = parsed_usd
+            priced = True
+            source = "direct_usd"
+        elif total_tokens == 0:
+            usd = 0.0
+            priced = True
+            source = "zero_usage"
+        elif provider in pricing:
+            rates = pricing[provider]
+            required_rates = (
+                ("input_per_1m", uncached),
+                ("cached_input_per_1m", cached),
+                ("cache_write_per_1m", cache_write),
+                ("output_per_1m", output_tok),
+                ("reasoning_per_1m", reasoning_tok),
+            )
+            for rate_key, count in required_rates:
+                if count > 0 and rate_key not in rates:
+                    raise ValueError(
+                        f"{label}[{provider!r}] has {rate_key.replace('_per_1m', '')} tokens ({count}) "
+                        f"but cost.pricing[{provider!r}] omits '{rate_key}'"
+                    )
+            usd = (
+                uncached * rates.get("input_per_1m", 0.0)
+                + cached * rates.get("cached_input_per_1m", 0.0)
+                + cache_write * rates.get("cache_write_per_1m", 0.0)
+                + output_tok * rates.get("output_per_1m", 0.0)
+                + reasoning_tok * rates.get("reasoning_per_1m", 0.0)
+            ) / 1_000_000.0
+            priced = True
+            source = "token_pricing"
+        else:
+            usd = None
+            priced = False
+            source = "unpriced"
+
+        normalized[provider] = {
+            "usd": usd,
+            "priced": priced,
+            "source": source,
+            "input_tokens": total_input,
+            "uncached_input_tokens": uncached,
+            "cached_input_tokens": cached,
+            "cache_write_tokens": cache_write,
+            "output_tokens": output_tok,
+            "reasoning_tokens": reasoning_tok,
+        }
+    return normalized
+
+
+def _breakdowns_equal(left: dict[str, dict], right: dict[str, dict]) -> bool:
+    if set(left) != set(right):
+        return False
+    for provider in left:
+        la, rb = left[provider], right[provider]
+        if la["priced"] != rb["priced"] or la["source"] != rb["source"]:
+            return False
+        if (la["usd"] is None) != (rb["usd"] is None):
+            return False
+        if la["usd"] is not None and not math.isclose(la["usd"], rb["usd"], rel_tol=1e-9, abs_tol=1e-9):
+            return False
+        for field in _TOKEN_COMPONENT_FIELDS:
+            if la[field] != rb[field]:
+                return False
+    return True
+
+
+def _extract_row_breakdown(
+    row: dict,
+    pricing: dict[str, dict[str, float]],
+    row_label: str,
+) -> tuple[dict[str, dict], dict[str, dict]] | None:
+    raw_a = row.get("arm_a_cost_breakdown")
+    raw_b = row.get("arm_b_cost_breakdown")
+    if (raw_a is None) != (raw_b is None):
+        raise ValueError(f"{row_label} must provide both arm_a_cost_breakdown and arm_b_cost_breakdown together")
+    if raw_a is None:
+        return None
+    return (
+        _parse_provider_breakdown(raw_a, pricing, f"{row_label} arm_a_cost_breakdown"),
+        _parse_provider_breakdown(raw_b, pricing, f"{row_label} arm_b_cost_breakdown"),
+    )
+
+
+def _summarize_provider_breakdowns(
+    entries: list[tuple[str, dict[str, dict], dict[str, dict]]],
+) -> dict:
+    """Summarize per-provider USD spend, token means, and pricing completeness across cases."""
+    n = len(entries)
+    if n == 0:
+        return {"n_cases": 0, "providers": {}}
+
+    providers_seen: list[str] = sorted(
+        {prov for (_, bd_a, bd_b) in entries for prov in (*bd_a, *bd_b)}
+    )
+    providers_out: dict[str, dict] = {}
+    priced_total_a = 0.0
+    priced_total_b = 0.0
+    arm_a_complete = True
+    arm_b_complete = True
+
+    for prov in providers_seen:
+        arm_data: dict[str, dict] = {}
+        for arm_idx, arm_key in ((1, "arm_a"), (2, "arm_b")):
+            rows = [entry[arm_idx][prov] for entry in entries if prov in entry[arm_idx]]
+            priced_ok = all(r["priced"] for r in rows)
+            usd_vals = [float(r["usd"]) for r in rows if r["priced"] and r["usd"] is not None]
+            sources = sorted({r["source"] for r in rows if r["source"] != "zero_usage"})
+            if not priced_ok:
+                if arm_key == "arm_a":
+                    arm_a_complete = False
+                else:
+                    arm_b_complete = False
+                usd_total = None
+                usd_mean = None
+            else:
+                usd_total = sum(usd_vals)
+                usd_mean = usd_total / n
+                if arm_key == "arm_a":
+                    priced_total_a += usd_total
+                else:
+                    priced_total_b += usd_total
+            arm_data[arm_key] = {
+                "priced": priced_ok,
+                "pricing_sources": sources,
+                "usd_total": _round_cost(usd_total) if usd_total is not None else None,
+                "usd_mean": _round_cost(usd_mean) if usd_mean is not None else None,
+                "tokens_mean": {
+                    field: round(sum(r[field] for r in rows) / n, 1)
+                    for field in _TOKEN_COMPONENT_FIELDS
+                },
+            }
+        providers_out[prov] = {
+            "arm_a_priced": arm_data["arm_a"]["priced"],
+            "arm_b_priced": arm_data["arm_b"]["priced"],
+            "arm_a_pricing_sources": arm_data["arm_a"]["pricing_sources"],
+            "arm_b_pricing_sources": arm_data["arm_b"]["pricing_sources"],
+            "arm_a_usd_mean": arm_data["arm_a"]["usd_mean"],
+            "arm_b_usd_mean": arm_data["arm_b"]["usd_mean"],
+            "arm_a_usd_total": arm_data["arm_a"]["usd_total"],
+            "arm_b_usd_total": arm_data["arm_b"]["usd_total"],
+            "arm_a_input_tokens_mean": arm_data["arm_a"]["tokens_mean"]["input_tokens"],
+            "arm_b_input_tokens_mean": arm_data["arm_b"]["tokens_mean"]["input_tokens"],
+            "arm_a_uncached_input_tokens_mean": arm_data["arm_a"]["tokens_mean"]["uncached_input_tokens"],
+            "arm_b_uncached_input_tokens_mean": arm_data["arm_b"]["tokens_mean"]["uncached_input_tokens"],
+            "arm_a_cached_input_tokens_mean": arm_data["arm_a"]["tokens_mean"]["cached_input_tokens"],
+            "arm_b_cached_input_tokens_mean": arm_data["arm_b"]["tokens_mean"]["cached_input_tokens"],
+            "arm_a_cache_write_tokens_mean": arm_data["arm_a"]["tokens_mean"]["cache_write_tokens"],
+            "arm_b_cache_write_tokens_mean": arm_data["arm_b"]["tokens_mean"]["cache_write_tokens"],
+            "arm_a_output_tokens_mean": arm_data["arm_a"]["tokens_mean"]["output_tokens"],
+            "arm_b_output_tokens_mean": arm_data["arm_b"]["tokens_mean"]["output_tokens"],
+            "arm_a_reasoning_tokens_mean": arm_data["arm_a"]["tokens_mean"]["reasoning_tokens"],
+            "arm_b_reasoning_tokens_mean": arm_data["arm_b"]["tokens_mean"]["reasoning_tokens"],
+        }
+
+    return {
+        "n_cases": n,
+        "arm_a_complete": arm_a_complete,
+        "arm_b_complete": arm_b_complete,
+        "arm_a_priced_usd_mean": _round_cost(priced_total_a / n),
+        "arm_b_priced_usd_mean": _round_cost(priced_total_b / n),
+        "arm_a_priced_usd_total": _round_cost(priced_total_a),
+        "arm_b_priced_usd_total": _round_cost(priced_total_b),
+        "providers": providers_out,
+    }
+
+
 def _summarize_per_case_cost(items: list[tuple[str, float, float]]) -> tuple[dict, dict]:
     """Return (serialized_summary, raw_unrounded_stats) using scale-invariant symmetric relative diffs."""
     if not items:
@@ -3276,9 +3552,15 @@ def score_ab(
     cost_a = cost_b = cost_reduction_pct = raw_cost_reduction_pct = None
     cost_metric = "cost"
     cost_unit = ""
+    cost_metric_explicit = False
+    cost_unit_explicit = False
+    cost_pricing: dict[str, dict[str, float]] = {}
+    agg_providers: tuple[dict[str, dict], dict[str, dict]] | None = None
     if cost_raw is not None:
         if not isinstance(cost_raw, dict):
             raise ValueError("results.cost must be an object")
+        if cost_raw.get("pricing") is not None:
+            cost_pricing = _parse_cost_pricing(cost_raw["pricing"])
         raw_ca = cost_raw.get("arm_a_cost")
         raw_cb = cost_raw.get("arm_b_cost")
         if (raw_ca is None) != (raw_cb is None):
@@ -3291,14 +3573,25 @@ def score_ab(
             cost_b = float(raw_cb)
             raw_cost_reduction_pct = (cost_a - cost_b) / cost_a
             cost_reduction_pct = round(raw_cost_reduction_pct, 4)
+        raw_pa = cost_raw.get("arm_a_providers")
+        raw_pb = cost_raw.get("arm_b_providers")
+        if (raw_pa is None) != (raw_pb is None):
+            raise ValueError("results.cost must provide both arm_a_providers and arm_b_providers together")
+        if raw_pa is not None:
+            agg_providers = (
+                _parse_provider_breakdown(raw_pa, cost_pricing, "cost.arm_a_providers"),
+                _parse_provider_breakdown(raw_pb, cost_pricing, "cost.arm_b_providers"),
+            )
         if cost_raw.get("metric") is not None:
             if not isinstance(cost_raw["metric"], str) or not cost_raw["metric"].strip():
                 raise ValueError("cost.metric must be a non-empty string")
             cost_metric = cost_raw["metric"].strip()
+            cost_metric_explicit = True
         if cost_raw.get("unit") is not None:
             if not isinstance(cost_raw["unit"], str):
                 raise ValueError("cost.unit must be a string")
             cost_unit = cost_raw["unit"].strip()
+            cost_unit_explicit = True
 
     per_defect = []
     raw_defect_rows = []
@@ -3309,6 +3602,11 @@ def score_ab(
     case_runs_b: dict[str, int] = {}
     case_fps: dict[str, tuple[str, int, int]] = {}
     case_costs: dict[str, tuple[str, float, float]] = {}
+    case_breakdowns: dict[str, tuple[str, dict[str, dict], dict[str, dict]]] = {}
+    clean_case_breakdowns: dict[str, tuple[str, dict[str, dict], dict[str, dict]]] = {}
+    cost_from_breakdown = False
+    unpriced_a: set[str] = set()
+    unpriced_b: set[str] = set()
     has_ctx_flag = False
     has_custom_weights = False
     item_diag_items: list[dict] = []
@@ -3391,13 +3689,45 @@ def score_ab(
         if row_cost_a is not None:
             ca = _require_nonneg_float(row_cost_a, f"defect {cid}/{dk} arm_a_cost")
             cb = _require_nonneg_float(row_cost_b, f"defect {cid}/{dk} arm_b_cost")
+            row_cost_a, row_cost_b = ca, cb
+        row_bd = _extract_row_breakdown(row, cost_pricing, f"defect {cid}/{dk}")
+        if row_bd is not None:
+            bd_a, bd_b = row_bd
+            if cid in case_breakdowns and (
+                not _breakdowns_equal(case_breakdowns[cid][1], bd_a)
+                or not _breakdowns_equal(case_breakdowns[cid][2], bd_b)
+            ):
+                raise ValueError(
+                    f"case {cid!r} has conflicting per-case arm_a_cost_breakdown/arm_b_cost_breakdown across defects"
+                )
+            case_breakdowns[cid] = (split, bd_a, bd_b)
+            for prov, info in bd_a.items():
+                if not info["priced"]:
+                    unpriced_a.add(prov)
+            for prov, info in bd_b.items():
+                if not info["priced"]:
+                    unpriced_b.add(prov)
+            if all(v["priced"] for v in bd_a.values()) and all(v["priced"] for v in bd_b.values()):
+                bd_usd_a = sum(float(v["usd"]) for v in bd_a.values())
+                bd_usd_b = sum(float(v["usd"]) for v in bd_b.values())
+                if row_cost_a is None:
+                    row_cost_a, row_cost_b = bd_usd_a, bd_usd_b
+                    cost_from_breakdown = True
+                elif not (
+                    math.isclose(row_cost_a, bd_usd_a, rel_tol=1e-2, abs_tol=1e-6)
+                    and math.isclose(row_cost_b, bd_usd_b, rel_tol=1e-2, abs_tol=1e-6)
+                ):
+                    raise ValueError(
+                        f"defect {cid}/{dk} scalar cost ({row_cost_a} -> {row_cost_b}) conflicts with "
+                        f"priced provider breakdown sums ({bd_usd_a} -> {bd_usd_b})"
+                    )
+        if row_cost_a is not None:
             if cid in case_costs and (
-                not math.isclose(case_costs[cid][1], ca, rel_tol=1e-9, abs_tol=1e-9)
-                or not math.isclose(case_costs[cid][2], cb, rel_tol=1e-9, abs_tol=1e-9)
+                not math.isclose(case_costs[cid][1], row_cost_a, rel_tol=1e-9, abs_tol=1e-9)
+                or not math.isclose(case_costs[cid][2], row_cost_b, rel_tol=1e-9, abs_tol=1e-9)
             ):
                 raise ValueError(f"case {cid!r} has conflicting per-case arm_a_cost/arm_b_cost values across defects")
-            case_costs[cid] = (split, ca, cb)
-            row_cost_a, row_cost_b = ca, cb
+            case_costs[cid] = (split, row_cost_a, row_cost_b)
 
         rate_a = h_a / n_a
         rate_b = h_b / n_b
@@ -3521,6 +3851,16 @@ def score_ab(
                 _require_nonneg_int(c_fp_b, f"clean case {cid} arm_b_fp")
                 if c_fp_a < c_n_a - c_ok_a or c_fp_b < c_n_b - c_ok_b:
                     raise ValueError(f"clean case {cid} false-positive count cannot be less than failed clean trials")
+            clean_bd = _extract_row_breakdown(crow, cost_pricing, f"clean case {cid}")
+            if clean_bd is not None:
+                cbd_a, cbd_b = clean_bd
+                clean_case_breakdowns[cid] = (split, cbd_a, cbd_b)
+                for prov, info in cbd_a.items():
+                    if not info["priced"]:
+                        unpriced_a.add(prov)
+                for prov, info in cbd_b.items():
+                    if not info["priced"]:
+                        unpriced_b.add(prov)
             parsed_clean_cases.append({
                 "case": cid,
                 "split": split,
@@ -4188,6 +4528,101 @@ def score_ab(
         and (resolved_suite_role != "release_gate" or fp_sf_ho["n_units"] >= 2)
     )
 
+    if agg_providers is not None:
+        for prov, info in agg_providers[0].items():
+            if not info["priced"]:
+                unpriced_a.add(prov)
+        for prov, info in agg_providers[1].items():
+            if not info["priced"]:
+                unpriced_b.add(prov)
+
+    cost_breakdown_stats: dict | None = None
+    cost_complete = True
+    all_bd_entries: list[tuple[str, dict[str, dict], dict[str, dict]]] = []
+    ho_bd_entries: list[tuple[str, dict[str, dict], dict[str, dict]]] = []
+    if case_breakdowns or clean_case_breakdowns or agg_providers is not None:
+        cost_complete = not unpriced_a and not unpriced_b
+        if case_breakdowns or clean_case_breakdowns:
+            all_bd_entries = [
+                (cid, a, b)
+                for cid, (_, a, b) in (*case_breakdowns.items(), *clean_case_breakdowns.items())
+            ]
+            dev_bd_entries = [
+                (cid, a, b)
+                for cid, (sp, a, b) in (*case_breakdowns.items(), *clean_case_breakdowns.items())
+                if sp == "dev"
+            ]
+            ho_bd_entries = [
+                (cid, a, b)
+                for cid, (sp, a, b) in (*case_breakdowns.items(), *clean_case_breakdowns.items())
+                if sp == "heldout"
+            ]
+            all_bd_sum = _summarize_provider_breakdowns(all_bd_entries)
+            dev_bd_sum = _summarize_provider_breakdowns(dev_bd_entries)
+            ho_bd_sum = _summarize_provider_breakdowns(ho_bd_entries)
+            if agg_providers is not None:
+                agg_sum = _summarize_provider_breakdowns([("__aggregate__", agg_providers[0], agg_providers[1])])
+                defect_all_sum = _summarize_provider_breakdowns([(cid, a, b) for cid, (_, a, b) in case_breakdowns.items()])
+                ref_sum = defect_all_sum if case_breakdowns and not clean_case_breakdowns else all_bd_sum
+                if cost_complete and ref_sum["n_cases"] > 0 and agg_sum["arm_a_complete"] and agg_sum["arm_b_complete"]:
+                    if not (
+                        math.isclose(agg_sum["arm_a_priced_usd_mean"], ref_sum["arm_a_priced_usd_mean"], rel_tol=1e-2, abs_tol=1e-6)
+                        and math.isclose(agg_sum["arm_b_priced_usd_mean"], ref_sum["arm_b_priced_usd_mean"], rel_tol=1e-2, abs_tol=1e-6)
+                    ):
+                        raise ValueError(
+                            f"results.cost aggregate providers ({agg_sum['arm_a_priced_usd_mean']} -> {agg_sum['arm_b_priced_usd_mean']}) "
+                            f"conflict with per-case provider means ({ref_sum['arm_a_priced_usd_mean']} -> {ref_sum['arm_b_priced_usd_mean']})"
+                        )
+            cost_breakdown_stats = {
+                "n_cases": len(all_bd_entries),
+                "complete": cost_complete,
+                "unpriced_providers": {"arm_a": sorted(unpriced_a), "arm_b": sorted(unpriced_b)},
+                "all": all_bd_sum,
+                "dev": dev_bd_sum,
+                "heldout": ho_bd_sum,
+            }
+            if clean_case_breakdowns:
+                cost_breakdown_stats["clean_cases"] = _summarize_provider_breakdowns(
+                    [(cid, a, b) for cid, (_, a, b) in clean_case_breakdowns.items()]
+                )
+        else:
+            assert agg_providers is not None
+            agg_all_sum = _summarize_provider_breakdowns([("__aggregate__", agg_providers[0], agg_providers[1])])
+            if cost_complete:
+                agg_usd_a = sum(float(v["usd"]) for v in agg_providers[0].values())
+                agg_usd_b = sum(float(v["usd"]) for v in agg_providers[1].values())
+                if cost_a is not None:
+                    if not (
+                        math.isclose(cost_a, agg_usd_a, rel_tol=1e-2, abs_tol=1e-6)
+                        and math.isclose(cost_b, agg_usd_b, rel_tol=1e-2, abs_tol=1e-6)
+                    ):
+                        raise ValueError(
+                            f"results.cost ({cost_a} -> {cost_b}) conflicts with cost.arm_a_providers/arm_b_providers "
+                            f"sums ({agg_usd_a} -> {agg_usd_b})"
+                        )
+                elif agg_usd_a > 0.0:
+                    cost_a = agg_usd_a
+                    cost_b = agg_usd_b
+                    raw_cost_reduction_pct = (cost_a - cost_b) / cost_a
+                    cost_reduction_pct = round(raw_cost_reduction_pct, 4)
+                    cost_from_breakdown = True
+            cost_breakdown_stats = {
+                "n_cases": 0,
+                "aggregate_only": True,
+                "complete": cost_complete,
+                "unpriced_providers": {"arm_a": sorted(unpriced_a), "arm_b": sorted(unpriced_b)},
+                "all": agg_all_sum,
+                "dev": {"n_cases": 0, "providers": {}},
+                "heldout": {"n_cases": 0, "providers": {}},
+            }
+        if cost_pricing:
+            cost_breakdown_stats["pricing_used"] = cost_pricing
+        if cost_complete and cost_from_breakdown:
+            if not cost_metric_explicit:
+                cost_metric = "combined_cost"
+            if not cost_unit_explicit:
+                cost_unit = "USD"
+
     per_case_cost_stats: dict | None = None
     pcc_raw: dict[str, dict] = {}
     if case_costs:
@@ -4304,7 +4739,27 @@ def score_ab(
                 and raw_ho["median_scaled_diff"] > 0.0
             )
             cost_met = cost_met and per_case_cost_sig and heldout_cost_met
-        efficiency_win = non_inferior_all and non_inferior_ho and cost_met
+        if not cost_complete:
+            cost_met = False
+            per_case_cost_sig = False
+            heldout_cost_met = False
+        clean_cost_offset_blocked = False
+        overall_bd_red_pct: float | None = None
+        ho_bd_red_pct: float | None = None
+        if cost_complete and clean_case_breakdowns and all_bd_entries:
+            bd_a_mean = sum(float(v["usd"]) for (_, a, _) in all_bd_entries for v in a.values()) / len(all_bd_entries)
+            bd_b_mean = sum(float(v["usd"]) for (_, _, b) in all_bd_entries for v in b.values()) / len(all_bd_entries)
+            overall_bd_red_pct = ((bd_a_mean - bd_b_mean) / bd_a_mean) if bd_a_mean > 0.0 else None
+            if ho_bd_entries:
+                ho_bd_a = sum(float(v["usd"]) for (_, a, _) in ho_bd_entries for v in a.values()) / len(ho_bd_entries)
+                ho_bd_b = sum(float(v["usd"]) for (_, _, b) in ho_bd_entries for v in b.values()) / len(ho_bd_entries)
+                ho_bd_red_pct = ((ho_bd_a - ho_bd_b) / ho_bd_a) if ho_bd_a > 0.0 else None
+            if overall_bd_red_pct is None or overall_bd_red_pct < min_cost_reduction - 1e-12 or (
+                ho_bd_red_pct is not None and ho_bd_red_pct < min_cost_reduction - 1e-12
+            ):
+                clean_cost_offset_blocked = True
+                cost_met = False
+        efficiency_win = non_inferior_all and non_inferior_ho and cost_met and cost_complete
 
         efficiency_stats = {
             "margin": non_inferiority_margin,
@@ -4323,8 +4778,11 @@ def score_ab(
             "non_inferior_all": non_inferior_all,
             "non_inferior_heldout": non_inferior_ho,
             "cost_reduction_met": cost_met,
+            "cost_complete": cost_complete,
             "heldout_cost_complete": ho_cost_complete,
         }
+        if cost_breakdown_stats is not None:
+            efficiency_stats["unpriced_providers"] = cost_breakdown_stats["unpriced_providers"]
         if per_case_cost_stats is not None:
             efficiency_stats["per_case_cost_sign_flip_all"] = per_case_cost_stats["all"]["sign_flip"]
             if per_case_cost_stats["heldout"].get("n_cases", 0) > 0:
@@ -4428,7 +4886,35 @@ def score_ab(
                         "all-split per-case false-positive rate mean difference is non-positive"
                     )
         efficiency_gate_issues = list(common_gate_issues)
-        if efficiency_win:
+        unpriced_blocked = (
+            non_inferiority_margin is not None
+            and cost_breakdown_stats is not None
+            and not cost_complete
+            and non_inferior_all
+            and non_inferior_ho
+            and raw_cost_reduction_pct is not None
+            and raw_cost_reduction_pct >= min_cost_reduction - 1e-12
+        )
+        clean_offset_gate_blocked = (
+            non_inferiority_margin is not None
+            and clean_cost_offset_blocked
+            and non_inferior_all
+            and non_inferior_ho
+        )
+        if efficiency_win or unpriced_blocked or clean_offset_gate_blocked:
+            if unpriced_blocked:
+                parts = [
+                    f"{arm}: {', '.join(provs)}"
+                    for arm, provs in cost_breakdown_stats["unpriced_providers"].items()
+                    if provs
+                ]
+                efficiency_gate_issues.append(
+                    f"release_gate forbids efficiency_supported while cost breakdown has unpriced provider spend ({'; '.join(parts)})"
+                )
+            if clean_offset_gate_blocked:
+                efficiency_gate_issues.append(
+                    "release_gate forbids efficiency_supported because combined cost across defect and clean cases did not meet min_cost_reduction"
+                )
             if per_case_cost_stats is None:
                 efficiency_gate_issues.append(
                     "release_gate forbids unsplit aggregate results.cost for efficiency_supported; provide per-case arm_a_cost/arm_b_cost across all held-out defect cases"
@@ -4517,7 +5003,7 @@ def score_ab(
                 release_gate_failures = supported_gate_issues
             elif precision_candidate and precision_gate_issues:
                 release_gate_failures = precision_gate_issues
-            elif efficiency_win and efficiency_gate_issues:
+            elif (efficiency_win or unpriced_blocked or clean_offset_gate_blocked) and efficiency_gate_issues:
                 release_gate_failures = efficiency_gate_issues
         if all_delta > 0 and heldout_delta > 0 and splits["all"]["regressed"] == 0:
             verdict = "directional_positive"
@@ -4607,6 +5093,29 @@ def score_ab(
             f"Held-out pooled Newcombe lower bound cleared -{non_inferiority_margin}, but case-level shifted sign-flip on held-out "
             f"(n={ho_sf['n_units']} cases) is p={ho_sf['p_positive']} >= {alpha}; add independent held-out cases to confirm case-level non-inferiority."
         )
+    if cost_breakdown_stats is not None:
+        if not cost_breakdown_stats["complete"]:
+            parts = [
+                f"{arm}={', '.join(provs)}"
+                for arm, provs in cost_breakdown_stats["unpriced_providers"].items()
+                if provs
+            ]
+            presumption_warnings.append(
+                f"Incomplete multi-provider cost accounting: unpriced token spend in {'; '.join(parts)}. "
+                "Aggregate USD totals omit unpriced providers and efficiency_supported is blocked until "
+                "results.cost.pricing or direct per-provider usd is supplied."
+            )
+        total_distinct_cases = len(seen_case_splits) + len(parsed_clean_cases)
+        if case_breakdowns and len(case_breakdowns) < len(seen_case_splits):
+            presumption_warnings.append(
+                f"Partial provider cost breakdown coverage: {len(case_breakdowns)}/{len(seen_case_splits)} "
+                f"defect cases reported arm_a_cost_breakdown/arm_b_cost_breakdown (total cases={total_distinct_cases})."
+            )
+        if non_inferiority_margin is not None and clean_cost_offset_blocked and overall_bd_red_pct is not None:
+            presumption_warnings.append(
+                f"Clean-case cost spend offset defect-case savings: combined mean cost across defects + clean_cases "
+                f"changed by {-overall_bd_red_pct * 100:+.1f}% (below -{min_cost_reduction * 100:.0f}% target), blocking efficiency_supported."
+            )
     if per_case_cost_stats is not None:
         if len(case_costs) < len(seen_case_splits):
             presumption_warnings.append(
@@ -4756,6 +5265,8 @@ def score_ab(
         output["efficiency"] = efficiency_stats
     if per_case_cost_stats is not None:
         output["per_case_cost"] = per_case_cost_stats
+    if cost_breakdown_stats is not None:
+        output["cost_breakdown"] = cost_breakdown_stats
     if by_lang:
         output["by_lang"] = by_lang
     if ensemble_draw is not None:

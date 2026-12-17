@@ -703,6 +703,77 @@ def _render_efficiency_svg(eff: dict, scored: dict) -> str:
     return "".join(parts)
 
 
+def _fmt_tok_summary(prov_info: dict, arm_prefix: str) -> str:
+    """Format compact mean token summary for one provider and arm."""
+    inp = float(prov_info.get(f"{arm_prefix}_input_tokens_mean") or 0.0)
+    cached = float(prov_info.get(f"{arm_prefix}_cached_input_tokens_mean") or 0.0)
+    cw = float(prov_info.get(f"{arm_prefix}_cache_write_tokens_mean") or 0.0)
+    out = float(prov_info.get(f"{arm_prefix}_output_tokens_mean") or 0.0)
+    reas = float(prov_info.get(f"{arm_prefix}_reasoning_tokens_mean") or 0.0)
+    if inp == 0.0 and cached == 0.0 and cw == 0.0 and out == 0.0 and reas == 0.0:
+        return "-"
+    parts = [f"in {inp:,.0f}" + (f" (cached {cached:,.0f})" if cached > 0 else "")]
+    if cw > 0:
+        parts.append(f"write {cw:,.0f}")
+    parts.append(f"out {out:,.0f}" + (f" (reas {reas:,.0f})" if reas > 0 else ""))
+    return " / ".join(parts)
+
+
+def _render_cost_breakdown_table(cb: dict) -> str:
+    """Render per-provider USD spend, token usage, and unpriced-provider status."""
+    all_cb = cb.get("all") or {}
+    providers = all_cb.get("providers") or {}
+    if not providers:
+        return ""
+    banner = ""
+    if not cb.get("complete", True):
+        unp = cb.get("unpriced_providers") or {}
+        bits = [
+            f"{arm}: {', '.join(provs)}"
+            for arm, provs in (("Old (Arm A)", unp.get("arm_a") or ()), ("New (Arm B)", unp.get("arm_b") or ()))
+            if provs
+        ]
+        banner = (
+            '<div class="audit-warn" style="padding:10px 12px;border-radius:8px;margin:10px 0;font-size:0.86rem;">'
+            f'<strong>Unpriced provider spend detected ({_esc("; ".join(bits))}):</strong> '
+            'combined USD totals omit unpriced token spend and <code>efficiency_supported</code> is blocked.'
+            '</div>'
+        )
+    rows_html = []
+    for prov, pinfo in providers.items():
+        a_usd = _fmt_cost(pinfo.get("arm_a_usd_mean"), "USD") if pinfo.get("arm_a_priced") else "unpriced"
+        b_usd = _fmt_cost(pinfo.get("arm_b_usd_mean"), "USD") if pinfo.get("arm_b_priced") else "unpriced"
+        a_tok = _fmt_tok_summary(pinfo, "arm_a")
+        b_tok = _fmt_tok_summary(pinfo, "arm_b")
+        ok = bool(pinfo.get("arm_a_priced") and pinfo.get("arm_b_priced"))
+        status_html = (
+            '<span class="pill" style="background:rgba(52,211,153,0.16);color:#34d399;">Priced</span>'
+            if ok
+            else '<span class="pill" style="background:rgba(245,158,11,0.18);color:#f59e0b;">Unpriced</span>'
+        )
+        rows_html.append(
+            f'<tr><td><code>{_esc(prov)}</code></td>'
+            f'<td>{_esc(a_usd)}</td><td class="muted">{_esc(a_tok)}</td>'
+            f'<td>{_esc(b_usd)}</td><td class="muted">{_esc(b_tok)}</td>'
+            f'<td>{status_html}</td></tr>'
+        )
+    scope_note = (
+        "Aggregate mean/case"
+        if cb.get("aggregate_only")
+        else f"Mean per case across n={all_cb.get('n_cases', 0)} cases"
+    )
+    a_sub = _fmt_cost(all_cb.get("arm_a_priced_usd_mean"), "USD")
+    b_sub = _fmt_cost(all_cb.get("arm_b_priced_usd_mean"), "USD")
+    return (
+        f'{banner}'
+        f'<div class="sub" style="margin:12px 0 6px;"><strong>Per-Provider Breakdown</strong> '
+        f'({ _esc(scope_note) }; priced subtotal: {_esc(a_sub)} &rarr; {_esc(b_sub)})</div>'
+        '<table><thead><tr><th>Provider</th><th>Old Mean USD</th><th>Old Mean Tokens</th>'
+        '<th>New Mean USD</th><th>New Mean Tokens</th><th>Status</th></tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody></table>'
+    )
+
+
 def _render_per_case_cost_svg(pcc: dict) -> str:
     """Plot paired per-case cost savings (green = saved, red = higher cost)."""
     items = sorted(
@@ -895,6 +966,8 @@ def render_html_report(
             f'<div class="s">{_signed_pct(obs_s["delta"])} across {obs_s["n_defects"]} context-sufficient bugs</div>'
             f'</div>'
         )
+    cb = scored.get("cost_breakdown")
+    cb_html = _render_cost_breakdown_table(cb) if cb else ""
     pcc_kpi_html = ""
     pcc_section_html = ""
     if pcc and pcc.get("all", {}).get("n_cases", 0) > 0:
@@ -902,6 +975,8 @@ def render_html_report(
         pho = pcc.get("heldout") or {}
         red_pct_s = f"{-pa['mean_reduction_pct'] * 100:+.1f}%" if pa.get("mean_reduction_pct") is not None else "n/a"
         sf_s = f"sign-flip p={pa['sign_flip']['p_two_sided']:.4f} (1-sided {pa['sign_flip']['p_positive']:.4f})"
+        if cb and not cb.get("complete", True):
+            sf_s += " | incomplete (unpriced provider)"
         pcc_kpi_html = (
             f'<div class="kpi">'
             f'<div class="k">Per-Case {_esc(pcc_metric)} (Mean)</div>'
@@ -924,6 +999,27 @@ def render_html_report(
             )
             + ').</div>'
             f'{_render_per_case_cost_svg(pcc)}'
+            f'{cb_html}'
+            '</div>'
+        )
+    elif cb_html:
+        all_cb = cb.get("all") or {}
+        a_sub = _fmt_cost(all_cb.get("arm_a_priced_usd_mean"), "USD")
+        b_sub = _fmt_cost(all_cb.get("arm_b_priced_usd_mean"), "USD")
+        status_note = "complete" if cb.get("complete", True) else "incomplete (unpriced provider)"
+        pcc_kpi_html = (
+            f'<div class="kpi">'
+            f'<div class="k">Multi-Provider Cost (Priced Subtotal)</div>'
+            f'<div class="v">{_esc(a_sub)} &rarr; {_esc(b_sub)}</div>'
+            f'<div class="s">{_esc(status_note)}</div>'
+            f'</div>'
+        )
+        pcc_section_html = (
+            '<div class="card" style="margin-top:16px;">'
+            '<h2>4e. Multi-Provider Cost &amp; Token Breakdown</h2>'
+            '<div class="howto"><strong>How to read this:</strong> Breaks down per-provider spend and token counts across arms. '
+            'Combined USD efficiency wins require all active providers to have explicit USD or <code>cost.pricing</code> rates.</div>'
+            f'{cb_html}'
             '</div>'
         )
     gr_ni = gr.get("non_inferiority")

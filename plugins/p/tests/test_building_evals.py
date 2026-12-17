@@ -1159,6 +1159,295 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertTrue(case_xs and neg_xs)
         self.assertGreater(min(neg_xs), max(case_xs) + 100.0)
 
+    def test_multiprovider_cost_breakdown_pricing_unpriced_guard_and_html(self):
+        # 1. Mixed-provider priced benchmark (Arm A = Claude direct USD; Arm B = Claude USD + priced Codex tokens)
+        clean_cases = [
+            {
+                "case": f"cl{i + 1}",
+                "split": "dev" if i < 2 else "heldout",
+                "arm_a_ok": 6,
+                "arm_a_trials": 6,
+                "arm_b_ok": 6,
+                "arm_b_trials": 6,
+                "arm_a_fp": 0,
+                "arm_b_fp": 0,
+            }
+            for i in range(4)
+        ]
+        # Arm A Claude = $0.40 -> total $0.40
+        # Arm B Claude = $0.16 + Codex (50k uncached * $1/1M + 100k cached * $0.1/1M + 2k output * $5/1M) = $0.16 + $0.07 = $0.23 (-42.5%)
+        priced_defects = []
+        for i in range(12):
+            sp = "dev" if i < 6 else "heldout"
+            priced_defects.append({
+                "case": f"mp{i + 1}",
+                "defect": "d1",
+                "split": sp,
+                "arm_a_hits": 9,
+                "arm_a_trials": 10,
+                "arm_b_hits": 9,
+                "arm_b_trials": 10,
+                "arm_a_fp": 0,
+                "arm_b_fp": 0,
+                "arm_a_cost_breakdown": {"claude": {"usd": 0.40, "output_tokens": 1200}},
+                "arm_b_cost_breakdown": {
+                    "claude": {"usd": 0.16, "output_tokens": 600},
+                    "codex": {
+                        "input_tokens": 150000,
+                        "cached_input_tokens": 100000,
+                        "output_tokens": 2000,
+                    },
+                },
+            })
+        pricing_cfg = {
+            "codex": {
+                "input_per_1m": 1.0,
+                "cached_input_per_1m": 0.1,
+                "output_per_1m": 5.0,
+            }
+        }
+        guardrails = {
+            "arm_a_false_positives": 0,
+            "arm_b_false_positives": 0,
+            "arm_a_clean_ok": 24,
+            "arm_a_clean_trials": 24,
+            "arm_b_clean_ok": 24,
+            "arm_b_clean_trials": 24,
+        }
+        priced_payload = {
+            "suite_role": "release_gate",
+            "cost": {"pricing": pricing_cfg},
+            "defects": priced_defects,
+            "clean_cases": clean_cases,
+            "guardrails": guardrails,
+        }
+        sc_priced = self.bench.score_ab(
+            priced_payload,
+            min_replicates=6,
+            non_inferiority_margin=0.10,
+            min_cost_reduction=0.15,
+        )
+        self.assertEqual("efficiency_supported", sc_priced["verdict"])
+        cb = sc_priced["cost_breakdown"]
+        self.assertTrue(cb["complete"])
+        self.assertEqual({"arm_a": [], "arm_b": []}, cb["unpriced_providers"])
+        self.assertAlmostEqual(0.40, cb["all"]["providers"]["claude"]["arm_a_usd_mean"], places=6)
+        self.assertAlmostEqual(0.07, cb["all"]["providers"]["codex"]["arm_b_usd_mean"], places=6)
+        self.assertAlmostEqual(0.23, cb["all"]["arm_b_priced_usd_mean"], places=6)
+        self.assertEqual("combined_cost", sc_priced["per_case_cost"]["metric"])
+        self.assertEqual("USD", sc_priced["per_case_cost"]["unit"])
+        self.assertAlmostEqual(0.23, sc_priced["per_case_cost"]["all"]["arm_b_mean"], places=6)
+        self.assertTrue(sc_priced["efficiency"]["cost_complete"])
+
+        cost_up_mp = json.loads(json.dumps(priced_payload))
+        cost_up_mp["cost"] = {"metric": "total_cost_usd", "pricing": pricing_cfg}
+        for row in cost_up_mp["defects"]:
+            row["arm_a_cost_breakdown"], row["arm_b_cost_breakdown"] = (
+                row["arm_b_cost_breakdown"],
+                row["arm_a_cost_breakdown"],
+            )
+        sc_up_mp = self.bench.score_ab(cost_up_mp, min_replicates=6)
+        self.assertEqual("USD", sc_up_mp["per_case_cost"]["unit"])
+        self.assertTrue(any("USD/case" in w and "USD/case/case" not in w for w in sc_up_mp["presumption_warnings"]))
+
+        # 2. Unpriced Codex tokens fail-closed block efficiency_supported whether scalar costs are omitted or partial
+        unpriced_no_scalar = json.loads(json.dumps(priced_payload))
+        del unpriced_no_scalar["cost"]["pricing"]
+        for role in ("dev_diagnostic", "release_gate"):
+            unpriced_no_scalar["suite_role"] = role
+            sc_unp = self.bench.score_ab(
+                unpriced_no_scalar,
+                min_replicates=6,
+                non_inferiority_margin=0.10,
+                min_cost_reduction=0.15,
+            )
+            self.assertNotEqual("efficiency_supported", sc_unp["verdict"])
+            self.assertFalse(sc_unp["cost_breakdown"]["complete"])
+            self.assertEqual(["codex"], sc_unp["cost_breakdown"]["unpriced_providers"]["arm_b"])
+            self.assertFalse(sc_unp["efficiency"]["cost_complete"])
+            self.assertFalse(sc_unp["efficiency"]["cost_reduction_met"])
+            self.assertTrue(any("Incomplete multi-provider cost accounting" in w for w in sc_unp["presumption_warnings"]))
+
+        unpriced_partial_scalar = json.loads(json.dumps(unpriced_no_scalar))
+        for row in unpriced_partial_scalar["defects"]:
+            row["arm_a_cost"] = 0.40
+            row["arm_b_cost"] = 0.16  # Claude-only scalar claiming -60%
+        sc_partial_rg = self.bench.score_ab(
+            unpriced_partial_scalar,
+            min_replicates=6,
+            non_inferiority_margin=0.10,
+            min_cost_reduction=0.15,
+        )
+        self.assertNotEqual("efficiency_supported", sc_partial_rg["verdict"])
+        self.assertFalse(sc_partial_rg["cost_breakdown"]["complete"])
+        self.assertTrue(sc_partial_rg.get("release_gate_failures"))
+        self.assertTrue(any("unpriced provider spend" in f for f in sc_partial_rg["release_gate_failures"]))
+
+        # 3. Scalar cost conflicting with priced combined breakdown sum raises ValueError
+        mismatch_scalar = json.loads(json.dumps(priced_payload))
+        mismatch_scalar["defects"][0]["arm_a_cost"] = 0.40
+        mismatch_scalar["defects"][0]["arm_b_cost"] = 0.16  # conflicts with priced $0.23
+        with self.assertRaises(ValueError):
+            self.bench.score_ab(mismatch_scalar, min_replicates=6)
+
+        # 4. Input-token contradictions, missing component rate, unknown keys, and unpriced clean-case guard
+        bad_payloads = []
+        p_cached_gt = json.loads(json.dumps(priced_payload))
+        p_cached_gt["defects"][0]["arm_b_cost_breakdown"]["codex"]["cached_input_tokens"] = 200000
+        bad_payloads.append(p_cached_gt)
+
+        p_uncached_mismatch = json.loads(json.dumps(priced_payload))
+        p_uncached_mismatch["defects"][0]["arm_b_cost_breakdown"]["codex"]["uncached_input_tokens"] = 10000
+        bad_payloads.append(p_uncached_mismatch)
+
+        p_missing_rate = json.loads(json.dumps(priced_payload))
+        del p_missing_rate["cost"]["pricing"]["codex"]["cached_input_per_1m"]
+        bad_payloads.append(p_missing_rate)
+
+        p_unknown_rate = json.loads(json.dumps(priced_payload))
+        p_unknown_rate["cost"]["pricing"]["codex"]["bogus_per_1m"] = 1.0
+        bad_payloads.append(p_unknown_rate)
+
+        p_unknown_comp = json.loads(json.dumps(priced_payload))
+        p_unknown_comp["defects"][0]["arm_a_cost_breakdown"]["claude"]["bogus_field"] = 1
+        bad_payloads.append(p_unknown_comp)
+
+        for bad in bad_payloads:
+            with self.assertRaises(ValueError):
+                self.bench.score_ab(bad, min_replicates=6)
+
+        clean_unpriced = json.loads(json.dumps(priced_payload))
+        clean_unpriced["clean_cases"][0]["arm_a_cost_breakdown"] = {"claude": {"usd": 0.30}}
+        clean_unpriced["clean_cases"][0]["arm_b_cost_breakdown"] = {
+            "claude": {"usd": 0.15},
+            "codex_extra": {"input_tokens": 50000, "output_tokens": 1000},
+        }
+        sc_cu = self.bench.score_ab(
+            clean_unpriced,
+            min_replicates=6,
+            non_inferiority_margin=0.10,
+            min_cost_reduction=0.15,
+        )
+        self.assertFalse(sc_cu["cost_breakdown"]["complete"])
+        self.assertEqual(["codex_extra"], sc_cu["cost_breakdown"]["unpriced_providers"]["arm_b"])
+        self.assertNotEqual("efficiency_supported", sc_cu["verdict"])
+
+        # 5. Aggregate cost.arm_a_providers / arm_b_providers (priced auto-derivation + unpriced blocking)
+        bare_defects = [
+            {
+                "case": f"agg{i + 1}",
+                "defect": "d1",
+                "split": "dev" if i < 6 else "heldout",
+                "arm_a_hits": 9,
+                "arm_a_trials": 10,
+                "arm_b_hits": 9,
+                "arm_b_trials": 10,
+            }
+            for i in range(12)
+        ]
+        sc_agg_priced = self.bench.score_ab(
+            {
+                "suite_role": "dev_diagnostic",
+                "cost": {
+                    "pricing": pricing_cfg,
+                    "arm_a_providers": {"claude": {"usd": 0.40}},
+                    "arm_b_providers": {
+                        "claude": {"usd": 0.16},
+                        "codex": {"input_tokens": 150000, "cached_input_tokens": 100000, "output_tokens": 2000},
+                    },
+                },
+                "defects": bare_defects,
+                "guardrails": guardrails,
+            },
+            min_replicates=6,
+            non_inferiority_margin=0.10,
+            min_cost_reduction=0.15,
+        )
+        self.assertEqual("efficiency_supported", sc_agg_priced["verdict"])
+        self.assertAlmostEqual(0.23, sc_agg_priced["efficiency"]["arm_b_cost"], places=6)
+
+        sc_agg_unpriced = self.bench.score_ab(
+            {
+                "suite_role": "dev_diagnostic",
+                "cost": {
+                    "arm_a_providers": {"claude": {"usd": 0.40}},
+                    "arm_b_providers": {"claude": {"usd": 0.16}, "codex": {"input_tokens": 150000, "output_tokens": 2000}},
+                },
+                "defects": bare_defects,
+                "guardrails": guardrails,
+            },
+            min_replicates=6,
+            non_inferiority_margin=0.10,
+            min_cost_reduction=0.15,
+        )
+        self.assertNotEqual("efficiency_supported", sc_agg_unpriced["verdict"])
+        self.assertFalse(sc_agg_unpriced["cost_breakdown"]["complete"])
+
+        # Probe 1: Unpriced aggregate cost.arm_b_providers alongside priced defect rows also blocks efficiency_supported
+        agg_plus_defects = json.loads(json.dumps(priced_payload))
+        agg_plus_defects["cost"]["arm_a_providers"] = {"claude": {"usd": 0.40}}
+        agg_plus_defects["cost"]["arm_b_providers"] = {
+            "claude": {"usd": 0.16},
+            "unlisted_provider": {"input_tokens": 50000, "output_tokens": 1000},
+        }
+        sc_apd = self.bench.score_ab(
+            agg_plus_defects,
+            min_replicates=6,
+            non_inferiority_margin=0.10,
+            min_cost_reduction=0.15,
+        )
+        self.assertFalse(sc_apd["cost_breakdown"]["complete"])
+        self.assertEqual(["unlisted_provider"], sc_apd["cost_breakdown"]["unpriced_providers"]["arm_b"])
+        self.assertNotEqual("efficiency_supported", sc_apd["verdict"])
+
+        # Probe 2: Priced clean-case cost regressions offsetting defect savings block efficiency_supported
+        clean_offset = json.loads(json.dumps(priced_payload))
+        for crow in clean_offset["clean_cases"]:
+            crow["arm_a_cost_breakdown"] = {"claude": {"usd": 0.10}}
+            crow["arm_b_cost_breakdown"] = {"claude": {"usd": 2.00}}
+        sc_co = self.bench.score_ab(
+            clean_offset,
+            min_replicates=6,
+            non_inferiority_margin=0.10,
+            min_cost_reduction=0.15,
+        )
+        self.assertNotEqual("efficiency_supported", sc_co["verdict"])
+        self.assertTrue(any("Clean-case cost spend offset defect-case savings" in w for w in sc_co["presumption_warnings"]))
+
+        # 6. HTML report renders provider breakdown and unpriced warning without external URLs
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            for tag, payload, expected_bits in (
+                (
+                    "priced",
+                    priced_payload,
+                    ("Per-Provider Breakdown", "codex", "Priced", "0.23 USD"),
+                ),
+                (
+                    "unpriced",
+                    unpriced_no_scalar,
+                    ("4e. Multi-Provider Cost &amp; Token Breakdown", "Unpriced provider spend detected", "codex", "Unpriced"),
+                ),
+            ):
+                res_p = tdir / f"{tag}.json"
+                out_p = tdir / f"{tag}.html"
+                res_p.write_text(json.dumps(payload), encoding="utf-8")
+                r_rep = subprocess.run(
+                    [
+                        sys.executable, "-B", str(SCRIPT_PATH),
+                        "report", "--results", str(res_p),
+                        "--non-inferiority-margin", "0.10",
+                        "--out", str(out_p),
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(0, r_rep.returncode, r_rep.stderr)
+                html_txt = out_p.read_text(encoding="utf-8")
+                for bit in expected_bits:
+                    self.assertIn(bit, html_txt)
+                self.assertNotIn("http://", html_txt)
+                self.assertNotIn("https://", html_txt)
+
     def test_e_process_svg_plots_first_stop_decision_after_reversal(self):
         import importlib.util as _ilu
         import re as _re
