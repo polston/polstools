@@ -72,7 +72,7 @@ class _RateScorer:
 
 
 class RepeatedCallScorer(_RateScorer):
-    version = 8
+    version = 9
     required_capabilities = ("tool_trajectory",)
     population_kind = SpanKind.TOOL.value
 

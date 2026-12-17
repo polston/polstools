@@ -1,0 +1,5 @@
+{
+  "terminal": "{\n  // Keep this comment and trailing comma\n  \"actions\": [{\"id\":\"other\",\"command\":\"paste\"},],\n  \"keybindings\": [],\n}\n",
+  "codex": "# Existing user preference\n[tui]\nstatus_line = [\"model-name\"]\n",
+  "claude": "{\n  \"theme\": \"dark\",\n  \"hooks\": {\"Stop\": []}\n}\n"
+}

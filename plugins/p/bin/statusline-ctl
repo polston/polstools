@@ -29,18 +29,19 @@ import subprocess
 import sys
 import tempfile
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.9 and 3.10
-    tomllib = None
-
-
 for _stream in (sys.stdin, sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8")
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
+from codex_status import read_codex_status, restore_codex_status, set_codex_status
+from external_state import external_path, fixed_external, fixed_host_config, host_config_path, open_host_stage
+from setup_edits import encoded, json_object, render, splice, text_of
+from setup_state import read_bytes
+from status_widget import restore_profile_widgets, set_profile_widget
+
 PROFILE_PATH = PLUGIN_ROOT / "profiles" / "aligned-v1.json"
 PROFILE_LABEL_SOURCE = PLUGIN_ROOT / "renderer" / "skill-profile-label.py"
 ACTIVATION_LIB_SOURCE = PLUGIN_ROOT / "lib" / "skill_activation.py"
@@ -113,6 +114,8 @@ def paths():
         "renderer_py": install_dir / RENDERER_SOURCE_PY.name,
         "renderer_ps1": install_dir / RENDERER_SOURCE_PS1.name,
         "profile_label": install_dir / "skill-profile-label.py",
+        "guard_lib": install_dir / "external_state.py",
+        "badge_lib": install_dir / "workflow_badge.py",
         "profile_lib": install_dir / "skill_activation.py",
         "profile_policy": install_dir / "skill-activation-v1.json",
         "ccstatusline": Path(
@@ -122,10 +125,14 @@ def paths():
     }
 
 
-def _stage_write(path, data):
+def _stage_write(path, data, validate):
+    validate(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = data.encode("utf-8") if isinstance(data, str) else data
-    descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=path.parent)
+    if validate is fixed_host_config:
+        descriptor, temporary = open_host_stage(path)
+    else:
+        descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
@@ -142,29 +149,20 @@ def _stage_write(path, data):
         raise
 
 
-def _resolved(path, follow=False):
-    """Choose the file a write lands on.
-
-    Only the operator's harness settings (follow=True) are written through a
-    symbolic link, and only to an existing regular file; the link stays. Every
-    other target (rollback record, installed bundle) refuses a link outright.
-    """
-    path = Path(path)
-    if not path.is_symlink():
-        return path
-    if not follow:
+def write_target(path, follow):
+    """Follow a direct host settings link and pin the result for publication."""
+    if follow:
+        return host_config_path(path), fixed_host_config
+    if Path(path).is_symlink():
         raise ValueError("refusing to write through a symbolic link: " + str(path))
-    real = Path(os.path.realpath(path))
-    if not real.is_file():
-        raise ValueError("symbolic link does not lead to a regular file: " + str(path))
-    return real
+    return external_path(path), fixed_external
 
 
 def atomic_write(path, data, follow=False):
-    path = _resolved(path, follow)
-    temporary = _stage_write(path, data)
+    path, validate = write_target(path, follow)
+    temporary = _stage_write(path, data, validate)
     try:
-        os.replace(temporary, path)
+        os.replace(temporary, validate(path))
     except Exception:
         try:
             os.unlink(temporary)
@@ -173,59 +171,73 @@ def atomic_write(path, data, follow=False):
         raise
 
 
+_UNREAD = object()
+
+
 def atomic_write_many(changes):
-    """Changes are (path, data) or (path, data, follow_link).
+    """Changes are (path, data) or (path, data, follow_link, expected_bytes).
 
     Stage all writes, then restore every committed target after any failure."""
     prepared = []
     seen = set()
     # Refuse every bad link before anything is staged or any directory is made.
     resolved = [
-        (_resolved(change[0], len(change) > 2 and change[2]), change[1])
+        (*write_target(change[0], len(change) > 2 and change[2]), change[1],
+         change[3] if len(change) > 3 else _UNREAD)
         for change in changes
     ]
     try:
-        for path, data in resolved:
+        for path, validate, data, expected in resolved:
             if path in seen:
                 raise ValueError("transaction contains a duplicate target")
             seen.add(path)
             payload = data.encode("utf-8") if isinstance(data, str) else data
-            existed = path.exists()
-            original = path.read_bytes() if existed else None
+            original = read_bytes(path)
+            existed = original is not None
+            if expected is not _UNREAD and original != expected:
+                raise OSError('configuration changed while preparing statusline writes')
             if original == payload:
                 continue
             item = {
                 "path": path,
                 "existed": existed,
                 "original": original,
+                "payload": payload,
+                "validate": validate,
                 "new": None,
                 "rollback": None,
             }
             prepared.append(item)
-            item["new"] = _stage_write(path, payload)
+            item["new"] = _stage_write(path, payload, validate)
             if existed:
-                item["rollback"] = _stage_write(path, original)
+                item["rollback"] = _stage_write(path, original, validate)
 
+        def verify(item):
+            if read_bytes(item["path"]) != item["original"]:
+                raise OSError("configuration changed while preparing statusline writes")
+
+        for item in prepared:
+            verify(item)
         committed = []
         try:
             for item in prepared:
                 path = item["path"]
-                current_exists = path.exists()
-                current = path.read_bytes() if current_exists else None
-                if current_exists != item["existed"] or current != item["original"]:
-                    raise OSError("configuration changed while statusline apply was running")
-                os.replace(item["new"], path)
+                verify(item)
+                os.replace(item["new"], item["validate"](path))
                 item["new"] = None
                 committed.append(item)
         except Exception as error:
             rollback_failed = False
             for item in reversed(committed):
                 try:
+                    path = item["validate"](item["path"])
+                    if path.read_bytes() != item["payload"]:
+                        raise OSError("configuration changed before rollback")
                     if item["existed"]:
-                        os.replace(item["rollback"], item["path"])
+                        os.replace(item["rollback"], item["validate"](path))
                         item["rollback"] = None
-                    elif item["path"].exists():
-                        os.unlink(item["path"])
+                    else:
+                        item["validate"](path).unlink()
                 except Exception:
                     rollback_failed = True
             if rollback_failed:
@@ -242,11 +254,12 @@ def atomic_write_many(changes):
                         pass
 
 
-def load_claude(path):
-    if not path.exists():
+def load_claude(path, raw=_UNREAD):
+    if raw is _UNREAD:
+        raw = read_bytes(path)
+    if raw is None:
         return {}
-    with path.open(encoding="utf-8-sig") as handle:
-        value = json.load(handle)
+    value = json.loads(text_of(raw))
     if not isinstance(value, dict):
         raise ValueError("Claude settings must contain a JSON object")
     return value
@@ -256,7 +269,7 @@ def renderer_command(renderer_path):
     normalized = renderer_path.resolve().as_posix()
     if IS_WINDOWS:
         return 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + normalized + '"'
-    return 'python3 "' + normalized + '"'
+    return "python3 " + shlex.quote(normalized)
 
 
 def desired_claude(renderer_path):
@@ -307,9 +320,21 @@ def owned_renderers(target):
     return (target["renderer_py"], target["renderer_ps1"])
 
 
-def profile_command(label_path):
-    argv = [sys.executable, str(label_path.resolve())]
+def profile_command(label_path, interpreter=None):
+    argv = [interpreter or sys.executable, str(label_path.resolve())]
     return subprocess.list2cmdline(argv) if IS_WINDOWS else shlex.join(argv)
+
+
+def previous_profile_command(command, label_path):
+    """Recognize a command generated for this label by an earlier Python install."""
+    args = shlex.split(command, posix=not IS_WINDOWS) if isinstance(command, str) else []
+    if len(args) != 2:
+        return False
+    interpreter = args[0].strip('"') if IS_WINDOWS else args[0]
+    path = Path(interpreter)
+    return (path.is_absolute()
+            and re.fullmatch(r"pythonw?(?:\d+(?:\.\d+)*t?)?(?:\.exe)?", path.name, re.I)
+            and command == profile_command(label_path, interpreter))
 
 
 def ccstatusline_config_path(current, target):
@@ -327,16 +352,17 @@ def ccstatusline_config_path(current, target):
         configured = Path(argv[index + 1].strip('"')).expanduser()
         if not configured.is_absolute():
             raise ValueError("Claude ccstatusline --config path must be absolute")
-        return configured.resolve()
-    return target["ccstatusline"].expanduser().resolve()
+        return configured
+    return target["ccstatusline"].expanduser().absolute()
 
 
-def load_ccstatusline(path):
-    if not path.is_file():
+def load_ccstatusline(path, raw=_UNREAD):
+    if raw is _UNREAD:
+        raw = read_bytes(path)
+    if raw is None:
         raise ValueError("ccstatusline settings are missing")
     try:
-        with path.open(encoding="utf-8-sig") as handle:
-            value = json.load(handle)
+        value = json_object(text_of(raw))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("ccstatusline settings are unreadable or malformed") from error
     if not isinstance(value, dict):
@@ -357,9 +383,18 @@ def load_ccstatusline(path):
     return value
 
 
-def _owned_profile_widget(widget):
-    metadata = widget.get("metadata") if isinstance(widget, dict) else None
-    return isinstance(metadata, dict) and metadata.get("p.owner") == PROFILE_OWNER
+def edit_widgets(raw, removed, inserted):
+    text = text_of(raw)
+    for item in reversed(removed):
+        text = splice(text, ["lines", item["line"], item["index"]], "remove")
+    for item in sorted(inserted, key=lambda entry: (entry["line"], entry["index"])):
+        text = splice(text, ["lines", item["line"], item["index"]], "insert", item["widget"])
+    return encoded(text, raw)
+
+
+def refresh_widget_command(raw, line, index, command):
+    path = ("lines", line, index, "commandPath")
+    return encoded(splice(text_of(raw), path, "replace", command), raw)
 
 
 def desired_profile_widget(target):
@@ -369,63 +404,17 @@ def desired_profile_widget(target):
         "color": "brightBlack",
         "dim": True,
         "commandPath": profile_command(target["profile_label"]),
-        "maxWidth": 3,
+        "maxWidth": 28,
         "timeout": 500,
         "metadata": {"p.owner": PROFILE_OWNER},
     }
 
 
-def set_profile_widget(settings, widget):
-    updated = copy.deepcopy(settings)
-    previous = []
-    for line_index, line in enumerate(updated["lines"]):
-        kept = []
-        for widget_index, current in enumerate(line):
-            if _owned_profile_widget(current):
-                previous.append(
-                    {"line": line_index, "index": widget_index, "widget": current}
-                )
-            else:
-                kept.append(current)
-        updated["lines"][line_index] = kept
-    target_line = next(
-        (index for index, line in enumerate(updated["lines"]) if line), 0
-    )
-    updated["lines"][target_line].append(copy.deepcopy(widget))
-    return updated, previous
-
-
-def restore_profile_widgets(settings, applied, previous):
-    current = []
-    for line_index, line in enumerate(settings["lines"]):
-        for widget_index, widget in enumerate(line):
-            if _owned_profile_widget(widget):
-                current.append((line_index, widget_index, widget))
-    if len(current) != 1 or current[0][2] != applied:
-        return None
-    restored = copy.deepcopy(settings)
-    del restored["lines"][current[0][0]][current[0][1]]
-    for item in sorted(previous, key=lambda value: (value["line"], value["index"])):
-        line_index = item.get("line")
-        widget_index = item.get("index")
-        widget = item.get("widget")
-        if (
-            not isinstance(line_index, int)
-            or not isinstance(widget_index, int)
-            or not isinstance(widget, dict)
-        ):
-            raise ValueError("rollback metadata contains an invalid profile widget")
-        if line_index < 0 or line_index >= len(restored["lines"]):
-            raise ValueError("rollback profile widget line is invalid")
-        restored["lines"][line_index].insert(
-            min(max(widget_index, 0), len(restored["lines"][line_index])), widget
-        )
-    return restored
-
-
 def profile_bundle_changes(target, include_renderer=False):
     sources = [
         (target["profile_label"], PROFILE_LABEL_SOURCE),
+        (target["guard_lib"], PLUGIN_ROOT / "lib" / "external_state.py"),
+        (target["badge_lib"], PLUGIN_ROOT / "lib" / "workflow_badge.py"),
         (target["profile_lib"], ACTIVATION_LIB_SOURCE),
         (target["profile_policy"], ACTIVATION_PROFILE_SOURCE),
     ]
@@ -450,262 +439,8 @@ def stale_bundle_files(target, include_renderer=False):
     return stale
 
 
-_SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
-_STATUS_RE = re.compile(r"^\s*status_line\s*=")
-
-
-_BASIC_ESCAPES = {
-    '"': '"',
-    "\\": "\\",
-    "b": "\b",
-    "t": "\t",
-    "n": "\n",
-    "f": "\f",
-    "r": "\r",
-}
-
-
-def _skip_array_space(source, index):
-    while index < len(source):
-        if source[index] in " \t\r\n":
-            index += 1
-        elif source[index] == "#":
-            newline = source.find("\n", index)
-            index = len(source) if newline < 0 else newline + 1
-        else:
-            break
-    return index
-
-
-def _parse_basic_string(source, index):
-    if source.startswith('"""', index):
-        raise ValueError("multiline strings are unsupported in Codex tui.status_line")
-    index += 1
-    value = []
-    while index < len(source):
-        char = source[index]
-        if char == '"':
-            return "".join(value), index + 1
-        if char == "\\":
-            index += 1
-            if index >= len(source):
-                break
-            escape = source[index]
-            if escape in _BASIC_ESCAPES:
-                value.append(_BASIC_ESCAPES[escape])
-                index += 1
-                continue
-            if escape in ("u", "U"):
-                width = 4 if escape == "u" else 8
-                digits = source[index + 1:index + 1 + width]
-                if len(digits) != width or not re.fullmatch(r"[0-9A-Fa-f]+", digits):
-                    raise ValueError("invalid Unicode escape in Codex tui.status_line")
-                codepoint = int(digits, 16)
-                if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
-                    raise ValueError("invalid Unicode escape in Codex tui.status_line")
-                value.append(chr(codepoint))
-                index += width + 1
-                continue
-            raise ValueError("invalid escape in Codex tui.status_line")
-        if ord(char) < 0x20 and char != "\t":
-            raise ValueError("control character in Codex tui.status_line")
-        value.append(char)
-        index += 1
-    raise ValueError("unterminated string in Codex tui.status_line")
-
-
-def _parse_literal_string(source, index):
-    if source.startswith("'''", index):
-        raise ValueError("multiline strings are unsupported in Codex tui.status_line")
-    end = source.find("'", index + 1)
-    if end < 0:
-        raise ValueError("unterminated string in Codex tui.status_line")
-    value = source[index + 1:end]
-    if any(ord(char) < 0x20 and char != "\t" for char in value):
-        raise ValueError("control character in Codex tui.status_line")
-    return value, end + 1
-
-
-def _parse_status_array(source):
-    """Parse the TOML string-array subset accepted by Codex status_line."""
-    index = _skip_array_space(source, 0)
-    if index >= len(source) or source[index] != "[":
-        raise ValueError("Codex tui.status_line must be a string array or null")
-    index = _skip_array_space(source, index + 1)
-    values = []
-    while index < len(source) and source[index] != "]":
-        if source[index] == '"':
-            value, index = _parse_basic_string(source, index)
-        elif source[index] == "'":
-            value, index = _parse_literal_string(source, index)
-        else:
-            raise ValueError("Codex tui.status_line must contain only strings")
-        values.append(value)
-        index = _skip_array_space(source, index)
-        if index < len(source) and source[index] == ",":
-            index = _skip_array_space(source, index + 1)
-            continue
-        if index >= len(source) or source[index] != "]":
-            raise ValueError("invalid Codex tui.status_line string array")
-    if index >= len(source):
-        raise ValueError("unterminated Codex tui.status_line string array")
-    index = _skip_array_space(source, index + 1)
-    if index != len(source):
-        raise ValueError("unexpected content after Codex tui.status_line")
-    return tuple(values)
-
-
-def _validate_toml(text):
-    if tomllib is not None and text.strip():
-        tomllib.loads(text)
-
-
-def _toml_lines(text):
-    return text.splitlines(keepends=True)
-
-
-def _newline(text):
-    return "\r\n" if "\r\n" in text else "\n"
-
-
-def _sections(lines):
-    found = []
-    for index, line in enumerate(lines):
-        match = _SECTION_RE.match(line.rstrip("\r\n"))
-        if match:
-            found.append((match.group(1).strip(), index))
-    return found
-
-
-def _tui_bounds(lines):
-    sections = _sections(lines)
-    matches = [pos for pos, (name, _) in enumerate(sections) if name == "tui"]
-    if len(matches) > 1:
-        raise ValueError("Codex config contains duplicate [tui] sections")
-    if matches:
-        pos = matches[0]
-        start = sections[pos][1]
-        end = sections[pos + 1][1] if pos + 1 < len(sections) else len(lines)
-        return start, end
-    return None
-
-
-def _array_balance(fragment):
-    balance = 0
-    quote = None
-    escaped = False
-    for char in fragment:
-        if quote:
-            if escaped:
-                escaped = False
-            elif char == "\\" and quote == '"':
-                escaped = True
-            elif char == quote:
-                quote = None
-        elif char in ('"', "'"):
-            quote = char
-        elif char == "#":
-            break
-        elif char == "[":
-            balance += 1
-        elif char == "]":
-            balance -= 1
-    return balance
-
-
-def _status_bounds(lines, section):
-    if section is None:
-        return None
-    _, end = section
-    start = section[0] + 1
-    found = []
-    for index in range(start, end):
-        line = lines[index]
-        if not _STATUS_RE.match(line):
-            continue
-        balance = _array_balance(line.split("=", 1)[1])
-        stop = index + 1
-        while balance > 0 and stop < end:
-            balance += _array_balance(lines[stop])
-            stop += 1
-        found.append((index, stop))
-    if len(found) > 1:
-        raise ValueError("Codex config contains duplicate tui.status_line settings")
-    return found[0] if found else None
-
-
-def _status_value(lines, bounds):
-    assignment = "".join(lines[bounds[0]:bounds[1]])
-    return _parse_status_array(assignment.split("=", 1)[1])
-
-
-def read_codex_status(text):
-    _validate_toml(text)
-    lines = _toml_lines(text)
-    bounds = _status_bounds(lines, _tui_bounds(lines))
-    return _status_value(lines, bounds) if bounds else None
-
-
-def set_codex_status(text, items):
-    _validate_toml(text)
-    lines = _toml_lines(text)
-    newline = _newline(text)
-    section = _tui_bounds(lines)
-    bounds = _status_bounds(lines, section)
-    if bounds:
-        _status_value(lines, bounds)
-    previous = {
-        "present": bounds is not None,
-        "raw": "".join(lines[bounds[0]:bounds[1]]) if bounds else None,
-        "sectionPresent": section is not None,
-    }
-    literal = "status_line = [" + ", ".join(json.dumps(item) for item in items) + "]" + newline
-    if bounds:
-        lines[bounds[0]:bounds[1]] = [literal]
-    elif section:
-        insert_at = section[1]
-        if insert_at > 0 and lines[insert_at - 1] and not lines[insert_at - 1].endswith(("\n", "\r")):
-            lines[insert_at - 1] += newline
-        lines.insert(insert_at, literal)
-    else:
-        if lines and lines[-1].strip():
-            if not lines[-1].endswith(("\n", "\r")):
-                lines[-1] += newline
-            lines.append(newline)
-        lines.extend(["[tui]" + newline, literal])
-    updated = "".join(lines)
-    _validate_toml(updated)
-    read_codex_status(updated)
-    return updated, previous
-
-
-def restore_codex_status(text, previous):
-    lines = _toml_lines(text)
-    section = _tui_bounds(lines)
-    bounds = _status_bounds(lines, section)
-    if not bounds:
-        raise ValueError("Codex status line is missing during restore")
-    if previous.get("present"):
-        raw = previous.get("raw")
-        if not isinstance(raw, str):
-            raise ValueError("rollback metadata is missing the prior Codex setting")
-        lines[bounds[0]:bounds[1]] = _toml_lines(raw)
-    else:
-        del lines[bounds[0]:bounds[1]]
-        if not previous.get("sectionPresent"):
-            section = _tui_bounds(lines)
-            if section:
-                body = lines[section[0] + 1:section[1]]
-                if all(not line.strip() or line.lstrip().startswith("#") for line in body):
-                    del lines[section[0]:section[1]]
-    restored = "".join(lines)
-    _validate_toml(restored)
-    if previous.get("present"):
-        read_codex_status(restored)
-    return restored
-
-
 def load_rollback(path):
+    path = fixed_external(path)
     if not path.exists():
         return None
     with path.open(encoding="utf-8") as handle:
@@ -721,42 +456,136 @@ def load_rollback(path):
 
 
 def profile_sync():
+    from setup_cli import registry_lock, setup_root
+    from setup_state import setup_lock
     target = paths()
+    if not target["claude"].exists() and not target["rollback"].exists():
+        return 1
+    host_config_path(target["claude"])
+    external_path(target["rollback"])
+    root = setup_root()
+    provider, changes = profile_sync_changes(target, root)
+    if provider == "v2":
+        return 0
+    if not changes and not target["rollback"].is_file():
+        print(unmanaged_profile_message(provider))
+        return 1
+    for change in changes:
+        write_target(change[0], len(change) > 2 and change[2])
+    with registry_lock(), setup_lock(root):
+        if target["rollback"].is_file():
+            from setup_migration import retain_legacy
+            load_rollback(target["rollback"])
+            retain_legacy(root, target["rollback"], target["rollback"].read_bytes())
+        provider, changes = profile_sync_changes(target, root)
+        if provider == "v2":
+            return 0
+        if not changes:
+            print(unmanaged_profile_message(provider))
+            return 1
+        atomic_write_many(changes)
+    if provider == "legacy":
+        print("profile indicator synchronized; Claude still runs an earlier p "
+              "renderer command, run statusline-ctl sync to update it")
+    else:
+        print("profile indicator synchronized for Claude " + provider)
+    return 0
+
+
+def unmanaged_profile_message(provider):
+    if provider == "ccstatusline":
+        return "profile indicator is unmanaged"
+    return "profile indicator not updated: Claude has no supported active renderer"
+
+
+def setup_owns_status(root, config, kind, path, desired):
+    from setup_cli import known_roots, profile_records
+    from setup_state import load
+    for directory in known_roots(root):
+        _, journal = load(directory)
+        for _, record in profile_records(journal, "claude", config):
+            item = record["items"].get(kind)
+            if (item and item.get("target") == str(path) and item.get("desired") == desired
+                    and not item.get("legacy") and not item.get("operation")):
+                return True
+    return False
+
+
+def profile_sync_changes(target, root):
     claude = load_claude(target["claude"])
     desired_c = desired_claude(target["renderer"])
     current_claude = claude.get("statusLine")
     provider = claude_provider(current_claude, desired_c, owned_renderers(target))
+    settings = host_config_path(target["claude"])
+    if current_claude and provider != "ccstatusline" and setup_owns_status(
+            root, settings.parent, "claude-status", settings, current_claude):
+        return "v2", []
     if provider not in {"bundled", "legacy", "ccstatusline"}:
-        print("profile indicator not updated: Claude has no supported active renderer")
-        return 1
-    changes = profile_bundle_changes(
-        target, include_renderer=provider in {"bundled", "legacy"}
-    )
+        return provider, []
+    changes = []
     if provider == "ccstatusline":
-        cc_path = ccstatusline_config_path(current_claude, target)
-        cc_settings = load_ccstatusline(cc_path)
-        cc_updated, _ = set_profile_widget(
-            cc_settings, desired_profile_widget(target)
-        )
-        changes.append(
-            (cc_path, json.dumps(cc_updated, indent=2, ensure_ascii=False) + "\n", True)
-        )
-    atomic_write_many(changes)
-    if provider == "legacy":
-        print(
-            "profile indicator synchronized; Claude still runs an earlier p "
-            "renderer command, run statusline-ctl sync to update it"
-        )
-        return 0
-    print("profile indicator synchronized for Claude " + provider)
-    return 0
+        cc_path = host_config_path(ccstatusline_config_path(current_claude, target))
+        raw = cc_path.read_bytes() if cc_path.is_file() else None
+        cc_settings = load_ccstatusline(cc_path, raw)
+        widgets = [widget for line in cc_settings["lines"] for widget in line
+                   if widget.get("metadata", {}).get("p.owner") == PROFILE_OWNER]
+        if not widgets:
+            return provider, []
+        if len(widgets) == 1 and setup_owns_status(
+                root, settings.parent, "cc-widget", host_config_path(cc_path), widgets[0]):
+            return "v2", []
+        if len(widgets) != 1:
+            raise ValueError("existing profile widget ownership is uncertain")
+        widget = widgets[0]
+        desired = desired_profile_widget(target)
+        if widget != desired:
+            rollback = load_rollback(target["rollback"])
+            command = widget.get("commandPath")
+            if not (
+                rollback and rollback.get("managed", {}).get("ccstatusline")
+                and rollback.get("targets", {}).get("ccstatusline") == str(host_config_path(cc_path))
+                and rollback["applied"].get("cc_widget") == widget
+                and widget == dict(desired, commandPath=command)
+                and previous_profile_command(command, target["profile_label"])
+            ):
+                raise ValueError("existing profile widget ownership is uncertain")
+            location = next((i, j) for i, line in enumerate(cc_settings["lines"])
+                            for j, item in enumerate(line) if item is widget)
+            updated = refresh_widget_command(raw, *location, desired["commandPath"])
+            rollback["applied"]["cc_widget"] = desired
+            changes.extend([(cc_path, updated, True, raw), (target["rollback"], render(rollback))])
+    changes.extend(profile_bundle_changes(
+        target, include_renderer=provider in {"bundled", "legacy"}
+    ))
+    return provider, changes
 
 
-def apply_config():
+def check_rollback_targets(rollback, target, cc_path, legacy_targets):
+    # Earlier releases wrote both schema versions without a targets section.
+    if rollback is None:
+        return
+    recorded = rollback.get("targets", legacy_targets or {})
+    if not isinstance(recorded, dict):
+        raise ValueError("invalid rollback targets")
+    for name, path in (("claude", target["claude"]), ("codex", target["codex"]),
+                       ("ccstatusline", cc_path)):
+        if path is None:
+            continue
+        bound = recorded.get(name)
+        if bound is None:
+            if name == "ccstatusline" and not rollback.get("managed", {}).get(name):
+                continue
+            raise ValueError(f"{name} rollback target is unknown; identify the original profile with --legacy-target {name}=PATH")
+        if not isinstance(bound, str) or Path(bound) != host_config_path(path):
+            raise ValueError(f"{name} rollback target does not match the current configuration")
+
+
+def apply_config(legacy_targets=None):
     target = paths()
-    claude = load_claude(target["claude"])
-    codex_text = target["codex"].read_text(encoding="utf-8-sig") if target["codex"].exists() else ""
-    codex_current = read_codex_status(codex_text)
+    claude_bytes = read_bytes(host_config_path(target["claude"]))
+    claude = load_claude(target["claude"], claude_bytes)
+    codex_bytes = read_bytes(host_config_path(target["codex"]))
+    codex_text = text_of(codex_bytes)
     desired_c = desired_claude(target["renderer"])
     current_claude = claude.get("statusLine")
     provider = claude_provider(current_claude, desired_c, owned_renderers(target))
@@ -775,39 +604,37 @@ def apply_config():
     manage_cc = False
     profile_widget = desired_profile_widget(target)
     if provider == "ccstatusline":
-        cc_path = ccstatusline_config_path(current_claude, target)
-        cc_settings = load_ccstatusline(cc_path)
+        cc_path = host_config_path(ccstatusline_config_path(current_claude, target))
+        cc_raw = read_bytes(cc_path)
+        cc_settings = load_ccstatusline(cc_path, cc_raw)
         cc_updated, cc_previous = set_profile_widget(cc_settings, profile_widget)
+        current_widgets = cc_previous
         manage_cc = cc_updated != cc_settings
 
+    check_rollback_targets(previous_rollback, target, cc_path, legacy_targets)
     codex_updated, codex_previous = set_codex_status(codex_text, CODEX_STATUS_LINE)
     claude_previous = (
         {"present": "statusLine" in claude, "value": current_claude}
         if manage_claude else None
     )
 
-    previously_applied = (previous_rollback or {}).get("applied", {}).get("claude")
-    if (
-        manage_claude
-        and previous_rollback
-        and current_claude is not None
-        and current_claude in (desired_c, previously_applied)
-    ):
+    if manage_claude and previous_rollback and previous_rollback.get("managed", {}).get("claude", True):
         claude_previous = previous_rollback["previous"]["claude"]
-    if previous_rollback and codex_current == CODEX_STATUS_LINE:
+    if previous_rollback and previous_rollback.get("managed", {}).get("codex", True):
         codex_previous = previous_rollback["previous"]["codex"]
     if (
         previous_rollback
         and provider == "ccstatusline"
-        and not manage_cc
         and previous_rollback.get("managed", {}).get("ccstatusline")
-        and previous_rollback.get("applied", {}).get("cc_widget") == profile_widget
     ):
         manage_cc = True
         cc_previous = previous_rollback["previous"]["cc_widgets"]
 
     rollback = {
         "schema": 2,
+        "targets": {"claude": str(host_config_path(target["claude"])),
+                    "codex": str(host_config_path(target["codex"])),
+                    "ccstatusline": str(host_config_path(cc_path)) if cc_path else None},
         "managed": {
             "claude": manage_claude,
             "codex": True,
@@ -828,16 +655,23 @@ def apply_config():
     changes = [(target["rollback"], rollback_text)]
     changes.extend(profile_bundle_changes(target, include_renderer=manage_claude))
     if codex_text != codex_updated:
-        changes.append((target["codex"], codex_updated, True))
+        changes.append((target["codex"], encoded(codex_updated, codex_bytes), True, codex_bytes))
     if manage_claude and current_claude != desired_c:
-        claude["statusLine"] = desired_c
-        changes.append(
-            (target["claude"], json.dumps(claude, indent=2, ensure_ascii=False) + "\n", True)
-        )
+        action = "replace" if "statusLine" in claude else "insert"
+        updated = splice(text_of(claude_bytes), ["statusLine"], action, desired_c)
+        changes.append((target["claude"], encoded(updated, claude_bytes), True, claude_bytes))
     if provider == "ccstatusline" and cc_updated != cc_settings:
-        changes.append(
-            (cc_path, json.dumps(cc_updated, indent=2, ensure_ascii=False) + "\n", True)
-        )
+        _, inserted = set_profile_widget(cc_updated, profile_widget)
+        content = edit_widgets(cc_raw, current_widgets, inserted)
+        if len(current_widgets) == 1:
+            previous = current_widgets[0]
+            if "commandPath" in previous["widget"]:
+                refreshed = refresh_widget_command(
+                    cc_raw, previous["line"], previous["index"], profile_widget["commandPath"]
+                )
+                if json.loads(refreshed) == cc_updated:
+                    content = refreshed
+        changes.append((cc_path, content, True, cc_raw))
     atomic_write_many(changes)
     if manage_claude:
         print("applied: Claude statusLine and Codex tui.status_line aligned")
@@ -863,7 +697,7 @@ def check_config(unmanaged_ok=True):
     repairable = False
     try:
         desired_c = desired_claude(target["renderer"])
-        claude = load_claude(target["claude"])
+        claude = load_claude(host_config_path(target["claude"]))
         provider = claude_provider(claude.get("statusLine"), desired_c, owned_renderers(target))
         if provider == "external":
             drift.append("Claude setting (external renderer, left unmanaged)")
@@ -873,7 +707,8 @@ def check_config(unmanaged_ok=True):
         elif provider == "legacy":
             drift.append("Claude setting (renderer command from an earlier p release)")
             repairable = True
-        codex_text = target["codex"].read_text(encoding="utf-8-sig") if target["codex"].exists() else ""
+        codex = host_config_path(target["codex"])
+        codex_text = codex.read_text(encoding="utf-8-sig") if codex.exists() else ""
         if read_codex_status(codex_text) != CODEX_STATUS_LINE:
             drift.append("Codex setting")
             repairable = True
@@ -885,8 +720,9 @@ def check_config(unmanaged_ok=True):
                 drift.append("Claude status bundle (stale: " + ", ".join(stale) + ")")
                 repairable = True
         if provider == "ccstatusline":
-            cc_path = ccstatusline_config_path(claude.get("statusLine"), target)
-            cc_settings = load_ccstatusline(cc_path)
+            cc_path = host_config_path(ccstatusline_config_path(claude.get("statusLine"), target))
+            cc_raw = read_bytes(cc_path)
+            cc_settings = load_ccstatusline(cc_path, cc_raw)
             cc_updated, _ = set_profile_widget(
                 cc_settings, desired_profile_widget(target)
             )
@@ -913,11 +749,11 @@ def check_config(unmanaged_ok=True):
     return 0
 
 
-def sync_config():
+def sync_config(legacy_targets=None):
     checked = check_config(unmanaged_ok=False)
     if checked != 1:
         return checked
-    applied = apply_config()
+    applied = apply_config(legacy_targets)
     return check_config() if applied == 0 else applied
 
 
@@ -931,54 +767,54 @@ def retire_managed_state(target):
         target[key]
         for key in (
             "renderer", "renderer_py", "renderer_ps1",
-            "profile_label", "profile_lib", "profile_policy",
+            "profile_label", "profile_lib", "profile_policy", "badge_lib", "guard_lib",
         )
     }
     for path in [target["rollback"], *sorted(bundle)]:
         try:
-            path.unlink()
+            fixed_external(path).unlink()
         except FileNotFoundError:
             pass
     try:
-        target["install"].rmdir()
+        fixed_external(target["install"]).rmdir()
     except OSError:
         pass
 
 
-def restore_config():
+def restore_config(legacy_targets=None):
     target = paths()
     try:
         rollback = load_rollback(target["rollback"])
         if rollback is None:
             print("cannot restore: no rollback metadata", file=sys.stderr)
             return 2
-        claude = load_claude(target["claude"])
-        codex_text = target["codex"].read_text(encoding="utf-8-sig") if target["codex"].exists() else ""
+        claude_bytes = read_bytes(target["claude"])
+        claude = load_claude(target["claude"], claude_bytes)
+        codex_bytes = read_bytes(target["codex"])
+        codex_text = text_of(codex_bytes)
+        cc_path = (ccstatusline_config_path(claude.get("statusLine"), target)
+                   if rollback.get("managed", {}).get("ccstatusline") else None)
+        check_rollback_targets(rollback, target, cc_path, legacy_targets)
+        changes = []
         skipped = []
         manage_claude = rollback.get("managed", {}).get("claude", True)
         if manage_claude:
             if claude.get("statusLine") == rollback["applied"]["claude"]:
                 previous = rollback["previous"]["claude"]
-                if previous.get("present"):
-                    claude["statusLine"] = previous.get("value")
-                else:
-                    claude.pop("statusLine", None)
-                atomic_write(
-                    target["claude"],
-                    json.dumps(claude, indent=2, ensure_ascii=False) + "\n",
-                    follow=True,
-                )
+                action = "replace" if previous.get("present") else "remove"
+                updated = splice(text_of(claude_bytes), ["statusLine"], action, previous.get("value"))
+                changes.append((target["claude"], encoded(updated, claude_bytes), True, claude_bytes))
             else:
                 skipped.append("Claude setting changed after apply")
 
         if read_codex_status(codex_text) == tuple(rollback["applied"]["codex"]):
-            atomic_write(target["codex"], restore_codex_status(codex_text, rollback["previous"]["codex"]), follow=True)
+            restored = restore_codex_status(codex_text, rollback["previous"]["codex"])
+            changes.append((target["codex"], encoded(restored, codex_bytes), True, codex_bytes))
         else:
             skipped.append("Codex setting changed after apply")
         if rollback.get("managed", {}).get("ccstatusline"):
-            current_claude = claude.get("statusLine")
-            cc_path = ccstatusline_config_path(current_claude, target)
-            cc_settings = load_ccstatusline(cc_path)
+            cc_raw = read_bytes(cc_path)
+            cc_settings = load_ccstatusline(cc_path, cc_raw)
             restored_cc = restore_profile_widgets(
                 cc_settings,
                 rollback["applied"]["cc_widget"],
@@ -987,11 +823,12 @@ def restore_config():
             if restored_cc is None:
                 skipped.append("ccstatusline profile widget changed after apply")
             else:
-                atomic_write(
-                    cc_path,
-                    (json.dumps(restored_cc, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
-                    follow=True,
-                )
+                _, removed = set_profile_widget(cc_settings, rollback["applied"]["cc_widget"])
+                changes.append((
+                    cc_path, edit_widgets(cc_raw, removed, rollback["previous"]["cc_widgets"]),
+                    True, cc_raw,
+                ))
+        atomic_write_many(changes)
         if skipped:
             print("not restored: " + "; ".join(skipped))
             return 1
@@ -1103,15 +940,22 @@ def main(argv=None):
         "command",
         choices=("sync", "check", "preview", "apply", "profile-sync", "restore", "antigravity"),
     )
+    parser.add_argument("--legacy-target", action="append", default=[], metavar="SURFACE=PATH",
+                        help="confirm an original absolute configuration path for an unbound rollback")
     args = parser.parse_args(argv)
+    bindings = {}
     try:
+        for entry in args.legacy_target:
+            name, _, path = entry.partition("=")
+            if name not in ("claude", "codex", "ccstatusline") or name in bindings or not Path(path).is_absolute():
+                parser.error("--legacy-target requires a unique surface and absolute path")
+            bindings[name] = str(fixed_host_config(Path(path)))
+        if args.command in ("apply", "restore", "sync"):
+            return {"apply": apply_config, "restore": restore_config, "sync": sync_config}[args.command](bindings)
         return {
-            "sync": sync_config,
             "check": check_config,
             "preview": preview,
-            "apply": apply_config,
             "profile-sync": profile_sync,
-            "restore": restore_config,
             "antigravity": antigravity_status,
         }[args.command]()
     except (OSError, ValueError, json.JSONDecodeError) as error:

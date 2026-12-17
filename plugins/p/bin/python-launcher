@@ -1,4 +1,4 @@
-#!/usr/bin/env sh
+#!/bin/sh
 # Find a usable Python 3 without assuming one harness's PATH. The optional
 # override is a single executable path, not a shell fragment.
 set -eu
@@ -37,6 +37,485 @@ launch() {
   esac
   exec "$@"
 }
+
+# Setup must not find utilities through the caller's PATH.
+system_utility() {
+  for directory in /usr/bin /bin /usr/local/bin /run/current-system/sw/bin \
+                   /nix/var/nix/profiles/default/bin /opt/homebrew/bin; do
+    if [ -f "$directory/$1" ] && [ -x "$directory/$1" ]; then
+      utility=$directory/$1
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Require the resolved executable to match its known installation path.
+trusted_windows_git() {
+  [ -f "$1" ] && [ -x "$1" ] || return 1
+  resolved=$("$realpath_tool" -e -- "$1") || return 1
+  expected=$("$system_cygpath" -alw "$1") || return 1
+  actual=$("$system_cygpath" -alw "$resolved") || return 1
+  [ "$actual" = "$expected" ] || return 1
+  system_git=$resolved
+}
+
+windows_git() {
+  trusted_windows_git /mingw64/bin/git.exe && return 0
+  for folder in 38 42 28; do
+    base=$("$system_cygpath" -F "$folder") || continue
+    [ -n "$base" ] || continue
+    case $folder in
+      38) locations='cmd mingw64/bin bin' ;;
+      42) locations=cmd ;;
+      28) base=$base/Programs; locations='cmd bin' ;;
+    esac
+    for location in $locations; do
+      candidate=$("$system_cygpath" -u "$base/Git/$location/git.exe") || continue
+      trusted_windows_git "$candidate" && return 0
+    done
+  done
+  return 1
+}
+
+# Use the same read-only check for destinations and candidate executables.
+# Resolve the existing prefix strictly, even when several leaves are missing.
+external_location() {
+  validate_location "$1" "${2:-}" external
+}
+
+host_config_location() (
+  validate_location "$1" absolute host
+)
+
+location_git() {
+  "$env_tool" -i PATH=/usr/bin:/bin LC_ALL=C SystemRoot="${SYSTEMROOT:-}" \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 \
+    GIT_DISCOVERY_ACROSS_FILESYSTEM=1 "$system_git" -C "$external_dir" "$@" 2>&1
+}
+
+check_host_worktree() (
+  external_dir=$1
+  relative=./${2#"${1%/}/"}
+  inside=$(location_git rev-parse --is-inside-work-tree --show-prefix) || return 1
+  [ "$inside" = true ] || return 1
+  for member in "$relative" "${relative%/*}/.${relative##*/}.0000000000000000.tmp"; do
+    status=0
+    location_git -c core.fsmonitor=false --literal-pathspecs ls-files --error-unmatch -- "$member" >/dev/null || status=$?
+    [ "$status" -eq 1 ] || return 1
+    location_git -c core.fsmonitor=false -c core.excludesFile=/dev/null check-ignore -q -- "$member" || return 1
+  done
+)
+
+normalize_host_path() {
+  rest=$path/
+  path=
+  # MSYS represents a Windows network share with two leading separators.
+  case $rest in //*) [ -z "$system_cygpath" ] || path=/ ;; esac
+  while [ -n "$rest" ]; do
+    part=${rest%%/*}
+    rest=${rest#*/}
+    case $part in ''|.) continue ;; esac
+    path=$path/$part
+  done
+  path=${path:-/}
+}
+
+scan_git_ancestors() {
+  cursor=$1
+  while :; do
+    case $cursor in */.[gG][iI][tT]) return 1 ;; esac
+    # At the root, //HEAD would trigger a network lookup under MSYS.
+    if [ -e "${cursor%/}/.git" ] || [ -L "${cursor%/}/.git" ]; then
+      [ "$2" = host ] || return 1
+      check_host_worktree "$cursor" "$3" || return 1
+      repo_marker=true
+    fi
+    if [ -f "${cursor%/}/HEAD" ] && { [ -d "${cursor%/}/objects" ] || [ -f "${cursor%/}/commondir" ]; }; then
+      return 1
+    fi
+    [ "$cursor" != / ] || break
+    cursor=${cursor%/*}
+    cursor=${cursor:-/}
+  done
+}
+
+validate_location() {
+  path=$1
+  mode=$3
+  suffix=
+  repo_marker=false
+  case /$path/ in *[/\\].[gG][iI][tT][/\\]*) return 1 ;; esac
+  if [ "$mode" = host ]; then
+    case /$path/ in *[/\\]..[/\\]*) return 1 ;; esac
+  fi
+  case $path in
+    [A-Za-z]:/*|[A-Za-z]:\\*|\\\\*)
+      [ -n "$system_cygpath" ] || return 1
+      path=$("$system_cygpath" -u "$path") || return 1 ;;
+    /*) ;;
+    [A-Za-z]:*) return 1 ;;
+    *) [ "${2:-}" = relative ] || return 1
+       path=$PWD/$path ;;
+  esac
+  case /$path/ in */.[gG][iI][tT]/*) return 1 ;; esac
+  if [ "$mode" = host ]; then normalize_host_path; fi
+  missing=false
+  while [ ! -e "$path" ]; do
+    [ ! -L "$path" ] || return 1
+    missing=true
+    case $path in */..|*/.) return 1 ;; esac
+    suffix=/${path##*/}$suffix
+    path=${path%/*}
+    path=${path:-/}
+  done
+  spelling=$path
+  path=$("$realpath_tool" -e -- "$path") || return 1
+  if [ "$mode" = host ]; then
+    if [ -n "$system_cygpath" ]; then
+      spelling=$("$system_cygpath" -alw "$spelling") || return 1
+      expanded=$("$system_cygpath" -alw "$path") || return 1
+    else
+      expanded=$path
+    fi
+    [ "$spelling" = "$expanded" ] || return 1
+    "$missing" || [ -f "$path" ] || return 1
+  fi
+  if "$missing"; then [ -d "$path" ] || return 1; fi
+  if [ -d "$path" ]; then external_dir=$path; else external_dir=${path%/*}; fi
+  external_dir=${external_dir:-/}
+  scan_git_ancestors "$external_dir" "$mode" "${path%/}$suffix" || return 1
+  # Reuse Git discovery only after resolving the leaf and checking its ancestors.
+  status=0
+  if [ "$mode" = host ]; then
+    "$repo_marker" && return 0
+    answer=$(location_git rev-parse --is-inside-work-tree) || status=$?
+  else
+    [ "$external_dir" != "${verified_dir:-}" ] || return 0
+    answer=$(location_git rev-parse --git-dir) || status=$?
+  fi
+  [ "$status" -eq 128 ] || return 1
+  case $answer in 'fatal: not a git repository (or any'*) verified_dir=$external_dir ;; *) return 1 ;; esac
+}
+
+has_workflow_history() {
+  for name in workflow.sqlite workflow.sqlite-journal workflow.sqlite-wal workflow.sqlite-shm \
+              nudge-state.json nudge-state-v2.json; do
+    [ ! -f "$1/workflow/$name" ] || return 0
+  done
+  return 1
+}
+
+setup_destinations() (
+  root=${POLSTOOLS_STATE_DIR:-}
+  store=
+  harness=
+  scope=
+  operation=apply
+  statusline=false
+  while [ "$#" -gt 0 ]; do
+    arg=$1
+    shift
+    case $arg in
+      check|teardown|reconcile|apply) operation=$arg ;;
+      --setup-root|--store|--legacy-target|--harness|--scope|--installation-key|--terminal)
+        [ "$#" -gt 0 ] || return 1
+        arg=$arg=$1
+        shift ;;
+    esac
+    case $arg in
+      --statusline) statusline=true ;;
+      --harness=*) harness=${arg#*=} ;;
+      --scope=*) scope=${arg#*=} ;;
+      --setup-root=*) root=${arg#*=}
+                      [ -n "$root" ] || return 1 ;;
+      --store=*) store=${arg#*=}
+                 [ -n "$store" ] && external_location "$store" relative || return 1 ;;
+      --legacy-target=*) target=${arg#*=}
+                         case $target in
+                           claude=*|codex=*|ccstatusline=*) host_config_location "${target#*=}" || return 1 ;;
+                           *) return 1 ;;
+                         esac ;;
+    esac
+  done
+  if [ -n "$system_cygpath" ]; then
+    base=${LOCALAPPDATA:-$("$system_cygpath" -u -F 28)} || return 1
+    case $base in
+      [A-Za-z]:/*|[A-Za-z]:\\*|\\\\*) base=$("$system_cygpath" -u "$base") || return 1 ;;
+    esac
+  else
+    base=${XDG_STATE_HOME:-${HOME:?}/.local/state}
+  fi
+  registry=$base/polstools
+  for location in "$registry" "$registry/known-setup-roots.json" "$registry/known-setup-roots.lock" "$registry/legacy-imports.json"; do
+    external_location "$location" || return 1
+  done
+  root=${root:-$registry/setup}
+  for location in "$root" "$root/setup.lock" "$root/ownership.json" "$root/dispatch.json"; do
+    external_location "$location" || return 1
+  done
+  profile=${HOME:-}
+  if [ -n "$system_cygpath" ]; then
+    profile=$("$system_cygpath" -u "${USERPROFILE:-$("$system_cygpath" -F 40)}") || return 1
+  fi
+  [ -n "$profile" ] || return 1
+  if [ "$operation" != teardown ]; then
+    state_home=${LOCALAPPDATA:-${XDG_STATE_HOME:-$profile/.local/state}}
+    legacy=${STATUSLINE_STATE_DIR:-$state_home/polstools/statusline}
+    external_location "$legacy" relative && external_location "$legacy/rollback-v1.json" relative || return 1
+  fi
+  if [ "$operation" = apply ]; then harness=${harness:-claude}; fi
+  case $harness in ''|claude|codex|antigravity) ;; *) return 1 ;; esac
+  scoped=
+  if [ -n "$scope" ]; then
+    # p-update supplies a JSON array. Consume complete string tokens so a
+    # path or version containing a harness name cannot select a profile.
+    system_utility awk || return 1
+    scoped=$(printf '%s\n' "$scope" | "$utility" '
+      { input = input " " $0 }
+      END {
+        while (match(input, /"([^"\\]|\\.)*"/)) {
+          token = substr(input, RSTART, RLENGTH)
+          input = substr(input, RSTART + RLENGTH)
+          if (token == "\"harness\"" && sub(/^[[:space:]]*:[[:space:]]*/, "", input)) {
+            if (!match(input, /^"(claude|codex|antigravity)"/)) exit 1
+            print substr(input, 2, RLENGTH - 2)
+          }
+        }
+      }') || return 1
+  fi
+  for selected in $harness $scoped; do
+    case $selected in
+      claude) config=${CLAUDE_CONFIG_DIR:-$profile/.claude}; host_files=settings.json ;;
+      codex) config=${CODEX_HOME:-$profile/.codex}; host_files='hooks.json config.toml' ;;
+      antigravity) config=$profile/.gemini/config; host_files=hooks.json ;;
+    esac
+    for file in $host_files; do
+      host_config_location "$config/$file" || return 1
+    done
+    if [ "$selected" = claude ] && [ "$operation" = apply ] && "$statusline" &&
+       [ -f "$config/settings.json" ]; then
+      system_utility grep || return 1
+      if "$utility" -q ccstatusline "$config/settings.json"; then
+        system_utility awk || return 1
+        widget=$(LC_ALL=C "$utility" -v windows="$system_cygpath" '
+          # Read JSON string tokens whole so braces and keys inside strings
+          # cannot select a command from a different settings object.
+          function hex4(raw,    i,v,d) {
+            for (i=1; i<=4; i++) {
+              d=index("0123456789abcdef",tolower(substr(raw,i,1)))-1
+              if (d<0) exit 1
+              v=v*16+d
+            }
+            return v
+          }
+          function utf8(v) {
+            if (v<32) exit 1
+            if (v<128) return sprintf("%c",v)
+            if (v<2048) return sprintf("%c%c",192+int(v/64),128+v%64)
+            if (v<65536) return sprintf("%c%c%c",224+int(v/4096),128+int(v/64)%64,128+v%64)
+            return sprintf("%c%c%c%c",240+int(v/262144),128+int(v/4096)%64,128+int(v/64)%64,128+v%64)
+          }
+          function decode(raw,    i,c,out,v,low) {
+            for (i=2; i<length(raw); i++) {
+              c=substr(raw,i,1)
+              if (c=="\\") {
+                c=substr(raw,++i,1)
+                if (c=="u") {
+                  v=hex4(substr(raw,i+1,4)); i+=4
+                  if (v>=55296 && v<=56319) {
+                    if (substr(raw,i+1,2)!="\\u") exit 1
+                    low=hex4(substr(raw,i+3,4)); i+=6
+                    if (low<56320 || low>57343) exit 1
+                    v=65536+(v-55296)*1024+low-56320
+                  } else if (v>=56320 && v<=57343) exit 1
+                  out=out utf8(v); continue
+                }
+                if (c=="t") { out=out "\t"; continue }
+                if (c!="\\" && c!="\"" && c!="/") exit 1
+              }
+              out=out c
+            }
+            return out
+          }
+          function config(cmd,    i,c,q,word,started,n,args,j,nextchar) {
+            for (i=1; i<=length(cmd); i++) {
+              c=substr(cmd,i,1)
+              if (!q && c ~ /[[:space:]]/) {
+                if (started) args[++n]=word
+                word=""; started=0; continue
+              }
+              started=1
+              if (c==q) { q=""; continue }
+              if (!q && (c=="\"" || c==sprintf("%c",39))) { q=c; continue }
+              if (!windows && c=="\\" && q!=sprintf("%c",39)) {
+                nextchar=substr(cmd,i+1,1)
+                if (!q || nextchar=="\\" || nextchar=="\"") {
+                  if (++i>length(cmd)) exit 1
+                  c=nextchar
+                }
+              }
+              word=word c
+            }
+            if (q) exit 1
+            if (started) args[++n]=word
+            for (j=1; j<=n; j++) {
+              if (args[j]=="--config") {
+                if (!length(args[j+1])) exit 1
+                return args[j+1]
+              }
+              if (args[j] ~ /^--config=/) return "equals:" substr(args[j],10)
+            }
+            return "DEFAULT"
+          }
+          { input=input $0 "\n" }
+          END {
+            while (match(input, /"([^"\\]|\\.)*"|[][{}]/)) {
+              tok=substr(input,RSTART,RLENGTH)
+              input=substr(input,RSTART+RLENGTH)
+              if (tok=="{" || tok=="[") { depth++; continue }
+              if (tok=="}" || tok=="]") { if (--depth<2) active=0; continue }
+              if (depth==1 && tok=="\"statusLine\"" && input ~ /^[[:space:]]*:[[:space:]]*\{/) active=1
+              if (active && depth==2 && tok=="\"command\"" && sub(/^[[:space:]]*:[[:space:]]*/, "", input)) {
+                if (!match(input,/^"([^"\\]|\\.)*"/)) exit 1
+                cmd=decode(substr(input,1,RLENGTH))
+                input=substr(input,RLENGTH+1)
+              }
+            }
+            if (cmd ~ /ccstatusline/) print config(cmd)
+          }
+        ' "$config/settings.json") || return 1
+        # The renderer currently uses its default for the equals spelling.
+        case $widget in
+          equals:*) host_config_location "${widget#equals:}" || return 1; widget=DEFAULT ;;
+        esac
+        if [ "$widget" = DEFAULT ]; then
+          config_home=$profile/.config
+          if [ -z "$system_cygpath" ]; then config_home=${XDG_CONFIG_HOME:-$config_home}; fi
+          widget=${STATUSLINE_CCSTATUSLINE_CONFIG:-$config_home/ccstatusline/settings.json}
+          host_config_location "${STATUSLINE_CCSTATUSLINE_CONFIG:-$profile/.config/ccstatusline/settings.json}" || return 1
+        fi
+        [ -z "$widget" ] || host_config_location "$widget" || return 1
+      fi
+    fi
+  done
+  if [ "$operation" = apply ] && [ -z "$store" ]; then
+    if [ -n "${RETRO_HOME:-}" ]; then
+      base=$RETRO_HOME
+    else
+      base=$profile/.local/share/retro
+      if has_workflow_history "$profile/.retro"; then
+        if has_workflow_history "$base"; then return 1; fi
+        base=$profile/.retro
+      fi
+    fi
+    external_location "$base" relative && external_location "$base/workflow" relative || return 1
+  fi
+)
+
+setup_python() {
+  candidate=$1
+  trusted_root=$2
+  shift 2
+  [ -z "$trusted_root" ] || [ -d "$trusted_root" ] || return 0
+  case $candidate in
+    [A-Za-z]:/*|[A-Za-z]:\\*) [ -n "$system_cygpath" ] || return 0
+                 candidate=$("$system_cygpath" -u "$candidate") || return 0 ;;
+    /*) ;;
+    *) return 0 ;;
+  esac
+  [ -f "$candidate" ] && [ -x "$candidate" ] || return 0
+  candidate=$("$realpath_tool" -e -- "$candidate") || return 0
+  if [ -n "$trusted_root" ]; then
+    # Follow interpreter links only within the selected installation.
+    case /$trusted_root/ in */../*) return 0 ;; esac
+    if [ -n "$system_cygpath" ]; then
+      native_candidate=$("$system_cygpath" -alw "$candidate") || return 0
+      candidate=$("$system_cygpath" -u "$native_candidate") || return 0
+      native_root=$("$system_cygpath" -alw "$trusted_root") || return 0
+      trusted_root=$("$system_cygpath" -u "$native_root") || return 0
+    fi
+    case $candidate in "$trusted_root"/*) ;; *) return 0 ;; esac
+  else
+    dir=${candidate%/*}
+    while :; do
+      [ ! "${dir:-/}" -ef . ] || return 0
+      [ -n "$dir" ] || break
+      dir=${dir%/*}
+    done
+  fi
+  external_location "$candidate" || return 0
+  if [ "$("$candidate" -I -S -B -c 'import sys; print(int(sys.version_info >= (3,12)))' 2>/dev/null)" = 1 ]; then
+    exec "$candidate" -I -S -B "$@"
+  fi
+}
+
+setup_installations() {
+  override=$1
+  shift
+  if [ -n "$system_cygpath" ]; then
+    local_apps=$("$system_cygpath" -u -F 28)
+    programs=$("$system_cygpath" -u -F 38)
+    for data in "${APPDATA:-}" "${LOCALAPPDATA:-}"; do
+      [ -n "$data" ] || continue
+      data=$("$system_cygpath" -u "$data") || continue
+      for prefix in "$data"/uv/python/*; do
+        setup_python "${override:-$prefix/python.exe}" "$prefix" "$@"
+      done
+    done
+    local_data=$("$system_cygpath" -u "${LOCALAPPDATA:-$local_apps}")
+    for prefix in "$local_data"/Programs/Python/Python3* "$local_apps"/Programs/Python/Python3* "$programs"/Python3* \
+                  /c/hostedtoolcache/windows/Python/3.*/x64; do
+      setup_python "${override:-$prefix/python.exe}" "$prefix" "$@"
+    done
+  else
+    for prefix in "${HOME:?}"/.local/share/uv/python/* \
+                  /opt/hostedtoolcache/Python/3.*/x64 /opt/hostedtoolcache/Python/3.*/arm64 \
+                  /Library/Frameworks/Python.framework/Versions/3.* \
+                  "${HOME:?}"/.pyenv/versions/3.* /opt/homebrew /usr/local /usr; do
+      setup_python "${override:-$prefix/bin/python3}" "$prefix" "$@"
+    done
+    if [ -z "$override" ]; then
+      for prefix in /run/current-system/sw /nix/var/nix/profiles/default; do
+        setup_python "$prefix/bin/python3" '' "$@"
+      done
+    fi
+    setup_python "${override:-/bin/python3}" /bin "$@"
+  fi
+}
+
+for argument in "$@"; do
+  case $argument in
+    -B|-I|-S|-E) continue ;;
+    */p-setup|*\\p-setup|p-setup)
+      system_utility realpath || exit 2
+      realpath_tool=$utility
+      system_utility env || exit 2
+      env_tool=$utility
+      system_cygpath=
+      if [ -x /usr/bin/cygpath ]; then system_cygpath=/usr/bin/cygpath; fi
+      verified_dir=
+      if system_utility git; then
+        system_git=$utility
+      else
+        [ -n "$system_cygpath" ] && windows_git || exit 2
+      fi
+      git_binary=$("$realpath_tool" -e -- "$system_git") || exit 2
+      scan_git_ancestors "${git_binary%/*}" external || exit 2
+      setup_destinations "$@" || {
+        echo "p-setup requires external state and target paths" >&2
+        exit 2
+      }
+      if [ -n "${POLSTOOLS_PYTHON:-}" ]; then
+        setup_python "$POLSTOOLS_PYTHON" '' "$@"
+        setup_installations "$POLSTOOLS_PYTHON" "$@"
+      fi
+      setup_installations '' "$@"
+      echo "p-setup requires an absolute external Python 3.12 or newer" >&2
+      exit 2 ;;
+  esac
+  break
+done
 
 python_override=$(shell_path "${POLSTOOLS_PYTHON:-}")
 if [ -n "$python_override" ]; then

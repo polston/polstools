@@ -238,6 +238,7 @@ class OptionalAnalyticsJobTests(unittest.TestCase):
         filter_steps = [s for s in job["steps"] if s.get("id") == "filter"]
         self.assertEqual(1, len(filter_steps))
         self.assertIn("plugins/p/retro_eval/", filter_steps[0]["run"])
+        self.assertIn("plugins/p/skills/building-evals/scripts/", filter_steps[0]["run"])
         self.assertIn("plugins/p/requirements-eval", filter_steps[0]["run"])
         setup = [s for s in job["steps"] if s.get("uses", "").startswith("actions/setup-python@")]
         self.assertEqual(["3.14"], [s["with"]["python-version"] for s in setup])

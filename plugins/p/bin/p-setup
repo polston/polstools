@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Preview and manage explicitly selected polstools host settings."""
+
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from setup_cli import main
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (AttributeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print("p-setup:", error, file=sys.stderr)
+        raise SystemExit(2)

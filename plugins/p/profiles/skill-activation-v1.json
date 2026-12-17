@@ -14,7 +14,8 @@
     "work": {
       "capabilities": [
         "control-plane",
-        "core"
+        "core",
+        "local-session-history"
       ]
     }
   },
@@ -50,6 +51,12 @@
       "source": "skill",
       "requires": [
         "local-session-history"
+      ]
+    },
+    "building-evals": {
+      "source": "skill",
+      "requires": [
+        "core"
       ]
     },
     "checking-branch-base-before-a-pr": {
@@ -164,6 +171,15 @@
       "source": "skill",
       "requires": [
         "core"
+      ]
+    },
+    "tuning-global-guidance": {
+      "source": "skill",
+      "requires": [
+        "core"
+      ],
+      "conditional_capabilities": [
+        "local-session-history"
       ]
     },
     "update": {

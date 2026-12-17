@@ -60,6 +60,7 @@ def normalize_plugins(payload):
 
 
 class ClaudeAdapter(HarnessAdapter):
+    setup_harness = "claude"
     name = "claude"
     label = "Claude Code"
     doctor_label = "Claude"

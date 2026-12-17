@@ -21,7 +21,8 @@ MANIFEST_PATH = PLUGIN_ROOT / "profiles" / "skill-activation-v1.json"
 def load_activation():
     spec = importlib.util.spec_from_file_location("skill_activation_test", LIB_PATH)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with mock.patch.object(sys, "path", [str(LIB_PATH.parent), *sys.path]):
+        spec.loader.exec_module(module)
     return module
 
 
@@ -53,7 +54,7 @@ class ActivationPolicyTests(unittest.TestCase):
             )
         )
 
-    def test_work_disables_private_workflows_and_limits_mixed_components(self):
+    def test_work_disables_repository_publication_and_allows_local_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = self.env(Path(tmp))
             env["P_SKILL_PROFILE"] = "work"
@@ -63,30 +64,28 @@ class ActivationPolicyTests(unittest.TestCase):
             for component in self.manifest["components"]
             if self.activation.component_state(resolved, component) == "disabled"
         }
-        self.assertEqual(
-            disabled,
-            {
-                "auditing-a-repo-for-private-data",
-                "auditing-workflow-rules-against-behavior",
-                "counting-stopped-promises",
-                "deciding-the-prompt-cache-ttl",
-                "finding-friction-in-recent-sessions",
-                "reviewing-evaluation-taxonomies",
-            },
-        )
+        self.assertEqual(disabled, {"auditing-a-repo-for-private-data"})
         self.assertEqual(
             {
                 component
                 for component in self.manifest["components"]
                 if self.activation.component_state(resolved, component) == "limited"
             },
-            {
-                "auditing-agent-contracts",
-                "investigating-and-improving",
-                "reviewing-improvement-effects",
-                "scouting-tools-for-open-frictions",
-            },
+            set(),
         )
+        for component in (
+            "auditing-workflow-rules-against-behavior",
+            "counting-stopped-promises",
+            "deciding-the-prompt-cache-ttl",
+            "finding-friction-in-recent-sessions",
+            "reviewing-evaluation-taxonomies",
+            "auditing-agent-contracts",
+            "investigating-and-improving",
+            "reviewing-improvement-effects",
+            "scouting-tools-for-open-frictions",
+            "tuning-global-guidance",
+        ):
+            self.assertEqual(self.activation.component_state(resolved, component), "enabled")
 
     def test_precedence_is_environment_then_session_then_global_then_default(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -164,19 +163,25 @@ class ActivationPolicyTests(unittest.TestCase):
                 self.activation.set_override(self.manifest, "home", False, "session", env=env)
 
     def test_component_override_enables_its_conditional_capability(self):
+        restricted_manifest = json.loads(json.dumps(self.manifest))
+        restricted_manifest["profiles"]["work"]["capabilities"] = ["control-plane", "core"]
         with tempfile.TemporaryDirectory() as tmp:
             env = self.env(Path(tmp))
-            self.activation.set_profile(self.manifest, "work", "session", env=env)
-            resolved = self.activation.resolve(self.manifest, env=env)
+            self.activation.set_profile(restricted_manifest, "work", "session", env=env)
+            resolved = self.activation.resolve(restricted_manifest, env=env)
+            self.assertEqual(
+                self.activation.component_state(resolved, "auditing-agent-contracts"),
+                "limited",
+            )
             self.assertFalse(
                 self.activation.capability_enabled(
                     resolved, "local-session-history", "auditing-agent-contracts"
                 )
             )
             self.activation.set_override(
-                self.manifest, "auditing-agent-contracts", True, "session", env=env
+                restricted_manifest, "auditing-agent-contracts", True, "session", env=env
             )
-            resolved = self.activation.resolve(self.manifest, env=env)
+            resolved = self.activation.resolve(restricted_manifest, env=env)
             self.assertTrue(
                 self.activation.capability_enabled(
                     resolved, "local-session-history", "auditing-agent-contracts"
@@ -276,18 +281,16 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertIn('name = "unrelated"', updated)
         self.assertIn('status_line = ["model"]', updated)
         self.assertEqual(updated.count(self.activation.NATIVE_BEGIN), 1)
-        self.assertEqual(updated.count("[[skills.config]]"), 7)
-        for component in (
-            "auditing-a-repo-for-private-data",
-            "reviewing-evaluation-taxonomies",
-        ):
-            self.assertIn(component, updated)
+        self.assertEqual(updated.count("[[skills.config]]"), 2)
+        self.assertIn("auditing-a-repo-for-private-data", updated)
+        self.assertNotIn("reviewing-evaluation-taxonomies", updated)
 
     def test_adapter_replaces_stale_owned_paths_and_home_removes_only_owned_region(self):
         stale = (
             'theme = "ansi"\n\n'
             + self.activation.NATIVE_BEGIN
-            + '\n[[skills.config]]\npath = "/stale/SKILL.md"\nenabled = false\n'
+            + '\n# component: auditing-a-repo-for-private-data\n[[skills.config]]\n'
+            + 'path = "/stale/skills/auditing-a-repo-for-private-data/SKILL.md"\nenabled = false\n'
             + self.activation.NATIVE_END
             + "\n"
         )
@@ -295,6 +298,27 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertNotIn("/stale/", work)
         home = self.activation.update_native_text(work, PLUGIN_ROOT, self.resolution("home"))
         self.assertEqual(home, 'theme = "ansi"\n\n')
+
+    def test_adapter_preserves_native_tables_and_refuses_an_unclaimed_skill(self):
+        update = self.activation.update_native_text
+        work = update("", PLUGIN_ROOT, self.resolution("work"))
+        native = '[plugins."p@polstools"]\nenabled = true\n'
+        end = self.activation.NATIVE_END
+        self.assertEqual(native, update(work.replace(end, native + end), PLUGIN_ROOT, self.resolution("home")))
+        extra = '[[skills.config]]\npath = "/elsewhere/SKILL.md"\nenabled = false\n'
+        with self.assertRaises(self.activation.PolicyError):
+            update(work.replace(end, extra + end), PLUGIN_ROOT, self.resolution("home"))
+
+    def test_adapter_refuses_inline_comments_on_owned_settings(self):
+        update = self.activation.update_native_text
+        work = self.resolution("work")
+        lines = update("", PLUGIN_ROOT, work).splitlines(keepends=True)
+        for prefix in ("[[skills.config]]", "path =", "enabled = false"):
+            index = next(i for i, line in enumerate(lines) if line.startswith(prefix))
+            edited = list(lines)
+            edited[index] = lines[index].rstrip() + "  # keep my note\n"
+            with self.subTest(prefix=prefix), self.assertRaises(self.activation.PolicyError):
+                update("".join(edited), PLUGIN_ROOT, work)
 
     def test_adapter_refuses_malformed_owned_markers(self):
         with self.assertRaises(self.activation.PolicyError):
@@ -313,6 +337,11 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertTrue(updated.startswith(original))
         self.assertEqual(updated.count(self.activation.NATIVE_BEGIN), 2)
         self.assertEqual(updated.count(self.activation.NATIVE_END), 2)
+
+    def test_marker_lines_in_a_multiline_string_do_not_become_an_owned_region(self):
+        text = 'sample = """\n' + self.activation.NATIVE_BEGIN + "\n" + self.activation.NATIVE_END + '\n"""\n'
+        with self.assertRaises(self.activation.PolicyError):
+            self.activation.update_native_text(text, PLUGIN_ROOT, self.resolution("work"))
 
     def test_adapter_preserves_crlf_newlines(self):
         original = '[tui]\r\nstatus_line = ["model"]\r\n'
@@ -385,6 +414,7 @@ class ActivationCliTests(unittest.TestCase):
                 "P_SKILL_STATE_DIR": str(root / "sessions"),
                 "P_CODEX_CONFIG_FILE": str(root / "config.toml"),
                 "P_SKILL_SKIP_STATUS_SYNC": "1",
+                "LOCALAPPDATA": str(root / "local"), "XDG_STATE_HOME": str(root / "state"),
                 "CODEX_THREAD_ID": session,
             }
         )
@@ -441,12 +471,22 @@ class ActivationCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = self.env(root)
-            config = root / "config.toml"
+            repo = root / "profile"
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            rules = repo / ".gitignore"
+            rules.write_text("/config.toml\n")
+            config = repo / "config.toml"
+            env["P_CODEX_CONFIG_FILE"] = str(config)
             original = '[tui]\nstatus_line = ["model"]\n'
             config.write_text(original, encoding="utf-8")
             selected = self.run_ctl(["use", "work", "--global"], env)
             self.assertEqual(selected.returncode, 0, selected.stderr)
             self.assertEqual(config.read_text("utf-8"), original)
+            refused = self.run_ctl(["sync-native"], env)
+            self.assertEqual(2, refused.returncode, refused.stderr)
+            self.assertEqual(original, config.read_text("utf-8"))
+            self.assertEqual([], list(repo.glob(".*.tmp")))
+            rules.write_text("/config.toml\n.*.tmp\n")
             synced = self.run_ctl(["sync-native"], env)
             self.assertEqual(synced.returncode, 0, synced.stderr)
             self.assertIn("p-skill-activation begin", config.read_text("utf-8"))
@@ -498,7 +538,8 @@ class ControllerExitContractTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.plugin = self.root / "plugin"
-        for relative in ("bin/skill-profile-ctl", "lib/skill_activation.py",
+        for relative in ("bin/skill-profile-ctl", "lib/skill_activation.py", "lib/workflow_badge.py",
+                         "lib/external_state.py", "lib/setup_state.py",
                          "profiles/skill-activation-v1.json"):
             target = self.plugin / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -592,6 +633,7 @@ class ActivationInstrumentationTests(unittest.TestCase):
         for component in (
             "auditing-agent-contracts",
             "scouting-tools-for-open-frictions",
+            "tuning-global-guidance",
         ):
             text = (PLUGIN_ROOT / "skills" / component / "SKILL.md").read_text("utf-8")
             self.assertIn(

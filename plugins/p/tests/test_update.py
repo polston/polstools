@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import importlib.machinery
 import importlib.util
 import io
@@ -35,6 +36,30 @@ def load_update():
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
+
+
+class SnapshotRetentionTests(unittest.TestCase):
+    def test_locked_snapshot_keeps_original_expiry(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = [Path(tmp) / name for name in ("cache", "backup")]
+            for root in roots:
+                (root / VERSION).mkdir(parents=True)
+            ledger = Path(tmp) / "ledger"
+            ledger.write_text(json.dumps({VERSION: 1}))
+            remove = shutil.rmtree
+
+            def locked(path, **kwargs):
+                if Path(path).resolve() == (roots[0] / VERSION).resolve():
+                    raise PermissionError("locked")
+                remove(path, **kwargs)
+
+            with patch.object(shutil, "rmtree", side_effect=locked):
+                with self.assertRaisesRegex(OSError, "could not remove expired snapshots"):
+                    common.prune_superseded(roots, [], ledger, now=common.SNAPSHOT_RETENTION_SECONDS + 1)
+            self.assertTrue((roots[0] / VERSION).exists())
+            self.assertFalse((roots[1] / VERSION).exists())
+            self.assertEqual({VERSION: 1}, json.loads(ledger.read_text()))
 
 
 class FixtureSource:
@@ -173,7 +198,9 @@ class CoreTestCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
+        self.enterContext(patched_env(home_vars(self.tmp)))
         self.update = load_update()
+        self.update.setup_root = lambda: (self.tmp / "setup").resolve()
         self.source = FixtureSource(self.tmp)
         self.update.SOURCE = self.source
         self.runs = []
@@ -403,6 +430,55 @@ class UpdateFlowTests(CoreTestCase):
         self.assertEqual([], good.installs)
         self.assertEqual([], good.contexts)
 
+    def test_update_without_hard_links(self):
+        from unittest.mock import patch
+        self.source.lock = real_source.lock
+        path = self.source.state / real_source.LOCK_NAME
+        open_file = os.open
+
+        def checked_open(name, flags, *args, **kwargs):
+            if Path(name) == path and flags & os.O_CREAT:
+                self.fail("fallback exposed an empty sentinel before writing its marker")
+            return open_file(name, flags, *args, **kwargs)
+
+        publish = real_source._publish_lock
+
+        def interrupted_publish(*args):
+            with patch.object(os, "open", side_effect=checked_open):
+                publish(*args)
+            raise SystemExit
+
+        windows_error = OSError(errno.EINVAL, "unsupported")
+        windows_error.winerror = 50
+        for error in (OSError(errno.EOPNOTSUPP, "operation not supported"), windows_error):
+            with self.subTest(error=error), patch.object(os, "link", side_effect=error):
+                with self.source.lock(self.source.state):
+                    self.assertEqual(b"polstools source update lock v2\n", path.read_bytes())
+                # Leave the state an interrupted publisher would leave after
+                # the exclusive rename, then recover through the update command.
+                with self.assertRaises(SystemExit):
+                    with patch.object(real_source, "_publish_lock", side_effect=interrupted_publish):
+                        with self.source.lock(self.source.state):
+                            self.fail("entered interrupted publication")
+                self.assertEqual(b"polstools source update lock v2\n", path.read_bytes())
+                adapter = self.adapter("a", "Alpha")
+                adapter.listings = [[adapter.make_copy("1.0.0")], "after"]
+                code, _, err = self.main()
+                self.assertEqual(0, code, err)
+                self.adapters.clear()
+                self.assertFalse(path.exists())
+                self.assertEqual([], list(path.parent.glob(".update-intent-*")))
+
+        def competing_writer(name, destination):
+            Path(destination).touch(exist_ok=False)
+            raise OSError(errno.EOPNOTSUPP, "operation not supported")
+
+        with patch.object(os, "link", side_effect=competing_writer):
+            with self.assertRaises(real_source.LockHeld), self.source.lock(self.source.state):
+                self.fail("entered a contended lock")
+        self.assertEqual(b"", path.read_bytes())
+        self.assertEqual([], list(path.parent.glob(".update-intent-*")))
+
     def test_the_lock_covers_the_whole_run(self):
         good = self.adapter("a", "Alpha")
         good.listings = [[good.make_copy("1.0.0")], "after"]
@@ -418,6 +494,52 @@ class FinishAndDoctorTests(CoreTestCase):
         adapter = self.adapter("a", "Alpha", **kwargs)
         adapter.listings = [[adapter.make_copy("1.0.0")], "after"]
         return adapter
+
+    def test_scoped_child_failure_reports_setup_directory_and_diagnostics(self):
+        self.passing()
+        (Path(self.source.plugin_dir) / "bin/p-setup").touch()
+        ordinary = self.update.RUN
+        def fail_setup(argv, **kwargs):
+            if "reconcile" in argv:
+                return subprocess.CompletedProcess(argv, 1, "unresolved target", "owned entry changed")
+            return ordinary(argv, **kwargs)
+        self.update.RUN = fail_setup
+        code, out, _ = self.main()
+        self.assertEqual(1, code)
+        self.assertIn(str(self.update.setup_root()), out)
+        self.assertIn("owned entry changed", out)
+        self.assertIn("unresolved target", out)
+
+    def test_scoped_child_timeout_leaves_all_snapshots_and_runs_doctor(self):
+        self.passing()
+        (Path(self.source.plugin_dir) / "bin/p-setup").write_text("# fixture\n", encoding="utf-8")
+        ordinary = self.update.RUN
+        seen = []
+        def timeout(argv, **kwargs):
+            if "reconcile" in argv:
+                self.assertIn("lock", self.source.events)
+                self.assertNotIn("unlock", self.source.events)
+                self.assertGreater(kwargs["timeout"], 0)
+                seen.append(json.loads(argv[-1]))
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return ordinary(argv, **kwargs)
+        self.update.RUN = timeout
+        code, out, _ = self.main()
+        self.assertEqual((1, [[]]), (code, seen))
+        self.assertNotIn("prune", self.source.events)
+        self.assertEqual(self.doctor_calls, [self.source.obtained])
+        self.assertIn("scoped setup reconciliation", out)
+
+    def test_unreadable_setup_record_prevents_pruning(self):
+        self.passing()
+        root = self.update.setup_root()
+        root.mkdir()
+        journal = root / "ownership.json"
+        journal.write_bytes(b"unfinished")
+        code, _, _ = self.main()
+        self.assertEqual(1, code)
+        self.assertNotIn("prune", self.source.events)
+        self.assertEqual(b"unfinished", journal.read_bytes())
 
     def test_doctor_runs_from_the_obtained_copy_after_prune(self):
         self.passing()
@@ -491,9 +613,8 @@ class FinishAndDoctorTests(CoreTestCase):
         good = self.passing_beta()
         code, out, _ = self.main()
         self.assertEqual(1, code)
-        self.assertIn("prune", self.source.events)
-        for root in (before.root, left.root, str(self.source.obtained.repo_root)):
-            self.assertIn(root, self.source.pruned_keep)
+        self.assertNotIn("prune", self.source.events)
+        self.assertIsNone(self.source.pruned_keep)
 
     def passing_beta(self):
         good = self.adapter("b", "Beta")
@@ -845,6 +966,7 @@ class IntegrationTests(unittest.TestCase):
         self.codex_home = self.machine.home / ".codex"
         self.state = self.tmp / "state"
         env = self.machine.env("P_UPDATE_")
+        env.update(LOCALAPPDATA=str(self.tmp / "local"), XDG_STATE_HOME=str(self.tmp / "setup-state"))
         env["P_UPDATE_STATE_DIR"] = str(self.state)
         patch = patched_env(env)
         patch.__enter__()
@@ -939,6 +1061,53 @@ class IntegrationTests(unittest.TestCase):
         cache = self.codex_home / "plugins" / "cache" / "polstools" / "p"
         self.assertTrue((cache / "1.0.0").is_dir())
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows short names and junctions")
+    def test_update_with_short_profile_path(self):
+        import ctypes
+        import venv
+        from unittest.mock import patch
+        from external_state import UnsafePath, fixed_external
+        from setup_bundle import pin_python
+        from setup_inventory import codex_inventory_reader
+
+        profile = self.tmp.resolve() / "long profile directory"
+        profile.mkdir()
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(profile), buffer, len(buffer))
+        self.assertTrue(0 < size < len(buffer))
+        short = Path(buffer.value)
+        if short.name == profile.name:
+            self.skipTest("volume has no short alias for the test directory")
+
+        self.assertEqual(profile / "new/state", fixed_external(short / "new/state"))
+        runtime = short / "roaming/uv/python/test-runtime"
+        venv.EnvBuilder(symlinks=False).create(runtime)
+        python = runtime / "Scripts/python.exe"
+        reader = short / "local/Programs/tools/codex.exe"
+        reader.parent.mkdir(parents=True)
+        reader.write_bytes(b"MZ")
+        with patch.dict(os.environ, home_vars(short), POLSTOOLS_PYTHON=str(python),
+                        P_UPDATE_CODEX=str(reader)), contextlib.chdir(short):
+            with patch.object(sys, "executable", ""):
+                self.assertEqual(python.resolve(), pin_python())
+            self.assertEqual(str(reader.resolve()), codex_inventory_reader())
+
+        with patch.dict(os.environ, LOCALAPPDATA=str(short / "local"),
+                        P_UPDATE_STATE_DIR=str(short / "update")):
+            code, out, err = self.main()
+            self.assertEqual(0, code, out + err)
+            self.assertTrue((profile / "update/marketplace").is_dir())
+
+        for destination in (profile / "local", self.repo):
+            junction = short / "link"
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", junction, destination],
+                           check=True, capture_output=True)
+            try:
+                with self.assertRaises(UnsafePath):
+                    fixed_external(junction / "missing")
+            finally:
+                junction.rmdir()
+
     def test_the_updater_hands_every_adapter_the_obtained_copy_as_the_source(self):
         seen = []
         for adapter in self.update.DISCOVER():
@@ -956,7 +1125,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(self.commit, source.commit)
             self.assertEqual(VERSION, source.version)
             self.assertTrue((Path(source.plugin_dir) / "plugin.json").is_file())
-            self.assertEqual(str(self.state / "marketplace"), str(source.marketplace_root))
+            self.assertEqual((self.state / "marketplace").resolve(), Path(source.marketplace_root))
 
 
 class JoinedProcessTests(unittest.TestCase):
@@ -1004,7 +1173,7 @@ class JoinedProcessTests(unittest.TestCase):
         env = dict(os.environ)
         home = tmp / "home"
         home.mkdir(exist_ok=True)
-        env.update(home_vars(str(home)))
+        env.update(home_vars(str(home)), LOCALAPPDATA=str(home / "local"), XDG_STATE_HOME=str(home / "state"))
         env["P_UPDATE_STATE_DIR"] = str(tmp / "state")
         env["CODEX_HOME"] = str(home / ".codex")
         env["P_CODEX_CONFIG_FILE"] = str(home / ".codex" / "config.toml")
@@ -1042,6 +1211,32 @@ class JoinedProcessTests(unittest.TestCase):
         self.assertNotIn(str(tmp), output)
         self.assertNotIn(str(tmp).replace("\\", "/"), output)
         self.assertFalse((tmp / "state").exists())
+
+    def test_git_local_setup_root_fails_before_update(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(force_rmtree, tmp)
+        repo = tmp / "checkout"
+        repo.mkdir()
+        build_fixture_repo(repo)
+        bins = tmp / "bins"
+        bins.mkdir()
+        state = tmp / "fake" / "state.json"
+        seed_machine(state.parent, state, tmp / "home" / ".codex")
+        env = self._env(tmp, {n: self._fake_cli(bins, n, state)
+                              for n in ("claude", "codex", "agy")})
+        env["POLSTOOLS_STATE_DIR"] = str(repo / "setup")
+
+        def installed_files():
+            return {p: p.read_bytes() for root in (state.parent, tmp / "home")
+                    for p in root.rglob("*") if p.is_file()}
+
+        before = installed_files()
+        result = self._launch(env, "--source", str(repo))
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("invalid setup directory or registry", result.stderr)
+        self.assertEqual(before, installed_files())
+        for key in ("P_UPDATE_STATE_DIR", "LOCALAPPDATA", "XDG_STATE_HOME"):
+            self.assertFalse(Path(env[key]).exists(), key)
 
     def test_a_real_update_through_the_launcher(self):
         tmp = Path(tempfile.mkdtemp())

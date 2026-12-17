@@ -288,7 +288,10 @@ def run_automatic(root, *, roots=None, limits=None, captured_at=None,
         with store.transaction():
             store.db.execute('INSERT OR REPLACE INTO metadata VALUES(?,?)',
                 ('run_gaps:' + run_id, canonical(gaps)))
-        return _write_report(store, runner, run_id, plan)
+        report = _write_report(store, runner, run_id, plan)
+        from .self_audit import write_nudge_cache
+        write_nudge_cache(store, now=plan['captured_at'])
+        return report
     finally:
         store.close()
 

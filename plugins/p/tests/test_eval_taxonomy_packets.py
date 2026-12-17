@@ -310,7 +310,7 @@ class TaxonomyPacketTests(unittest.TestCase):
                 record("a" * 24, 2, SpanKind.TOOL, signature="same", tool="Read")])
             result = write_taxonomy_review_packets(traces, root / "first")
             prior = json.loads(Path(result["packets"][0]["manifest"]).read_text())
-            self.assertEqual(7, prior["candidate_taxonomy_version"])
+            self.assertEqual(8, prior["candidate_taxonomy_version"])
             for index, version in enumerate((None, 5, True)):
                 changed = dict(prior)
                 if version is None:

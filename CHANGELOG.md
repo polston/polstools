@@ -4,6 +4,226 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.43.2] (2026-12-17)
+
+### Documentation
+
+- **skills**: add user-facing guides and pipeline flowcharts (#85)
+
+## [1.43.1] (2026-12-16)
+
+### Bug Fixes
+
+- **codex**: discover Windows standalone releases through junctions (#80)
+
+### Documentation
+
+- **workflow**: add cold-reader check for public PRs, issues, and docs (#88)
+
+## [1.43.0] (2026-12-10)
+
+### Features
+
+- **workflow**: support non-squash merges and Fixes SHA eval mining (#87)
+
+## [1.42.1] (2026-12-10)
+
+### Bug Fixes
+
+- **adequacy-review**: clarify clean headings, overflow, and loop docs
+
+## [1.42.0] (2026-12-08)
+
+### Features
+
+- **building-evals**: add opt-in guardrail non-inferiority margin
+
+## [1.41.1] (2026-12-06)
+
+### Bug Fixes
+
+- **setup**: limit teardown checks to owned settings
+- **setup**: protect host settings across nested worktrees
+- **setup**: allow ignored host settings in config repositories
+
+## [1.41.0] (2026-12-06)
+
+### Features
+
+- **building-evals**: harden SZZ history mining and test verification
+- **building-evals**: add adaptive CS, FDR, diagnostics & calibration
+- **building-evals**: harden ICC, cluster inference, and release gates
+
+### Bug Fixes
+
+- **building-evals**: enforce release_gate across all sequential splits
+- **building-evals**: harden diff parsing, clean FP, and seq checks
+- **building-evals**: harden score-ab gates, mine-history, and report
+- **adequacy-review**: harden pathspecs, voting, and distillation
+
+## [1.40.0] (2026-12-06)
+
+### Features
+
+- **setup**: recover opted-in settings after native uninstall
+
+### Bug Fixes
+
+- **setup**: resolve symlinked Python aliases when pinning on Windows
+- **setup**: find trusted Git installations across Windows shells
+- **setup**: accept Windows short paths during setup and updates
+- **update**: publish fallback locks atomically
+- **setup**: reject unsafe hook paths and unknown teardown keys
+- **setup**: check widget destinations without Perl
+- **setup**: check widget paths before probing Python
+- **statusline**: preserve unrelated JSON formatting during edits
+- **setup**: reject unsafe state files before probing Python
+- **statusline**: preserve concurrent host settings edits
+- **setup**: keep reconciliation within the selected profile
+- **retro-eval**: protect ledger permissions and badge counts
+- **setup**: restore original Codex assignment comments on teardown
+- **setup**: report a conflict when an owned widget changes targets
+- **statusline**: preserve widget settings during interpreter refresh
+- **setup**: check workflow and rollback paths before Python
+- **setup**: preserve sibling hooks after ownership journal loss
+- **skill-activation**: hide the badge when friction review is disabled
+- **statusline**: recognize trusted per-user Git installations
+- **update**: allow updates on stores without hard links
+- **retro**: resolve ledger and workflow history independently
+- **setup**: honor profile selections in teardown and status bundles
+- **setup**: restore executable permissions on recovery launchers
+- **statusline**: keep Claude output when the temp path is relative
+- **statusline**: preserve original settings across repairs and upgrades
+- **setup**: preserve ownership across updates and teardown
+- **setup**: finish teardown when a settings file was removed
+- **setup**: refuse Git-local Codex readers before hook execution
+- **update**: validate setup destinations before installing
+- **statusline**: preserve dotted and inline Codex settings
+- **setup**: bound hook startup and speed up launcher checks
+- **setup**: recheck profile boundaries and verify snapshot removal
+- **statusline**: require original paths for legacy rollback
+- **statusline**: preserve Codex array comments and quoted keys
+- **setup**: check registered roots and honor legacy target paths
+- **update**: validate setup paths before creating the registry lock
+- **statusline**: refuse rollback against a different profile
+- **setup**: recognize trusted Codex readers when launched from home
+- **setup**: verify dormant hooks and guard standalone teardown
+- **codex**: constrain reader discovery and protect inline comments
+- **retro-eval**: keep extraction and label state outside Git
+- **setup**: validate paths before locking and publish hooks on demand
+- **setup**: finish teardown after a hook or profile is removed
+- **setup**: preserve sibling commands during hook teardown
+- **statusline**: preserve Codex array and section comments
+- **setup**: validate registry and interpreter paths before launch
+- **setup**: keep one owner for each harness profile
+- **setup**: resolve native Linux Codex binaries behind package-manager wrappers
+- **setup**: guard post-edit settings size limit and rebuild corrupt dispatch.json
+- **setup**: track custom setup roots across p-update and POSIX-quote statusline paths
+- **setup**: allow home-dir trusted Python and guard relocated hook launchers
+- **setup**: preserve Codex inline TOML comments and honor POLSTOOLS_STATE_DIR in profile-sync
+- **setup**: add uv Python discovery and preflight host files and interactive workflow root
+- **setup**: align pin_python trust checks and bypass Windows PowerShell script policy
+- **setup**: fix interactive setup root forwarding and revalidate hook workflow store
+- **setup**: allow verified interrupted bundles to transition to newer releases
+- **setup**: trust-gate setup Python discovery and preflight harness roots
+- **setup**: check dispatch mirror in diagnostics and honor POLSTOOLS_STATE_DIR
+- **retro**: validate nudge mirror size before write and recover oversized mirrors
+- **setup**: fix Codex TOML boundaries, v1 rollback import, and v2 ccstatusline sync
+- **setup**: preserve JSON bytes, split dispatch state, reject unknown teardown keys
+- **setup**: preflight state roots and Windows binary discovery
+
+### Other Changes
+
+- **validate**: raise windows-smoke timeout to 45 minutes
+
+## [1.39.2] (2026-12-05)
+
+### Bug Fixes
+
+- **sparring-skills**: allow Codex runs without close_agent (#74)
+
+## [1.39.1] (2026-12-04)
+
+### Bug Fixes
+
+- **sparring-skills**: guard inline judge packet size on Antigravity (#73)
+
+## [1.39.0] (2026-12-03)
+
+### Features
+
+- **skill-activation**: enable local-session-history in work profile (#70)
+
+## [1.38.0] (2026-12-03)
+
+### Features
+
+- **tuning-global-guidance**: add calibrated global guidance redesign skill (#69)
+
+## [1.37.0] (2026-12-03)
+
+### Features
+
+- **building-evals**: add per-case cost sign-flip and outlier guardrails (#66)
+
+## [1.36.2] (2026-12-03)
+
+### Documentation
+
+- restructure README, WORKFLOW, EVALUATION, and INVESTIGATION docs (#68)
+
+## [1.36.1] (2026-12-03)
+
+### Documentation
+
+- replace docs/plans with ADRs and upgrade changelog/PR format (#65)
+
+## [1.36.0]
+
+- feat(building-evals): add Newcombe/Tango non-inferiority, efficiency_supported verdict, and anytime e-values (#67)
+- docs: require documenting experiment findings on tracking issues (#64)
+- docs: codify benchmark proof gate and auto p-update policy (#61)
+
+## [1.35.0]
+
+- feat(building-evals): add precision-win scoring, observable split, language/FP charts, and table filters (#60)
+
+## [1.34.0]
+
+- feat(adequacy-review): add operational lens, strict blocking bar, and Stage-2 adversarial verification (#59)
+
+## [1.33.0]
+
+- feat(building-evals): add interactive HTML report, case-level sign-flip, and ICC power (#58)
+
+## [1.32.1]
+
+- fix(skills): harden building-evals scorer/miner and uncap blocking adequacy findings (#53)
+
+## [1.32.0]
+
+- feat(skills): add building-evals skill with statistical power and git-history miner (#52)
+
+## [1.31.0]
+
+- feat(adequacy-review): add paired reviewer lenses and TUI-native labeled cards (#51)
+
+## [1.30.0]
+
+- feat(retro_eval): add detector self-audit, due-followup nudge, and Antigravity unwrap (#50)
+
+## [1.29.1]
+
+- fix(retro-eval): harden replay paths, fix proportionality pack, and cut scanner false positives (#49)
+
+## [1.29.0]
+
+- feat(adequacy-review): improve distilled report readability and cap noise (#48)
+
+## [1.28.0]
+
+- feat(sparring-skills): enforce scope routing, eval-gated PRs, and structural skill tests (#47)
+
 ## [1.27.3]
 
 - fix(doctor): enforce LF text endings and scope error handling (#41)

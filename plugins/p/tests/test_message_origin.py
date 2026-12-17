@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -204,12 +205,10 @@ class OriginReaders(unittest.TestCase):
         self.write([rollout_meta(STAMP), rollout_assistant(LONG, STAMP), rollout_user(HOOK, STAMP)])
         old = retro.measure_codex(self.path, self.root)
         old.update(schema=8, user_prompts=1, correction_candidates=1)
-        with mock.patch.object(retro, 'ensure_work_dir'), \
+        with mock.patch.dict(os.environ, {'RETRO_HOME': str(self.root)}), \
              mock.patch.object(retro, 'transcript_roots', return_value=[('codex', self.root)]), \
              mock.patch.object(retro, 'load_rows', return_value=[old]), \
              mock.patch.object(retro, 'load_state') as state, \
-             mock.patch.object(retro, 'METRICS_FILE', self.root / 'metrics.jsonl'), \
-             mock.patch.object(retro, 'STATE_FILE', self.root / 'state.json'), \
              contextlib.redirect_stdout(io.StringIO()) as output:
             retro.cmd_extract(mock.Mock(rebuild=False))
         state.assert_not_called()

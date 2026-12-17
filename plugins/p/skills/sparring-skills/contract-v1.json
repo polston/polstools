@@ -144,19 +144,42 @@
     "max_skill_bytes": 8192,
     "enforce_cap_per_markdown_file": true,
     "require_tightened_clause_on_growth": true,
-    "require_diff_verified_regression_on_growth": true,
+    "require_scope": true,
+    "reject_repo_local_scope": true,
     "forbidden_added_line_patterns": [
       "(?:/Users/|/home/|C:\\\\Users\\\\)",
       "\\b(?:20\\d{2}-\\d{2}-\\d{2}T\\d{2}:\\d{2}|incident\\s+on\\s+20\\d{2}-\\d{2}-\\d{2})\\b",
       "\\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\b"
     ]
   },
+  "local_guidance": {
+    "backend": "file",
+    "supported_backends": ["file", "memory_service"],
+    "default_path": ".agents/local-lessons.md",
+    "dedup_marker_prefix": "local-lesson-key:",
+    "max_bytes": 32768
+  },
+  "eval_gate": {
+    "min_checkpoints": 3,
+    "min_trials_per_checkpoint": 2,
+    "min_judges_per_checkpoint": 2,
+    "require_prompt_or_skill_only": true,
+    "require_bundle_sha_binding": true,
+    "max_deterministic_regressions": 0,
+    "max_criterion_regression_delta": 0.0,
+    "min_improved_checkpoints": 1,
+    "allow_compression_tie": true
+  },
   "feedback_handoff": {
-    "dispositions": ["none", "ready_edit", "needs_experiment"],
+    "dispositions": ["none", "local_guidance", "needs_experiment", "ready_edit"],
+    "scopes": ["ephemeral", "repo_local", "upstream_general"],
     "include_participating_skills": true,
     "allow_self_skill_feedback": true,
+    "require_scope_for_actionable": true,
     "require_passed_edit_gate_for_pr": true,
-    "require_artifact_diff_and_regression_for_pr": true,
+    "require_eval_receipt_for_prose_pr": true,
+    "require_artifact_diff_for_pr": true,
+    "require_plain_english_recommendation": true,
     "require_missing_evidence_for_issue": true,
     "require_publishable_evidence": true,
     "separate_from_application_goal_approval": true,

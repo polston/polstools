@@ -103,10 +103,10 @@ def usable_roots(roots):
 def other_harness_corpora():
     """Codex and Antigravity session directories present on this machine.
 
-    Their formats are not read here (docs/plans/2026-09-07-workflow-
-    improvement-goals.md, Goal 1: honest coverage does not require a new
-    adapter). Naming the ones that exist keeps a Claude-only run from reading
-    as the machine's whole history. Resolved as the sibling resolves them.
+    Their formats are not read here (honest coverage does not require a new
+    adapter; see docs/adr/0005-cross-harness-measurement-invariants.md).
+    Naming the ones that exist keeps a Claude-only run from reading as the
+    machine's whole history. Resolved as the sibling resolves them.
     """
     codex = (os.environ.get("CODEX_HOME") or "").strip()
     agy = (os.environ.get("RETRO_ANTIGRAVITY_HOME") or "").strip()
@@ -743,9 +743,9 @@ def _session_in_window(records, since, until):
 
 
 # --- Progress and the mtime prefilter --------------------------------------
-# Duplicated from the sibling rather than imported, for the reason recorded
-# in docs/plans/2026-08-19-stopped-promises.md ("Not importing the sibling
-# script"). Keep the two in step.
+# Duplicated from the sibling rather than imported to keep this script
+# self-contained (see docs/adr/0005-cross-harness-measurement-invariants.md).
+# Keep the two in step.
 
 # Read at call time, so a test can substitute a clock that moves faster.
 progress_clock = time.monotonic

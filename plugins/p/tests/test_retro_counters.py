@@ -95,11 +95,11 @@ class SkillRuns(unittest.TestCase):
                         "skill_runs": 48}) + "\n", encoding="utf-8")
         with mock.patch.dict(os.environ, {"RETRO_HOME": str(work)}):
             retro = load_retro()
-        with self.assertRaises(SystemExit) as stop, \
-                redirect_stdout(io.StringIO()), \
-                mock.patch("sys.stderr", io.StringIO()):
-            retro.load_rows()
+            with self.assertRaises(SystemExit) as stop, \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as error:
+                retro.load_rows()
         self.assertEqual(retro.EXIT_CANNOT_RUN, stop.exception.code)
+        self.assertIn("from an older schema", error.getvalue())
 
 
 def summary_counts(text):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+from datetime import datetime, timezone
 import errno
 import hashlib
 import json
@@ -15,15 +16,27 @@ import tempfile
 import time
 
 
+if __package__:
+    from .external_state import UnsafePath, external_path, fixed_host_config, host_config_path, open_host_stage, temp_directory
+    from .workflow_badge import HARNESS_SESSION_VARS, SESSION_ENV_VARS, legacy_badge, retro_nudge_path
+else:
+    from external_state import UnsafePath, external_path, fixed_host_config, host_config_path, open_host_stage, temp_directory
+    from workflow_badge import HARNESS_SESSION_VARS, SESSION_ENV_VARS, legacy_badge, retro_nudge_path
+
+
+def retro_nudge_badge(resolution, *, env=None, now=None):
+    skill = "finding-friction-in-recent-sessions"
+    try:
+        if skill in resolution["manifest"]["components"] and component_state(resolution, skill) == "disabled":
+            return ""
+    except (KeyError, TypeError, AttributeError):
+        return ""
+    return legacy_badge(env=env, now=now)
+
+
 SCHEMA_VERSION = 1
 STALE_SECONDS = 14 * 24 * 3600
 REFRESH_SECONDS = 24 * 3600
-HARNESS_SESSION_VARS = (
-    ("claude", ("CLAUDE_CODE_SESSION_ID",)),
-    ("codex", ("CODEX_SESSION_ID", "CODEX_THREAD_ID")),
-    ("antigravity", ("ANTIGRAVITY_CONVERSATION_ID",)),
-)
-SESSION_ENV_VARS = tuple(name for _, names in HARNESS_SESSION_VARS for name in names)
 IDENTIFIER_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 NATIVE_BEGIN = "# p-skill-activation begin"
 NATIVE_END = "# p-skill-activation end"
@@ -183,7 +196,7 @@ def _state_dir(env=None):
     if runtime:
         return Path(runtime) / "p-skill-activation"
     suffix = str(os.getuid()) if hasattr(os, "getuid") else (env.get("USERNAME") or "default")
-    return Path(tempfile.gettempdir()) / ("p-skill-activation-" + suffix)
+    return temp_directory(env) / ("p-skill-activation-" + suffix)
 
 
 def _temporary_root_candidates(env, platform, home, cwd):
@@ -277,10 +290,11 @@ def global_state_path(env=None):
 def codex_config_path(env=None):
     env = os.environ if env is None else env
     override = env.get("P_CODEX_CONFIG_FILE")
-    if override:
-        return Path(override)
-    codex_home = env.get("CODEX_HOME")
-    return (Path(codex_home) if codex_home else Path.home() / ".codex") / "config.toml"
+    root = Path(env.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        return host_config_path(override or root / "config.toml")
+    except UnsafePath as error:
+        raise PolicyError(str(error)) from error
 
 
 def _private_dir(directory, create):
@@ -288,6 +302,7 @@ def _private_dir(directory, create):
     be a real directory owned by this user. With create, make it (0700) or
     tighten a looser mode. A missing directory is fine when only reading."""
     if create:
+        external_path(directory)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         info = os.lstat(directory)
@@ -473,8 +488,16 @@ def label(resolution):
     return {"home": "p:h", "work": "p:w"}.get(resolution["profile"], "p:?")
 
 
-def _atomic_write(path, payload):
-    path = Path(path)
+def label_with_nudge(resolution, *, env=None, now=None):
+    base = label(resolution)
+    return base + retro_nudge_badge(resolution, env=env, now=now)
+
+
+_ANY_CONTENT = object()
+
+
+def _atomic_write(path, payload, expected=_ANY_CONTENT, *, validate=external_path):
+    path = validate(path)
     parent_existed = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
     if not parent_existed:
@@ -482,9 +505,10 @@ def _atomic_write(path, payload):
             os.chmod(path.parent, 0o700)
         except OSError:
             pass
-    descriptor, temporary = tempfile.mkstemp(
-        prefix="." + path.name + ".", suffix=".tmp", dir=path.parent
-    )
+    if validate is fixed_host_config:
+        descriptor, temporary = open_host_stage(path)
+    else:
+        descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
@@ -497,6 +521,10 @@ def _atomic_write(path, payload):
                 os.chmod(temporary, 0o600)
             except OSError:
                 pass
+        if expected is not _ANY_CONTENT and (path.read_bytes() if path.exists() else None) != expected:
+            raise PolicyError("Codex config changed during synchronization")
+        if validate(path) != path:
+            raise PolicyError("configuration target moved during synchronization")
         os.replace(temporary, path)
     except Exception:
         try:
@@ -596,6 +624,12 @@ def reset_scope(manifest, scope, session_id=None, env=None):
 
 
 def _native_bounds(text):
+    import tomllib
+    try:
+        tomllib.loads(text)
+    except ValueError as error:
+        raise PolicyError("Codex config has malformed TOML") from error
+
     def marker_lines(marker):
         return list(
             re.finditer(
@@ -609,6 +643,10 @@ def _native_bounds(text):
         return None
     if len(begin) != 1 or len(end) != 1 or begin[0].start() >= end[0].start():
         raise PolicyError("Codex config has malformed p-owned skill entries")
+    try:
+        tomllib.loads(text[:begin[0].start()])
+    except ValueError as error:
+        raise PolicyError("Codex skill markers fall inside another value") from error
     return begin[0].start(), end[0].end()
 
 
@@ -639,15 +677,54 @@ def _native_region(plugin_root, resolution):
     return "\n".join(lines) + "\n"
 
 
+def _native_trailing_text(marked, components):
+    """A native installer may insert its own tables before our closing comment."""
+    import tomllib
+    lines = marked.splitlines(keepends=True)[1:-1]
+    table = re.compile(r"^\s*\[")
+    start = next((i for i, line in enumerate(lines) if table.match(line)
+                  and line.partition("#")[0].strip() != "[[skills.config]]"), len(lines))
+    owned = "".join(lines[:start])
+    trailing = "".join(lines[start:])
+    try:
+        data = tomllib.loads(owned)
+    except ValueError as error:
+        raise PolicyError("malformed Codex skill entries") from error
+    # A hash is owned only in a component label or a quoted path value.
+    quoted_path = re.compile(r"""path\s*=\s*(?:'[^']*'|"(?:\\.|[^"\\])*")""")
+    for line in lines[:start]:
+        if "#" in line and not (quoted_path.fullmatch(line.strip())
+                                or re.fullmatch(r"# component: [a-z0-9-]+", line.strip())):
+            raise PolicyError("unrecognized comment in owned Codex skill entries")
+    entries = data.get("skills", {}).get("config", [])
+    if (set(data) - {"skills"} or set(data.get("skills", {})) - {"config"}
+            or not isinstance(entries, list) or any(
+                not isinstance(entry, dict) or set(entry) != {"path", "enabled"}
+                or entry["enabled"] is not False or not isinstance(entry["path"], str)
+                for entry in entries)):
+        raise PolicyError("unrecognized content in owned Codex skill entries")
+    labels = re.findall(r"(?m)^# component: ([a-z0-9-]+)\r?$", owned)
+    if len(labels) != len(entries) or len(set(labels)) != len(labels):
+        raise PolicyError("Codex skill entries lack distinct ownership labels")
+    for name, entry in zip(labels, entries):
+        parts = entry["path"].replace("\\", "/").split("/")
+        if components.get(name, {}).get("source") != "skill" or parts[-3:] != ["skills", name, "SKILL.md"]:
+            raise PolicyError("Codex skill ownership and path disagree")
+    if any(line.strip() == "[[skills.config]]" for line in lines[start:]):
+        raise PolicyError("interleaved Codex tables have uncertain ownership")
+    return trailing
+
+
 def update_native_text(text, plugin_root, resolution):
     bounds = _native_bounds(text)
-    if bounds:
-        text = text[: bounds[0]] + text[bounds[1] :]
     region = _native_region(plugin_root, resolution)
-    if not region:
-        return text
     newline = "\r\n" if "\r\n" in text else "\n"
     region = region.replace("\n", newline)
+    if bounds:
+        trailing = _native_trailing_text(text[bounds[0]:bounds[1]], resolution["manifest"]["components"])
+        return text[:bounds[0]] + region + trailing + text[bounds[1]:]
+    if not region:
+        return text
     if text and not text.endswith(("\n", "\r")):
         text += newline
     return text + region
@@ -657,7 +734,7 @@ def _read_native(env):
     """(target, text, bom). The target is the symlink-resolved file so a
     write replaces the real config, not the link. Bytes are decoded without
     newline translation so CRLF files round-trip unchanged."""
-    target = Path(os.path.realpath(codex_config_path(env)))
+    target = codex_config_path(env)
     try:
         raw = target.read_bytes() if target.exists() else b""
         bom = raw.startswith(codecs.BOM_UTF8)
@@ -680,12 +757,14 @@ def native_out_of_date(manifest, plugin_root, env=None):
 
 def sync_native(manifest, plugin_root, env=None):
     target, original, bom = _read_native(env)
+    before = (codecs.BOM_UTF8 if bom else b"") + original.encode("utf-8") if target.exists() else None
     updated = update_native_text(original, plugin_root, resolve_global(manifest, env))
     if updated != original:
         try:
             _atomic_write(
-                target, (codecs.BOM_UTF8 if bom else b"") + updated.encode("utf-8")
+                target, (codecs.BOM_UTF8 if bom else b"") + updated.encode("utf-8"), expected=before,
+                validate=fixed_host_config,
             )
-        except OSError as error:
+        except (OSError, UnsafePath) as error:
             raise PolicyError("Codex config could not be updated") from error
     return updated != original

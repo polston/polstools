@@ -3,6 +3,7 @@ import copy
 from contextlib import redirect_stdout
 import io
 import json
+import os
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -169,6 +170,53 @@ class FollowupTests(unittest.TestCase):
         spec['decision'].update(disposition='keep', benefit_status='supported', quality_status='preserved',
             evidence_refs=[evidence], rationale='Keep only within this authored comparison.')
         return spec
+
+    def test_frozen_pilot_writer_invalidates_counts_until_coherent_refresh(self):
+        import io
+        import zipfile
+        from datetime import datetime, timezone
+        from lib.workflow_badge import read_nudge
+        from retro_eval.workflow.self_audit import write_nudge_cache
+
+        # Pin the published v1 implementation so this exercises its actual CLI,
+        # including how it replaces the original mirror after closing a pilot.
+        release = "2d72b7571e1c27f3e39a461d9f202832dfa92540"
+        archived = subprocess.run(["git", "-C", str(PLUGIN.parents[1]), "archive", "--format=zip",
+                                   release, "plugins/p"], capture_output=True)
+        if archived.returncode:
+            if os.environ.get("CI"):
+                self.fail("full v1 history is required for the mixed-writer drill")
+            self.skipTest("v1 release history unavailable")
+        frozen = self.root / "frozen"
+        with zipfile.ZipFile(io.BytesIO(archived.stdout)) as archive:
+            archive.extractall(frozen)
+        registered = self.command("pilot", "register", "--spec", self.write("pilot.json", self.spec))
+        self.assertEqual(0, registered.returncode, registered.stderr)
+        pilot = json.loads(registered.stdout)
+        pending = self.command("pilot", "review", "--spec", self.write("pending.json", self.review_spec(pilot)))
+        self.assertEqual(0, pending.returncode, pending.stderr)
+        now = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        before = read_nudge(self.store.root, now=now)
+        self.assertIsNotNone(before["last_retro_at"])
+        self.assertGreater(before["pilot_count"], 0)
+        mirror = self.store.root / "nudge-state.json"
+        old_stat = mirror.stat()
+        completed = self.observed_review(pilot)
+        completed["expected_revision"] = 1
+        spec = self.write("review.json", completed)
+        result = subprocess.run([sys.executable, "-B", str(frozen / "plugins/p/bin/retro-eval-workflow"),
+                                 "--store", str(self.store.root), "pilot", "review", "--spec", str(spec)],
+                                capture_output=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("keep", json.loads(result.stdout)["disposition"])
+        os.utime(mirror, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+        stale = read_nudge(self.store.root, now=now)
+        self.assertEqual({"last_retro_at": before["last_retro_at"], "due_count": 0,
+                          "pilot_count": 0}, stale)
+        self.assertIsNotNone(write_nudge_cache(self.store))
+        refreshed = read_nudge(self.store.root, now=now)
+        self.assertEqual(before["last_retro_at"], refreshed["last_retro_at"])
+        self.assertEqual(0, refreshed["pilot_count"])
 
     def test_public_cli_registration_review_revision_status_and_portability(self):
         registered = self.command('pilot', 'register', '--spec', self.write('registration.json', self.spec))

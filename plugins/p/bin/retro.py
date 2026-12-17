@@ -45,6 +45,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -118,12 +119,10 @@ def transcript_roots():
     return tuple((h, _TRANSCRIPT_ROOT_DIRS[h]()) for h in HARNESSES)
 
 
-WORK_DIR = Path(os.environ.get("RETRO_HOME", HOME / ".retro"))
-METRICS_FILE = WORK_DIR / "metrics.jsonl"
-STATE_FILE = WORK_DIR / "state.json"
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
+
 
 sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
 import skill_activation  # noqa: E402
@@ -133,7 +132,8 @@ from retro_eval.claude_usage import ClaudeMessageUsage
 from retro_eval.text_rules import (  # noqa: E402,F401 -- re-exported
     CORRECTION_MAX_CHARS, CORRECTION_MIN_PRIOR_CHARS, _INTERRUPT,
     _predict_at, _redaction_patterns, classify_user_turn, content_text,
-    is_approval, prose_of, redact, strip_controls, text_of, machine_prompt_origin, codex_machine_prompt_origin, codex_question_reply)
+    is_approval, prose_of, redact, strip_controls, text_of, machine_prompt_origin,
+    codex_machine_prompt_origin, codex_question_reply, unwrap_antigravity_user_request)
 
 _content_text = content_text
 
@@ -208,14 +208,13 @@ SIGNAL_POPULATION = {
 # population to divide it by.
 #
 # Every one was re-earned by counting the corpus, not carried over from an
-# earlier attempt whose categories a recount disproved. The measurement and the
-# checks each category had to pass are in
-# docs/plans/2026-08-20-plan-subagent-lens-rebuild.md.
+# earlier attempt whose categories a recount disproved; see
+# docs/adr/0005-cross-harness-measurement-invariants.md.
 SUBAGENT_COUNTERS = list(SIGNAL_POPULATION)
 
-# No "abandoned session" counter, deliberately. See the metric-definitions
-# section of docs/plans/2026-08-12-retro-design.md for the measurement that
-# ruled it out.
+# No "abandoned session" counter, deliberately. See
+# docs/adr/0005-cross-harness-measurement-invariants.md for the measurement
+# that ruled it out.
 
 # --- Labelling -------------------------------------------------------------
 # The sample the thresholds above are argued from. 150 a side is enough to
@@ -1190,7 +1189,7 @@ def measure_antigravity(path, root):
               and rec.get("source") == "USER_EXPLICIT" and body.strip()):
             saw_message = True
             m["user_prompts"] += 1
-            kind = classify_user_turn(body, len(prior))
+            kind = classify_user_turn(unwrap_antigravity_user_request(body), len(prior))
             if kind == "correction":
                 m["correction_candidates"] += 1
             elif kind == "approval":
@@ -1265,28 +1264,51 @@ class Progress:
 
 # --- extract ---------------------------------------------------------------
 
-def load_state():
+def ledger_root():
+    override = os.environ.get("RETRO_HOME")
+    if override:
+        return Path(override)
+    legacy = HOME / ".retro"
+    current = HOME / ".local" / "share" / "retro"
+    files = ("metrics.jsonl", "state.json", "labels.jsonl")
+    if any((legacy / name).is_file() for name in files):
+        if any((current / name).is_file() for name in files):
+            raise ValueError("both extraction ledgers exist; select one with RETRO_HOME")
+        return legacy
+    return current
+
+
+def load_state(path):
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
 
-def ensure_work_dir(what):
-    """Create the work directory, refusing if it sits inside a repository.
+def check_extract_outputs(*paths):
+    for path in paths:
+        refuse_inside_repo(path)
+        if path.is_symlink():
+            print(f"refusing symlink for {path.name}", file=sys.stderr)
+            sys.exit(EXIT_CANNOT_RUN)
 
-    Every file this tool writes lands here and none of them belong in a
-    repository: a pack and the labelling file carry message text, and a ledger
-    row carries the working directory the session ran in. The check was applied
-    per output file and `extract` never called it -- so the ledger, the one file
-    written on every single run, was the one thing not covered.
-    """
-    refuse_inside_repo(WORK_DIR / what)
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
+
+def publish_extract_output(staged, destination):
+    if os.name != "nt":
+        try:
+            mode = destination.lstat().st_mode & 0o600
+        except FileNotFoundError:
+            mode = 0o600
+        staged.chmod(mode)
+    os.replace(staged, destination)
 
 
 def cmd_extract(args):
-    ensure_work_dir(METRICS_FILE.name)
+    work_dir = ledger_root()
+    metrics_path = work_dir / "metrics.jsonl"
+    state_path = work_dir / "state.json"
+    check_extract_outputs(metrics_path, state_path)
+    work_dir.mkdir(parents=True, exist_ok=True)
     roots = list(transcript_roots())
     live = [(harness, root) for harness, root in roots if root.is_dir()]
     if not live:
@@ -1298,7 +1320,7 @@ def cmd_extract(args):
     rebuild = args.rebuild
     rows = {}
     if not rebuild:
-        existing = load_rows(required=False, check_schema=False)
+        existing = load_rows(required=False, check_schema=False, path=metrics_path)
         stale = [r for r in existing if r.get("schema") != SCHEMA_VERSION]
         if stale:
             # Rebuilding is the only correct response. Keeping the old rows and
@@ -1310,7 +1332,7 @@ def cmd_extract(args):
         else:
             rows = {(row_harness(r), r["transcript"]): r
                     for r in existing if "transcript" in r}
-    state = {} if rebuild else load_state()
+    state = {} if rebuild else load_state(state_path)
 
     candidates = {}
     duplicates = 0
@@ -1405,10 +1427,18 @@ def cmd_extract(args):
                 not_transcripts += 1
             state[str(path)] = fingerprint
 
-    with open(METRICS_FILE, "w", encoding="utf-8") as fh:
-        for row in sorted(rows.values(), key=lambda r: (r.get("date", ""), r["transcript"])):
-            fh.write(json.dumps(row) + "\n")
-    STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+    check_extract_outputs(metrics_path, state_path)
+    with tempfile.TemporaryDirectory(dir=work_dir) as staging:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=staging, delete=False) as fh:
+            metrics = Path(fh.name)
+            for row in sorted(rows.values(), key=lambda r: (r.get("date", ""), r["transcript"])):
+                fh.write(json.dumps(row) + "\n")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=staging, delete=False) as fh:
+            state_file = Path(fh.name)
+            json.dump(state, fh)
+        for staged, destination in ((metrics, metrics_path), (state_file, state_path)):
+            check_extract_outputs(metrics_path, state_path)
+            publish_extract_output(staged, destination)
 
     print(f"files: {len(transcripts)}  measured: {measured}  "
           f"unchanged: {unchanged}  not-transcripts: {not_transcripts}  "
@@ -1439,13 +1469,13 @@ def cmd_extract(args):
     if duplicates:
         print(f"  duplicate paths skipped: {duplicates}")
     print(f"sessions in ledger: {len(rows)}")
-    print(f"ledger: {METRICS_FILE}")
+    print(f"ledger: {metrics_path}")
     return EXIT_FLAGGED if unreadable else EXIT_CLEAN
 
 
 # --- pack ------------------------------------------------------------------
 
-def load_rows(required=True, check_schema=True):
+def load_rows(required=True, check_schema=True, path=None):
     """Read the ledger. `required` is False for extract, which is allowed to
     start from an empty ledger and build one.
 
@@ -1455,14 +1485,16 @@ def load_rows(required=True, check_schema=True):
     and still exited 0, so every total was a sum across two definitions with
     nothing in the output admitting it.
     """
-    if not METRICS_FILE.exists():
+    if path is None:
+        path = ledger_root() / "metrics.jsonl"
+    if not path.exists():
         if not required:
             return []
-        print(f"no metrics ledger at {METRICS_FILE} - run `extract` first",
+        print(f"no metrics ledger at {path} - run `extract` first",
               file=sys.stderr)
         sys.exit(EXIT_CANNOT_RUN)
     out = []
-    for line in METRICS_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             out.append(json.loads(line))
         except ValueError:
@@ -1653,7 +1685,11 @@ def _moments_antigravity(row):
             prior += body
         elif (rec.get("type") == "USER_INPUT"
               and rec.get("source") == "USER_EXPLICIT" and body.strip()):
-            moment = _moment_of({"timestamp": rec.get("created_at")}, body, prior)
+            moment = _moment_of(
+                {"timestamp": rec.get("created_at")},
+                unwrap_antigravity_user_request(body),
+                prior,
+            )
             if moment:
                 out.append(moment)
             prior = ""
@@ -1827,12 +1863,12 @@ def cmd_pack(args):
             _append_session_moments(lines, evidence, limit)
             lines.append("")
 
-    out_path = WORK_DIR / f"pack-{now.isoformat()}-{args.days}d.md"
+    out_path = ledger_root() / f"pack-{now.isoformat()}-{args.days}d.md"
     # A pack quotes real conversation. It got this check late: `label` refused to
     # write inside a repository from the start while this one wrote wherever it
     # was pointed, and the module docstring claimed the constraint for both.
     refuse_inside_repo(out_path)
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
     print(out_path)
     return EXIT_FLAGGED if any(friction_score(r) for r in ranked) else EXIT_CLEAN
@@ -2162,7 +2198,7 @@ def cmd_subagents(args):
 def labels_file():
     """The labelling file, under the work directory. A function rather than a
     constant so a run with RETRO_HOME pointed elsewhere lands there."""
-    return WORK_DIR / "labels.jsonl"
+    return ledger_root() / "labels.jsonl"
 
 
 def refuse_inside_repo(path):
@@ -2170,11 +2206,12 @@ def refuse_inside_repo(path):
     categories of the privacy audit and cannot recognise what a project is
     called, so the file carries identifiers redaction will not catch. It lives
     in the work directory and never inside a repository."""
-    for parent in [path] + list(path.parents):
-        if (parent / ".git").exists():
-            print(f"refusing to write {path.name}: {parent} is a repository - "
-                  "point RETRO_HOME outside every repo", file=sys.stderr)
-            sys.exit(EXIT_CANNOT_RUN)
+    from lib.external_state import external_path, UnsafePath
+    try:
+        external_path(path)
+    except UnsafePath:
+        print("refusing to write workflow data: point RETRO_HOME outside every repo", file=sys.stderr)
+        sys.exit(EXIT_CANNOT_RUN)
 
 
 def _rank(sample_id):
@@ -2376,11 +2413,12 @@ def report_labels(samples):
 
 
 def cmd_label(args):
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
     path = labels_file()
+    refuse_inside_repo(path.parent)
     refuse_inside_repo(path)
     if args.report:
         return report_labels(read_labels(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
     projects = claude_projects_dir()
     if not projects.is_dir():
         print(f"no session directory at {projects}", file=sys.stderr)
@@ -2611,7 +2649,7 @@ def cmd_effect(args):
         return EXIT_CANNOT_RUN
 
     if args.harness == "antigravity":
-        # Recorded in docs/plans/2026-09-24-antigravity-history-ingestion.md:
+        # Recorded in docs/adr/0005-cross-harness-measurement-invariants.md:
         # the export provides no authoritative parent/main classification, so
         # there is no main-session cohort to compare on either side.
         print("cannot compare: antigravity exports do not say whether a session "

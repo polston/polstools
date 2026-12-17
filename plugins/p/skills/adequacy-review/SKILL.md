@@ -26,7 +26,10 @@ restate either in an adapter or improvise their behavior.
    requirements-only specification; zero or more `exclude:` values identify
    author-only context. Exclude author rationale, progress, prior reviews, and
    remediation history from the target itself and from repository grounding.
-   For a Git range, append matching pathspec exclusions before packet rendering.
+   For a Git range, `adequacy_review.py` idempotently appends matching
+   `:(exclude)` pathspecs when rendering prompts (force Git-range handling
+   on a range ending in a file-like suffix with trailing ` --`, or
+   disambiguate a file containing `..` with a leading `./`).
    Never rely only on keeping the sealed spec clean.
 2. Identify the active harness from session context. Read exactly one adapter:
    - Claude Code: `references/claude-code.md`
@@ -41,3 +44,8 @@ restate either in an adapter or improvise their behavior.
 The helper never executes reviewed code. Reviewers may execute a small trace
 only through an isolated sandbox exposed by the active harness; otherwise they
 must reason by reading and disclose the unchecked behavior.
+
+`adequacy-review` is a single-pass primitive, not an unbounded fix-and-recheck
+loop. Bound any caller fix -> re-review loop to 1–2 passes, and never treat a
+`Clean:` result on a repeated pass of the same ensemble as proof that all
+design flaws are exhausted—repeated identical passes hit correlated blind spots.

@@ -276,7 +276,7 @@ def main(argv=None):
         "--rubrics", type=Path,
         default=Path(__file__).resolve().parents[1] / "rubrics" / "rubrics.json")
     args = parser.parse_args(argv)
-    if _inside_repository(args.json_output.parent) or _inside_repository(args.markdown_output.parent):
+    if _inside_repository(args.json_output.resolve()) or _inside_repository(args.markdown_output.resolve()):
         raise ValueError("proposal reviews must remain outside repositories")
     resolved_evidence = None
     if args.trace_evidence is not None or args.evidence_index is not None:

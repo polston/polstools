@@ -146,7 +146,10 @@ def rank_proposals(proposals: list[Proposal],
         components = []
         for field_name, direction in policy.rank_by:
             value = getattr(item, field_name)
-            components.append(-value if direction == "desc" else value)
+            if value is None:
+                components.append((1, 0.0))
+            else:
+                components.append((0, -value if direction == "desc" else value))
         return (*components, item.proposal_id)
 
     return sorted(eligible, key=key)

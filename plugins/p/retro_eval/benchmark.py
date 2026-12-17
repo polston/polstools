@@ -286,7 +286,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     result = benchmark_storage(
         args.input, args.backend, args.work_dir, runs=args.runs, registry=registry)
-    if _inside_repository(args.output.parent.resolve()):
+    if _inside_repository(args.output.resolve()):
         raise ValueError("benchmark output must be outside a repository")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")

@@ -248,7 +248,7 @@ def main(argv=None):
     parser.add_argument("--created-commit", required=True, type=full_commit)
     parser.add_argument("--dataset-id", default="cross-harness-v1")
     args = parser.parse_args(argv)
-    if _inside_repository(args.output.parent):
+    if _inside_repository(args.output.resolve()):
         raise ValueError("evaluation reports must be written outside a repository")
     report = run_deterministic_report(
         args.work_dir, created_commit=args.created_commit,

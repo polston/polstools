@@ -25,6 +25,10 @@ try:
         policy_path = HERE.parent / "profiles" / "skill-activation-v1.json"
     policy = skill_activation.load_manifest(policy_path)
     resolved = skill_activation.resolve(policy, session_id=session_id)
-    print(skill_activation.label(resolved))
+    print(skill_activation.label_with_nudge(resolved))
 except Exception:
-    print("p:?")
+    try:
+        from workflow_badge import legacy_badge
+        print("p:?" + legacy_badge())
+    except ImportError:
+        print("p:?")

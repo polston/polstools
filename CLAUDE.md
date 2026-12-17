@@ -31,12 +31,69 @@ not findings. Nothing else in this section has an exception.
 `plugins/p/bin/repo-privacy-audit` catches the mechanical cases. It cannot
 recognise a project name, so that half is on the writer.
 
-## Commit messages never go through a double-quoted shell string
+## Commit messages and pull requests
 
-Backticks and `$(…)` inside `git commit -m "…"` execute and paste their output
-into repository metadata. Use `git commit -F -` fed by a single-quoted
-heredoc, or write no backticks at all. Read the message back afterwards —
-substitution is silent, and nobody re-reads metadata.
+Commit subjects and PR titles feed `CHANGELOG.md` directly (`.github/scripts/release_bump.py`
+walks first-parent history and reads PR titles from GitHub merge commits or
+direct commit subjects, stripping the Conventional Commits prefix and grouping
+entries by category so branch commits stay intact without leaking pre-merge
+fixes into releases). Write them for a human reader, not a diff dump:
+
+- **Subject / PR title:** `type(scope): plain-English outcome`, at most 72
+  characters, single focus, consistent kebab-case scope (`adequacy-review`,
+  `building-evals`, `retro-eval`, `writing-goals`, `docs`, `ci`, etc.). Phrase
+  it so the description reads cleanly once `type(scope): ` is stripped.
+- **Body / PR description:** concise plain prose explaining **what changed**,
+  **why**, **how**, and **how it affects users, operators, or harnesses**
+  (breaking changes, behavior changes, migration steps, or "none"). Do not dump
+  raw `* sub-commit` logs or symbol-by-symbol tours of internal helpers.
+- **Cold-reader check:** before posting public PR descriptions, issue updates,
+  or docs, run a cold-reader subagent on the draft to cut AI fluff, insider
+  jargon, and unverified commit or benchmark claims so a stranger understands
+  what changed, why, and the real impact in 30 seconds.
+- **Shell safety:** never pass commit messages through a double-quoted shell
+  string (`git commit -m "…"`), because backticks and `$(…)` execute silently
+  and paste their output into repository metadata. Use `git commit -F -` fed by
+  a single-quoted heredoc, or write no backticks at all, and read the message
+  back afterwards.
+- **Merges and eval-ready bug fixes:** prefer regular merge commits (`--no-ff`
+  locally and standard merge commits on GitHub PRs) over squash or rebase
+  merges so individual commit SHAs and bug-introduction history stay intact.
+  Commit small logical checkpoints before review or testing; when catching a
+  real bug in an already-committed slice, commit the fix on top rather than
+  amending or squashing it away. Reserve `fix(scope): ...` strictly for real
+  behavioral bug fixes, include a regression test when practical, and add a
+  `Fixes: <intro-sha>` footer trailer (7–40 hex commit SHA, not `#issue`)
+  pointing to the introducing commit so `eval_bench.py mine-history` can resolve
+  it directly. Do not rebase commits already referenced by a `Fixes: <sha>`
+  trailer without updating the trailer.
+
+## No behavioral merge without benchmark proof
+
+Passing unit tests, CI, `p-validate`, or a single-task (`n = 1`) sparring round
+is necessary but **never sufficient** to merge a new skill or a behavioral
+change to an existing skill, prompt, lens, or review/planning/goal workflow.
+
+Before opening or merging a PR that changes agent behavior:
+
+- Prove the change on a blinded, leak-free multi-case benchmark (real historical
+  failure pairs + audited clean negatives + a sealed, untouched `heldout` split)
+  with adequate replicates and statistical scoring (`building-evals`).
+- Require a passing held-out verdict (`supported`, `precision_supported`, or
+  `efficiency_supported`) showing measurable lift, false-positive reduction, or
+  non-inferior cost reduction without regressing guardrails (`false_positives`,
+  `clean_specificity`, `harmful_fixes`).
+- Purely deterministic plumbing, packaging, bug fixes in scripts, or
+  documentation edits still require unit tests and `p-validate`, and do not
+  need an LLM A/B benchmark unless they alter skill prompts or judgment policy.
+- Document experiment findings on the tracking issue or PR — including negative,
+  inconclusive, or blocked runs — covering concrete findings, reproduction
+  steps, confidence level, suggested next action, and invariants verified or
+  worth falsifying. Keep all private data and external project details strictly
+  out of issues, PRs, and git.
+- After merging a `polstools` PR that changes `plugins/p`, automatically run
+  `p-update` once `.github/workflows/release-bump.yml` finishes so all installed
+  harnesses pick up the new version without asking.
 
 ## Framework investigation time bound
 
@@ -89,7 +146,9 @@ The default supplies a time bound, not additional task scope or permissions.
   the policy.
 - `plugins/p/tests/` — stdlib `unittest`, no runner or dependency. Run with
   `sh plugins/p/bin/python-launcher -B -m unittest discover -s plugins/p/tests -t plugins/p/tests`.
-- `docs/plans/` — design documents, filename dated.
+- `docs/adr/` — numbered architecture decision records for enduring design
+  boundaries (see `docs/adr/README.md`). One-off task checklists belong in PR
+  descriptions or local notes, not tracked here.
 - Changes under `plugins/p` are versioned automatically on merge to `main` by
   `.github/workflows/release-bump.yml`, which reads Conventional Commits PR
   titles, updates all four version manifests in lockstep, and prepends a

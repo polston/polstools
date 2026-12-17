@@ -1,6 +1,6 @@
 ---
 name: work
-description: Use only when the operator asks to select the p work skill profile, which keeps repository-publication audits and local session-history workflows out of the session (Claude Code, Codex, Antigravity).
+description: Use only when the operator asks to select the p work skill profile, which keeps repository-publication audits out of the session while allowing local session-history workflows (Claude Code, Codex, Antigravity).
 ---
 
 # Use the work skill profile

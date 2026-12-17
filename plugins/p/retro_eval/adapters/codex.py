@@ -120,10 +120,18 @@ class CodexAdapter(AdapterBase):
                     duration_ms = 0
                 elif event.get("type") == "task_complete":
                     status = "complete"
-                    duration_ms = int(event.get("duration_ms") or 0)
+                    raw_dur = event.get("duration_ms")
+                    try:
+                        duration_ms = int(raw_dur) if raw_dur is not None and type(raw_dur) is not bool else 0
+                    except (TypeError, ValueError):
+                        duration_ms = 0
                 elif event.get("type") == "turn_aborted":
                     status = "aborted"
-                    duration_ms = int(event.get("duration_ms") or 0)
+                    raw_dur = event.get("duration_ms")
+                    try:
+                        duration_ms = int(raw_dur) if raw_dur is not None and type(raw_dur) is not bool else 0
+                    except (TypeError, ValueError):
+                        duration_ms = 0
                 elif event.get("type") == "sub_agent_activity":
                     records.append(self._span(trace_id, sequence, SpanKind.AGENT,
                                               record, source_version, "agent"))
@@ -246,7 +254,9 @@ class CodexAdapter(AdapterBase):
         meta = next((record.get("payload") for _, record in rows
                      if record.get("type") == "session_meta"
                      and isinstance(record.get("payload"), dict)), {})
-        if meta.get("thread_source") != "user":
+        session_id = str(meta.get("session_id") or meta.get("id") or "")
+        if (meta.get("thread_source") != "user"
+                or session_id.lower() in self.excluded_session_ids):
             return {}
         trace_id = self.trace_id(path, root)
         evidence = {}

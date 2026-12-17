@@ -240,6 +240,32 @@ def redact(text):
 
 
 _INTERRUPT = re.compile(r"\[request interrupted", re.I)
+# Bare slash-command or Codex $skill invocations (e.g. "/p:update", "$p:sparring-skills")
+# are command triggers rather than user corrections.
+_COMMAND_INVOCATION = re.compile(r"^\s*[/\$][A-Za-z0-9_.:-]+\s*$")
+
+
+def unwrap_antigravity_user_request_info(text):
+    """Recognize the exported Antigravity envelope, not arbitrary XML-looking user prose."""
+    text = str(text)
+    prefix = "<USER_REQUEST>"
+    closing = "</USER_REQUEST>"
+    stripped = text.lstrip()
+    if not stripped.startswith(prefix):
+        return {"text": text, "method": "unchanged_plain_text", "changed": False}
+    if stripped.count(prefix) != 1 or stripped.count(closing) != 1:
+        return {"text": text, "method": "ambiguous_or_incomplete_wrapper", "changed": False}
+    body, tail = stripped[len(prefix):].split(closing, 1)
+    if tail.strip() and not tail.lstrip().startswith("<ADDITIONAL_METADATA>"):
+        return {"text": text, "method": "unrecognized_wrapper_tail", "changed": False}
+    return {"text": body.strip(), "method": "known_export_envelope_v1", "changed": True}
+
+
+def unwrap_antigravity_user_request(text):
+    """Extract the human message from an Antigravity <USER_REQUEST> wrapper."""
+    if not isinstance(text, str):
+        return ""
+    return unwrap_antigravity_user_request_info(text)["text"]
 
 
 def is_approval(reply):
@@ -294,6 +320,8 @@ def classify_user_turn(body, prior_assistant_chars,
     if _INTERRUPT.search(body):
         return "interrupt"
     reply = body.strip()
+    if _COMMAND_INVOCATION.match(reply):
+        return ""
     # The thresholds are arguments so the sweep can ask this same function what
     # a different pair would have produced. They were a second copy of this rule
     # for a while, and it drifted: the copy still answered "question" where this
@@ -321,7 +349,7 @@ def classify_user_turn(body, prior_assistant_chars,
     # class the length rule was blindest to. A question mark does not exclude it
     # here -- "do all the tests still pass?" is a challenge, and treating every
     # question as merely a question is what cost the most recall.
-    if (prior_assistant_chars >= CORRECTION_MIN_PRIOR_CHARS
+    if (prior_assistant_chars >= min_prior
             and len(reply) <= CANDIDATE_MAX_CHARS
             and _CORRECTIVE.search(reply)
             and not is_approval(reply)):

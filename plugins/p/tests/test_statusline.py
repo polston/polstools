@@ -1,6 +1,7 @@
 import importlib.machinery
 import importlib.util
 import contextlib
+import errno
 import io
 import json
 import os
@@ -34,6 +35,97 @@ class StatuslineUnitTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.ctl = load_ctl()
+
+    def test_disk_full_after_first_replace_uses_prestaged_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            (repo / ".gitignore").write_text("/*\n")
+            targets = [repo / name for name in ("settings.json", "config.toml")]
+            for target in targets:
+                target.write_bytes(b"original")
+            replace, stage = os.replace, self.ctl._stage_write
+            destinations = []
+            full = False
+            def publish(source, destination):
+                nonlocal full
+                destinations.append(destination)
+                if len(destinations) == 2:
+                    full = True
+                    raise OSError(errno.ENOSPC, "full")
+                replace(source, destination)
+            def allocate(*args):
+                if full:
+                    raise OSError(errno.ENOSPC, "full")
+                return stage(*args)
+            with mock.patch.object(os, "replace", side_effect=publish), mock.patch.object(
+                self.ctl, "_stage_write", side_effect=allocate
+            ), self.assertRaises(OSError) as failure:
+                self.ctl.atomic_write_many([(target, b"updated", True) for target in targets])
+            self.assertEqual(errno.ENOSPC, failure.exception.errno)
+            self.assertEqual([*targets, targets[0]], destinations)
+            self.assertEqual([b"original", b"original"], [target.read_bytes() for target in targets])
+            self.assertEqual([], list(repo.glob(".*.tmp")))
+
+    def test_apply_preserves_host_edit_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {**home_vars(Path(tmp)), "STATUSLINE_STATE_DIR": tmp}, clear=True
+        ):
+            target = self.ctl.paths()
+            settings = target["claude"]
+            settings.parent.mkdir(parents=True, exist_ok=True)
+            settings.write_bytes(b"{}")
+            concurrent = b'{"theme":"dark"}'
+            write_many = self.ctl.atomic_write_many
+
+            def host_save(changes):
+                settings.write_bytes(concurrent)
+                return write_many(changes)
+
+            with mock.patch.object(self.ctl, "atomic_write_many", side_effect=host_save):
+                with self.assertRaisesRegex(OSError, "configuration changed"):
+                    self.ctl.apply_config()
+            self.assertEqual(settings.read_bytes(), concurrent)
+            self.assertFalse(target["rollback"].exists())
+            self.assertFalse(target["renderer"].exists())
+            self.assertFalse(target["codex"].exists())
+
+    @unittest.skipUnless(os.name == "nt", "requires Git for Windows")
+    def test_powershell_profile_with_only_per_user_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {**os.environ, **home_vars(root), "LOCALAPPDATA": tmp,
+                   "POLSTOOLS_PYTHON": sys.executable, "P_STATUSLINE_NO_REFRESH": "1",
+                   "P_SKILL_CONFIG_FILE": str(root / "profile.json"),
+                   "P_SKILL_STATE_DIR": str(root / "sessions"), "COLUMNS": "200"}
+            git_core = subprocess.check_output(["git", "--exec-path"], text=True).strip()
+            git_bin = Path(git_core).parents[1] / "bin"
+            candidate = root / "Programs/Git/cmd/git.exe"
+            candidate.parent.mkdir(parents=True)
+            shutil.copyfile(git_bin / "git.exe", candidate)
+            env["PATH"] = str(git_bin) + os.pathsep + env["PATH"]
+            # Substitute only the OS folder/registry sources in the fixture.
+            renderer = PLUGIN_ROOT / "renderer" / "claude-statusline.ps1"
+            script = renderer.read_text("utf-8").replace(
+                "[Environment]::GetFolderPath($folder)",
+                "if ($folder -eq 'LocalApplicationData') { $env:LOCALAPPDATA }",
+            ).replace("foreach ($view in 'Registry64', 'Registry32')", "foreach ($view in @())")
+            install = root / "renderer"
+            install.mkdir()
+            (install / renderer.name).write_text(script, encoding="utf-8-sig")
+            shutil.copy(renderer.with_name("skill-profile-label.py"), install)
+            shutil.copytree(PLUGIN_ROOT / "lib", root / "lib")
+            shutil.copy(PLUGIN_ROOT / "profiles/skill-activation-v1.json", install)
+            def render():
+                return subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                     str(install / renderer.name)], input="{}", text=True, encoding="utf-8",
+                    capture_output=True, cwd=root, env=env, check=True,
+                ).stdout
+
+            self.assertIn("p:h", render())
+            candidate.unlink()
+            self.assertIn("p:?", render())
 
     def test_claude_provider_recognizes_earlier_p_renderer_commands_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -101,6 +193,8 @@ class StatuslineCliTests(unittest.TestCase):
 
     def make_env(self, root):
         env = dict(os.environ)
+        env.pop("RETRO_HOME", None)
+        env.pop("P_STATUSLINE_NUDGE", None)
         env.update(
             {
                 "STATUSLINE_CLAUDE_SETTINGS": str(root / "claude-settings.json"),
@@ -110,19 +204,64 @@ class StatuslineCliTests(unittest.TestCase):
                 "STATUSLINE_CCSTATUSLINE_CONFIG": str(root / "ccstatusline.json"),
                 "USERPROFILE": str(root / "profile-marker"),
                 **home_vars(str(root / "profile-marker")),
+                "LOCALAPPDATA": str(root / "local"), "XDG_STATE_HOME": str(root / "state"),
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
         )
         return env
 
-    def run_ctl(self, command, env):
+    def run_ctl(self, command, env, *options):
         return subprocess.run(
-            [sys.executable, str(CTL_PATH), command],
+            [sys.executable, str(CTL_PATH), command, *options],
             text=True,
             encoding="utf-8",
             capture_output=True,
             env=env,
         )
+
+    def test_json_settings_round_trip_exact_bytes(self):
+        hooks = b'"hooks":{"SessionStart": [ ]}'
+        for prefix, newline in ((b"", b""), (b"\xef\xbb\xbf", b"\r\n")):
+            for widget in (False, True):
+                with self.subTest(prefix=prefix, widget=widget), tempfile.TemporaryDirectory() as tmp:
+                    env = self.make_env(Path(tmp))
+                    claude = Path(env["STATUSLINE_CLAUDE_SETTINGS"])
+                    target = claude
+                    member = hooks
+                    if widget:
+                        claude.write_bytes(b'{"statusLine":{"command":"ccstatusline","type":"command"}}')
+                        target = Path(env["STATUSLINE_CCSTATUSLINE_CONFIG"])
+                        member = b'"lines":[[{"type":"text","id":"keep"}]],"theme": "plain"'
+                    original = prefix + b"{" + newline + member + newline + b"}" + newline
+                    target.write_bytes(original)
+                    for command in ("apply", "restore"):
+                        result = self.run_ctl(command, env)
+                        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                        if command == "apply":
+                            self.assertNotEqual(target.read_bytes(), original)
+                    self.assertEqual(target.read_bytes(), original)
+
+    def test_apply_and_restore_refuse_a_different_profile(self):
+        for variable in ("STATUSLINE_CODEX_CONFIG", "STATUSLINE_CLAUDE_SETTINGS"):
+            with self.subTest(variable=variable), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                env = self.make_env(root)
+                original = Path(env[variable])
+                if variable == "STATUSLINE_CODEX_CONFIG":
+                    original.write_text('[tui]\nstatus_line = ["model"]\n', encoding="utf-8")
+                applied = self.run_ctl("apply", env)
+                self.assertEqual(applied.returncode, 0, applied.stderr)
+                other = root / ("other" + original.suffix)
+                other.write_bytes(original.read_bytes())
+                env[variable] = str(other)
+                files = (other, original, Path(env["STATUSLINE_STATE_DIR"]) / self.ctl.ROLLBACK_NAME,
+                         Path(env["STATUSLINE_CODEX_CONFIG"]), Path(env["STATUSLINE_CLAUDE_SETTINGS"]))
+                before = {path: path.read_bytes() for path in files}
+                for command in ("restore", "apply"):
+                    result = self.run_ctl(command, env)
+                    self.assertIn(result.returncode, (1, 2))
+                    self.assertIn("rollback target", result.stderr)
+                    self.assertEqual({path: path.read_bytes() for path in before}, before)
 
     def test_apply_is_atomic_idempotent_and_preserves_unrelated_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -144,9 +283,7 @@ class StatuslineCliTests(unittest.TestCase):
             Path(env["STATUSLINE_CLAUDE_SETTINGS"]).write_text(
                 json.dumps(claude_original, indent=2) + "\n", encoding="utf-8"
             )
-            Path(env["STATUSLINE_CODEX_CONFIG"]).write_text(
-                codex_original, encoding="utf-8"
-            )
+            Path(env["STATUSLINE_CODEX_CONFIG"]).write_bytes(codex_original.encode("utf-8"))
 
             first = self.run_ctl("apply", env)
             self.assertEqual(first.returncode, 0, first.stderr)
@@ -257,6 +394,40 @@ class StatuslineCliTests(unittest.TestCase):
                 Path(env["STATUSLINE_CODEX_CONFIG"]).read_bytes(), first_codex
             )
 
+    def test_sync_restores_original_value_after_repairing_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self.make_env(Path(tmp))
+            config = Path(env["STATUSLINE_CODEX_CONFIG"])
+            original = b'[tui]\nstatus_line = ["model"]\n'
+            config.write_bytes(original)
+            applied = self.run_ctl("apply", env)
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            aligned = config.read_bytes()
+            config.write_bytes(original.replace(b"model", b"branch"))
+            synced = self.run_ctl("sync", env)
+            self.assertEqual(synced.returncode, 0, synced.stderr)
+            self.assertEqual(config.read_bytes(), aligned)
+            restored = self.run_ctl("restore", env)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            self.assertEqual(config.read_bytes(), original)
+
+    def test_codex_edits_preserve_bom_and_crlf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self.make_env(Path(tmp))
+            config = Path(env["STATUSLINE_CODEX_CONFIG"])
+            original = (b'\xef\xbb\xbf# settings\r\n[tui]\r\nstatus_line = ["original"] # keep\r\n'
+                        b'other = true\r\n')
+            config.write_bytes(original)
+            aligned = json.dumps(self.ctl.CODEX_STATUS_LINE).encode("utf-8")
+            for command in ("apply", "sync"):
+                with self.subTest(command=command):
+                    result = self.run_ctl(command, env)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(config.read_bytes(), original.replace(b'["original"]', aligned))
+                    restored = self.run_ctl("restore", env)
+                    self.assertEqual(restored.returncode, 0, restored.stderr)
+                    self.assertEqual(config.read_bytes(), original)
+
     def test_apply_preserves_ccstatusline_layout_and_adds_only_owned_widget(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -320,7 +491,112 @@ class StatuslineCliTests(unittest.TestCase):
             self.assertEqual(codex_path.read_text("utf-8"), codex_original)
             self.assertEqual(json.loads(cc_path.read_text("utf-8")), cc_original)
 
-    def test_profile_sync_is_idempotent_and_changes_no_codex_or_claude_setting(self):
+    def test_check_and_sync_ignored_host_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env = self.make_env(root)
+            repo = root / "profile"
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            rules = repo / ".gitignore"
+            rules.write_text("/settings.json\n/config.toml\n")
+            env.update(STATUSLINE_CLAUDE_SETTINGS=str(repo / "settings.json"),
+                       STATUSLINE_CODEX_CONFIG=str(repo / "config.toml"))
+            refused = self.run_ctl("apply", env)
+            self.assertEqual(2, refused.returncode, refused.stderr)
+            self.assertEqual({".git", ".gitignore"}, {path.name for path in repo.iterdir()})
+            self.assertFalse(Path(env["STATUSLINE_STATE_DIR"]).exists())
+            rules.write_text("/settings.json\n/config.toml\n.*.tmp\n")
+            for command in ("apply", "check", "sync", "restore"):
+                result = self.run_ctl(command, env)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_profile_sync_upgrades_only_the_recorded_v1_interpreter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env = self.make_env(root)
+            repo = root / "profile"
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            (repo / ".gitignore").write_text("/*\n")
+            for name in ("STATUSLINE_CLAUDE_SETTINGS", "STATUSLINE_CODEX_CONFIG", "STATUSLINE_CCSTATUSLINE_CONFIG"):
+                env[name] = str(repo / Path(env[name]).name)
+            with mock.patch.dict(os.environ, env):
+                target = self.ctl.paths()
+                desired = self.ctl.desired_profile_widget(target)
+                old_python = str(root / "old install" / "python3.12")
+                target["claude"].write_text(json.dumps({"statusLine": {
+                    "type": "command", "command": "ccstatusline"}}), encoding="utf-8")
+                original = {"lines": [[dict(desired, color="cyan")]]}
+                cc = target["ccstatusline"]
+                cc.write_text(json.dumps(original), encoding="utf-8")
+                with mock.patch.object(sys, "executable", old_python):
+                    self.assertEqual(self.ctl.apply_config(), 0)
+                rollback = target["rollback"]
+                record = json.loads(rollback.read_bytes())
+                record["schema"] = 1
+                settings = json.loads(cc.read_bytes())
+                widget = settings["lines"][0][0]
+                old_command = widget["commandPath"]
+                unrelated = self.ctl.profile_command(root / "unrelated.py", old_python)
+                for command, recorded, bound in (
+                    (unrelated, unrelated, cc),
+                    (old_command, unrelated, cc),
+                    (old_command, old_command, root / "other.json"),
+                ):
+                    widget["commandPath"] = command
+                    record["applied"]["cc_widget"]["commandPath"] = recorded
+                    record["targets"]["ccstatusline"] = str(bound)
+                    rollback.write_text(json.dumps(record), encoding="utf-8")
+                    cc.write_text(json.dumps(settings), encoding="utf-8")
+                    before = cc.read_bytes(), rollback.read_bytes()
+                    result = self.run_ctl("profile-sync", env)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertEqual((cc.read_bytes(), rollback.read_bytes()), before)
+                record["targets"]["ccstatusline"] = str(cc)
+                rollback.write_text(json.dumps(record), encoding="utf-8")
+                sibling = {"id": "other", "type": "command", "commandPath": old_command}
+                settings["lines"].append([sibling])
+                for formatted in (False, True):
+                    with self.subTest(formatted=formatted):
+                        rollback.write_text(json.dumps(record), encoding="utf-8")
+                        widget["commandPath"] = old_command
+                        def host_bytes():
+                            if formatted:
+                                return json.dumps(settings, indent="\t").replace(
+                                    "\n", "\r\n").encode("utf-8-sig")
+                            return json.dumps(settings, separators=(",", ":")).encode()
+                        cc.write_bytes(host_bytes())
+                        widget["commandPath"] = desired["commandPath"]
+                        result = self.run_ctl("profile-sync", env)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(cc.read_bytes(), host_bytes())
+                updated = json.loads(rollback.read_bytes())
+                self.assertEqual(updated["previous"], record["previous"])
+                self.assertEqual(updated["applied"]["cc_widget"], desired)
+                restored = self.run_ctl("restore", env)
+                self.assertEqual(restored.returncode, 0, restored.stderr)
+                self.assertEqual(json.loads(cc.read_bytes()), {"lines": original["lines"] + [[sibling]]})
+
+    def test_profile_sync_defers_owned_v2_widget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env = self.make_env(root)
+            with mock.patch.dict(os.environ, env):
+                from setup_state import save, setup_root
+                target = self.ctl.paths()
+                widget = self.ctl.desired_profile_widget({"profile_label": root / "bundle" / "label"})
+                cc = target["ccstatusline"]
+                cc.write_text(json.dumps({"lines": [[widget]]}), encoding="utf-8")
+                target["claude"].write_text(json.dumps({"statusLine": {
+                    "type": "command", "command": "ccstatusline"}}), encoding="utf-8")
+                record = {"harness": "claude", "config_root": str(target["claude"].parent),
+                          "items": {"cc-widget": {"target": str(cc), "desired": widget}}}
+                save(setup_root(), None, {"version": 1, "installations": {"fixture": record}})
+                before = cc.read_bytes()
+                result = self.run_ctl("profile-sync", env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(cc.read_bytes(), before)
+
+    def test_profile_sync_leaves_unowned_widget_layout_byte_identical(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = self.make_env(root)
@@ -337,11 +613,11 @@ class StatuslineCliTests(unittest.TestCase):
                 "utf-8",
             )
             before = (claude_path.read_bytes(), codex_path.read_bytes())
-            first = self.run_ctl("profile-sync", env)
-            self.assertEqual(first.returncode, 0, first.stderr)
             first_cc = cc_path.read_bytes()
+            first = self.run_ctl("profile-sync", env)
+            self.assertEqual(first.returncode, 1, first.stderr)
             second = self.run_ctl("profile-sync", env)
-            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(second.returncode, 1, second.stderr)
             self.assertEqual(cc_path.read_bytes(), first_cc)
             self.assertEqual(before, (claude_path.read_bytes(), codex_path.read_bytes()))
 
@@ -409,6 +685,8 @@ class StatuslineCliTests(unittest.TestCase):
                     env=env,
                 )
 
+            opted_in = self.run_ctl("apply", env)
+            self.assertEqual(opted_in.returncode, 0, opted_in.stderr)
             work = toggle("work")
             self.assertEqual(work.returncode, 0, work.stderr)
             self.assertEqual(installed_label().stdout.strip(), "p:w")
@@ -446,13 +724,12 @@ class StatuslineCliTests(unittest.TestCase):
             self.assertFalse((root / "state").exists())
 
     def test_apply_and_restore_write_through_a_symlinked_settings_file(self):
-        if os.name == "nt":
-            self.skipTest("symbolic links need privileges on Windows")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = self.make_env(root)
             dotfiles = root / "dot"
-            dotfiles.mkdir()
+            subprocess.run(["git", "init", "-q", dotfiles], check=True)
+            (dotfiles / ".gitignore").write_text("/*\n")
             links = {}
             for key, name, body in (
                 ("STATUSLINE_CLAUDE_SETTINGS", "claude.json", '{"theme": "dark"}\n'),
@@ -461,7 +738,12 @@ class StatuslineCliTests(unittest.TestCase):
                 target = dotfiles / name
                 target.write_text(body, "utf-8")
                 link = Path(env[key])
-                link.symlink_to(target)
+                try:
+                    link.symlink_to(target)
+                except OSError as error:
+                    if getattr(error, "winerror", None) == 1314:
+                        self.skipTest("file symlink privilege unavailable")
+                    raise
                 links[key] = (link, target)
             self.assertEqual(self.run_ctl("apply", env).returncode, 0)
             claude_target = links["STATUSLINE_CLAUDE_SETTINGS"][1]
@@ -479,6 +761,11 @@ class StatuslineCliTests(unittest.TestCase):
                 self.assertTrue(link.is_symlink(), key)
             self.assertEqual(json.loads(claude_target.read_text("utf-8")), {"theme": "dark"})
             self.assertNotIn("status_line", codex_target.read_text("utf-8"))
+            (dotfiles / ".gitignore").write_text("/codex.toml\n")
+            self.assertEqual(2, self.run_ctl("apply", env).returncode)
+            subprocess.run(["git", "-C", dotfiles, "add", "claude.json"], check=True)
+            (dotfiles / ".gitignore").write_text("/*\n")
+            self.assertEqual(2, self.run_ctl("apply", env).returncode)
 
     def test_a_link_planted_at_a_rollback_or_bundle_path_is_refused(self):
         if os.name == "nt":
@@ -642,6 +929,32 @@ class StatuslineCliTests(unittest.TestCase):
         )
         return claude_path, legacy
 
+    def test_unbound_rollback_requires_original_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = self.make_env(root)
+            claude, _ = self.write_legacy_install(root, env)
+            rollback = root / "state" / self.ctl.ROLLBACK_NAME
+            record = json.loads(rollback.read_bytes())
+            record["schema"] = 1
+            rollback.write_text(json.dumps(record), encoding="utf-8")
+            original = Path(env["STATUSLINE_CODEX_CONFIG"])
+            other = root / "other.toml"
+            other.write_bytes(original.read_bytes())
+            bindings = ("--legacy-target", f"claude={claude}", "--legacy-target", f"codex={original}")
+            before = {p: p.read_bytes() for p in (claude, original, other, rollback)}
+            for command in ("restore", "apply"):
+                for options in ((), bindings):
+                    result = self.run_ctl(command, dict(env, STATUSLINE_CODEX_CONFIG=str(other)), *options)
+                    self.assertIn("rollback target", result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(before, {p: p.read_bytes() for p in before})
+            result = self.run_ctl("restore", env, *bindings)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(rollback.exists())
+            self.assertNotIn("status_line", original.read_text("utf-8"))
+            self.assertEqual(before[other], other.read_bytes())
+
     def test_earlier_p_renderer_command_is_reported_refreshed_and_upgraded(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -661,7 +974,8 @@ class StatuslineCliTests(unittest.TestCase):
             self.assertTrue((installed / "claude-statusline.ps1").is_file())
             self.assertTrue((installed / "claude-statusline.py").is_file())
 
-            synced = self.run_ctl("sync", env)
+            synced = self.run_ctl("sync", env, "--legacy-target", f"claude={claude_path}",
+                                  "--legacy-target", "codex=" + env["STATUSLINE_CODEX_CONFIG"])
             self.assertEqual(synced.returncode, 0, synced.stdout + synced.stderr)
             self.assertIn("aligned:", synced.stdout)
             now = json.loads(claude_path.read_text("utf-8"))

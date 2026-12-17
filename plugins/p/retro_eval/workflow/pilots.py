@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import re
 
-from ..text_rules import classify_user_turn
+from ..text_rules import classify_user_turn, unwrap_antigravity_user_request_info
 from .analysis import classifier_metrics, confirmation_status, paired_effect, decision
 from .errors import EvidenceError, WorkflowError
 from .evidence import resolve_evidence
@@ -32,18 +32,7 @@ def execution_composition():
 
 def unwrap_user_request(text):
     """Recognize the exported envelope, not arbitrary XML-looking user prose."""
-    text = str(text)
-    prefix = '<USER_REQUEST>'
-    closing = '</USER_REQUEST>'
-    stripped = text.lstrip()
-    if not stripped.startswith(prefix):
-        return {'text': text, 'method': 'unchanged_plain_text', 'changed': False}
-    if stripped.count(prefix) != 1 or stripped.count(closing) != 1:
-        return {'text': text, 'method': 'ambiguous_or_incomplete_wrapper', 'changed': False}
-    body, tail = stripped[len(prefix):].split(closing, 1)
-    if tail.strip() and not tail.lstrip().startswith('<ADDITIONAL_METADATA>'):
-        return {'text': text, 'method': 'unrecognized_wrapper_tail', 'changed': False}
-    return {'text': body.strip(), 'method': 'known_export_envelope_v1', 'changed': True}
+    return unwrap_antigravity_user_request_info(text)
 
 
 def _latest_outputs(store):
