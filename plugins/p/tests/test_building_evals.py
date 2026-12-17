@@ -1235,9 +1235,20 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertAlmostEqual(0.07, cb["all"]["providers"]["codex"]["arm_b_usd_mean"], places=6)
         self.assertAlmostEqual(0.23, cb["all"]["arm_b_priced_usd_mean"], places=6)
         self.assertEqual("combined_cost", sc_priced["per_case_cost"]["metric"])
-        self.assertEqual("USD/case", sc_priced["per_case_cost"]["unit"])
+        self.assertEqual("USD", sc_priced["per_case_cost"]["unit"])
         self.assertAlmostEqual(0.23, sc_priced["per_case_cost"]["all"]["arm_b_mean"], places=6)
         self.assertTrue(sc_priced["efficiency"]["cost_complete"])
+
+        cost_up_mp = json.loads(json.dumps(priced_payload))
+        cost_up_mp["cost"] = {"metric": "total_cost_usd", "pricing": pricing_cfg}
+        for row in cost_up_mp["defects"]:
+            row["arm_a_cost_breakdown"], row["arm_b_cost_breakdown"] = (
+                row["arm_b_cost_breakdown"],
+                row["arm_a_cost_breakdown"],
+            )
+        sc_up_mp = self.bench.score_ab(cost_up_mp, min_replicates=6)
+        self.assertEqual("USD", sc_up_mp["per_case_cost"]["unit"])
+        self.assertTrue(any("USD/case" in w and "USD/case/case" not in w for w in sc_up_mp["presumption_warnings"]))
 
         # 2. Unpriced Codex tokens fail-closed block efficiency_supported whether scalar costs are omitted or partial
         unpriced_no_scalar = json.loads(json.dumps(priced_payload))

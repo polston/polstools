@@ -4615,9 +4615,11 @@ def score_ab(
             }
         if cost_pricing:
             cost_breakdown_stats["pricing_used"] = cost_pricing
-        if cost_complete and cost_from_breakdown and not cost_metric_explicit and not cost_unit_explicit:
-            cost_metric = "combined_cost"
-            cost_unit = "USD/case"
+        if cost_complete and cost_from_breakdown:
+            if not cost_metric_explicit:
+                cost_metric = "combined_cost"
+            if not cost_unit_explicit:
+                cost_unit = "USD"
 
     per_case_cost_stats: dict | None = None
     pcc_raw: dict[str, dict] = {}
