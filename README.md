@@ -58,7 +58,7 @@ sh plugins/p/bin/python-launcher -B plugins/p/bin/p-setup apply --harness codex 
 
 The selector lists the SessionStart and terminal options available on that host. Codex prompts for native hook review before its first run. Antigravity manages its own status line. With no selections, `apply` only examines a legacy rollback. Identify ambiguous original paths with `--legacy-target codex=PATH`, `--legacy-target claude=PATH` or `--legacy-target ccstatusline=PATH`, using an absolute path for each.
 
-`reconcile` verifies existing selections. `teardown --installation-key KEY` restores one installation. Omitting the key restores every recorded installation. Setup reports conflicts and keeps the original settings available for recovery. After native uninstall, use `p-setup-teardown.ps1` under `%LOCALAPPDATA%\polstools\setup` on Windows or `p-setup-teardown` under `${XDG_STATE_HOME:-$HOME/.local/state}/polstools/setup` on Linux. Pass the installation key as its sole argument to recover one installation.
+`reconcile` verifies existing selections. `teardown --installation-key KEY` restores one installation. Omitting the key restores every recorded installation. Setup reports conflicts and keeps the original settings available for recovery. After native uninstall, use `p-setup-teardown.cmd` (which wraps `p-setup-teardown.ps1` with `-ExecutionPolicy Bypass`) under `%LOCALAPPDATA%\polstools\setup` on Windows or `p-setup-teardown` under `${XDG_STATE_HOME:-$HOME/.local/state}/polstools/setup` on Linux and macOS. Pass the installation key as its sole argument to recover one installation.
 
 ## Diagnose
 
@@ -74,7 +74,7 @@ sh plugins/p/bin/python-launcher plugins/p/bin/p-doctor --repo-root .
 
 ## Update
 
-Run the plugin-owned updater from a checkout or installed plugin root:
+Run the plugin-owned updater from a repository checkout (from an installed plugin root, omit the `plugins/p/` prefix):
 
 ```sh
 sh plugins/p/bin/python-launcher plugins/p/bin/p-update
@@ -86,7 +86,7 @@ sh plugins/p/bin/python-launcher plugins/p/bin/p-update --dry-run
 - Verifies every updated harness by **file content** (not version alone) and runs `p-doctor` from the obtained copy.
 - The Codex adapter preserves prior Codex cache snapshots for running sessions and refreshes Codex catalog entries via `skill-profile-ctl sync-native` when `p` owns a config region. If Codex re-add fails, run `codex plugin add p@polstools` once fixed.
 - Adapters load from the running copy of `p`, so a newly published adapter takes effect on the run after `p-update` updates.
-- Exit codes: `0` all harnesses match, `1` harness failure or doctor/follow-up warning, `2` source error, active update lock, or no harness has `p`. Start new sessions to load the new version.
+- Exit codes: `0` all harnesses match, `1` harness failure or doctor/follow-up warning, `2` source error, active update lock, or no harness has `p`. Start new sessions to load the new version. See [p-update guide](plugins/p/skills/update/README.md) for the full pipeline.
 
 ## Skill activation and status lines
 
@@ -114,18 +114,18 @@ When inactive, it exits `1` and prints the `/statusline <command>` line to run i
 
 | Area | Skills or commands | Purpose |
 |---|---|---|
-| Plugin health | `doctor`, `update` | Compare every harness's live install and update without breaking active sessions |
+| Plugin health | `doctor`, [`update`](plugins/p/skills/update/README.md) | Compare every harness's live install and update without breaking active sessions |
 | Skill activation | `home`, `work`, `managing-skill-activation` | Switch session profiles and manage defaults or overrides |
-| Repository safety | `auditing-a-repo-for-private-data`, `checking-branch-base-before-a-pr`, `finding-what-a-change-made-false` | Catch private data, branch-base mistakes, and documentation drift |
+| Repository safety | [`auditing-a-repo-for-private-data`](plugins/p/skills/auditing-a-repo-for-private-data/README.md), `checking-branch-base-before-a-pr`, `finding-what-a-change-made-false` | Catch private data, branch-base mistakes, and documentation drift |
 | Workflow evidence | `auditing-workflow-rules-against-behavior`, `counting-stopped-promises`, `deciding-the-prompt-cache-ttl`, `finding-friction-in-recent-sessions`, `scouting-tools-for-open-frictions` | Measure recurring friction before changing rules or tools |
 | Global guidance | `tuning-global-guidance` | Audit bloated global instruction files and side-channel hooks, run calibrated isolated A/B benchmarks, and cut over reversibly |
 | Agent contracts | `auditing-agent-contracts` | Diagnose dispatch scope, missing inputs, unusable results, and parent rework before adding agent roles |
 | Improvement follow-up | `reviewing-improvement-effects` | Bind a reversible pilot to comparable evidence, quality constraints, and a keep/revise/revert or insufficient-evidence review |
-| Goals, plans and decisions | `writing-goals`, `writing-plans`, `robust-over-simple` | Bound autonomous work, plan executable dependencies and preserve expandable design seams |
+| Goals, plans and decisions | [`writing-goals`](plugins/p/skills/writing-goals/README.md), [`writing-plans`](plugins/p/skills/writing-plans/README.md), `robust-over-simple` | Bound autonomous work, plan executable dependencies and preserve expandable design seams |
 | Investigation and improvement | `investigating-and-improving` | Research competing explanations, test improvements and preserve evidence across bounded iterations; see [operation and limits](plugins/p/INVESTIGATION.md) |
 | Interface fixes | `aligning-statuslines`, `shift-enter-in-windows-terminal` | Align harness status information and repair multiline input |
-| Evaluation | `building-evals`, `reviewing-evaluation-taxonomies`, `sparring-skills` | Build and audit statistically powered evals, resume local taxonomy review, and run blinded A/B skill sparring with anti-bloat edit gates |
-| Review command | `adequacy-review` | Run portable blinded ensemble review from one versioned contract |
+| Evaluation | [`building-evals`](plugins/p/skills/building-evals/README.md), `reviewing-evaluation-taxonomies`, `sparring-skills` | Build and audit statistically powered evals, resume local taxonomy review, and run blinded A/B skill sparring with anti-bloat edit gates |
+| Review command | [`adequacy-review`](plugins/p/skills/adequacy-review/README.md) | Run portable blinded ensemble review from one versioned contract |
 | Statusline commands | `statusline-apply`, `statusline-check`, `statusline-preview`, `statusline-restore` | Apply, inspect, preview, or restore aligned status lines |
 
 ## Workflow evidence and evaluation
@@ -156,8 +156,9 @@ Add one module under `plugins/p/lib/p_harness/adapters/` plus its unit tests (au
 1. `name` (lowercase; sets `P_UPDATE_<NAME>` / `P_DOCTOR_<NAME>` overrides) and `label`.
 2. `locate(ctx)` -> executable path or `None`.
 3. `copies(ctx, exe)` -> list of `Copy(version, root, scope)` (raise `AdapterError` if unreadable).
-4. `install(ctx, exe, source, copies)` -> install from `source.plugin_dir` / `source.marketplace_root`, passing `mutates=True` to `ctx.run` for `--dry-run` support.
-5. Optional `finish(ctx, exe, source, copies)` and `doctor_checks(ctx, exe, plugins)`.
+4. `plugins(ctx, exe)` -> list of normalized `{id, version, enabled, root, scope}` plugin dicts for `p-doctor` (raise `AdapterError` if unreadable).
+5. `install(ctx, exe, source, copies)` -> install from `source.plugin_dir` / `source.marketplace_root`, passing `mutates=True` to `ctx.run` for `--dry-run` support.
+6. Optional `expected_version(ctx, exe)`, `finish(ctx, exe, source, copies)`, and `doctor_checks(ctx, exe, plugins)`.
 
 ## Validate a checkout
 
@@ -171,7 +172,7 @@ sh plugins/p/bin/repo-privacy-audit -C .
 git diff --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904 HEAD
 ```
 
-- `p-validate` verifies all three harness manifests, both marketplaces, command adapters, adequacy-review contract/adapters, activation coverage, a relocated plugin copy, and `agy plugin validate` when `agy` is installed (read-only).
+- `p-validate` verifies all three harness manifests, both marketplaces, command adapters, adequacy-review contract/adapters, activation coverage, a relocated plugin copy, and `agy plugin validate` when `agy` is installed (read-only); see [package validation guide](plugins/p/VALIDATION.md).
 - `p-validate --base <revision>` checks that `plugins/p` changes include a version bump (exit `2` if `<revision>` is missing). On `main`, `.github/workflows/release-bump.yml` handles manifest bumps and `CHANGELOG.md` automatically.
 
 ## Uninstall
