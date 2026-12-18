@@ -1553,15 +1553,16 @@ class BuildingEvalsTests(unittest.TestCase):
                 {"case": "cn1", "split": "dev", "arm_a_ok": 2, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 4, "arm_b_fp": 0},
                 {"case": "cn2", "split": "heldout", "arm_a_ok": 1, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 5, "arm_b_fp": 0},
                 {"case": "cn3", "split": "heldout", "arm_a_ok": 1, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 5, "arm_b_fp": 0},
+                {"case": "cn4", "split": "heldout", "arm_a_ok": 1, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6, "arm_a_fp": 5, "arm_b_fp": 0},
             ],
         }
         sc_multi = self.bench.score_ab(multi_fp, min_replicates=6, suite_role="release_gate")
         self.assertEqual("precision_supported", sc_multi["verdict"])
         self.assertTrue(sc_multi["precision"]["fp_totals_known"])
-        # 2 (c1 deduped!) + 2 (h1) + 2 (h2) + 4 + 5 + 5 = 20 total FPs for Arm A
-        self.assertEqual(20, sc_multi["guardrails"]["arm_a_false_positives"])
+        # 2 (c1 deduped!) + 2 (h1) + 2 (h2) + 4 + 5 + 5 + 5 = 25 total FPs for Arm A
+        self.assertEqual(25, sc_multi["guardrails"]["arm_a_false_positives"])
         self.assertEqual(0, sc_multi["guardrails"]["arm_b_false_positives"])
-        self.assertEqual(2, sc_multi["precision"]["heldout_clean_n_cases"])
+        self.assertEqual(3, sc_multi["precision"]["heldout_clean_n_cases"])
 
         # 2. Partial defect FPs OR legacy guardrails with clean_ok < clean_trials suppress FP auto-derivation
         partial_fp = json.loads(json.dumps(multi_fp))
@@ -1646,13 +1647,14 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertEqual(1, sc_single["splits"]["all"]["improved_cases"])
         self.assertEqual("directional_positive", sc_single["verdict"])
 
-        # 2. 3 improved cases with clean heldout (>=2) and missing clean trials passes dev_diagnostic, fails release_gate
+        # 2. 4 improved cases with clean heldout (>=3 for df>=2) and missing clean trials passes dev_diagnostic, fails release_gate
         no_clean_data = {
             "suite_role": "dev_diagnostic",
             "defects": [
                 {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
                 {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
                 {"case": "h2", "defect": "o", "split": "heldout", "arm_a_hits": 2, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
+                {"case": "h3", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
             ],
         }
         self.assertEqual("supported", self.bench.score_ab(no_clean_data, min_replicates=6)["verdict"])
@@ -4188,6 +4190,93 @@ class BuildingEvalsTests(unittest.TestCase):
             self.assertTrue(pair["has_regression_test"])
             clean_subjs = [c["subject"] for c in mined["clean_candidates"]]
             self.assertIn("feat(util): add helper", clean_subjs)
+
+    def test_release_gate_blocks_dev_carried_supported_precision_and_efficiency(self):
+        # 1a. Strong dev lift + single weak heldout win passes dev_diagnostic, fails release_gate
+        clean_ok = [
+            {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+            {"case": "cn2", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+        ]
+        sup_1ho = {
+            "defects": [
+                {"case": f"d{i}", "defect": "k1", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 10, "arm_b_hits": 10, "arm_b_trials": 10}
+                for i in range(10)
+            ] + [
+                {"case": "h0", "defect": "k1", "split": "heldout", "arm_a_hits": 5, "arm_a_trials": 10, "arm_b_hits": 6, "arm_b_trials": 10},
+                {"case": "h1", "defect": "k1", "split": "heldout", "arm_a_hits": 5, "arm_a_trials": 10, "arm_b_hits": 5, "arm_b_trials": 10},
+                {"case": "h2", "defect": "k1", "split": "heldout", "arm_a_hits": 5, "arm_a_trials": 10, "arm_b_hits": 5, "arm_b_trials": 10},
+                {"case": "h3", "defect": "k1", "split": "heldout", "arm_a_hits": 5, "arm_a_trials": 10, "arm_b_hits": 5, "arm_b_trials": 10},
+            ],
+            "clean_cases": clean_ok,
+        }
+        self.assertEqual("supported", self.bench.score_ab(sup_1ho, min_replicates=6, suite_role="dev_diagnostic")["verdict"])
+        sc_1ho_rg = self.bench.score_ab(sup_1ho, min_replicates=6, suite_role="release_gate")
+        self.assertNotEqual("supported", sc_1ho_rg["verdict"])
+        self.assertTrue(any(">= 2 improved held-out independent cases" in m for m in sc_1ho_rg["release_gate_failures"]))
+        self.assertTrue(any("held-out pooled Fisher" in m for m in sc_1ho_rg["release_gate_failures"]))
+        self.assertTrue(any("held-out cluster-robust" in m for m in sc_1ho_rg["release_gate_failures"]))
+
+        # 1b. Even with 2 improved heldout cases, noisy heldout (Fisher p >= 0.05 & cr_ho p >= 0.05) stays blocked by release_gate
+        sup_2ho = json.loads(json.dumps(sup_1ho))
+        sup_2ho["defects"][11]["arm_b_hits"] = 6
+        self.assertEqual("supported", self.bench.score_ab(sup_2ho, min_replicates=6, suite_role="dev_diagnostic")["verdict"])
+        sc_2ho_rg = self.bench.score_ab(sup_2ho, min_replicates=6, suite_role="release_gate")
+        self.assertEqual(2, sc_2ho_rg["splits"]["heldout"]["improved_cases"])
+        self.assertNotEqual("supported", sc_2ho_rg["verdict"])
+        self.assertTrue(any("held-out pooled Fisher" in m for m in sc_2ho_rg["release_gate_failures"]))
+        self.assertTrue(any("held-out cluster-robust" in m for m in sc_2ho_rg["release_gate_failures"]))
+
+        # 2. Dev-carried clean specificity improvement passes dev_diagnostic, fails release_gate on noisy heldout clean cases
+        prec_dev_carried = {
+            "defects": [
+                {"case": "d0", "defect": "k1", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+                {"case": "h0", "defect": "k1", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+                {"case": "h1", "defect": "k1", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+            ],
+            "clean_cases": [
+                {"case": f"cnd{i}", "split": "dev", "arm_a_ok": 0, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6}
+                for i in range(10)
+            ] + [
+                {"case": "cnh0", "split": "heldout", "arm_a_ok": 5, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+                {"case": "cnh1", "split": "heldout", "arm_a_ok": 5, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+                {"case": "cnh2", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+            ],
+        }
+        self.assertEqual("precision_supported", self.bench.score_ab(prec_dev_carried, min_replicates=6, suite_role="dev_diagnostic")["verdict"])
+        sc_prec_rg = self.bench.score_ab(prec_dev_carried, min_replicates=6, suite_role="release_gate")
+        self.assertNotEqual("precision_supported", sc_prec_rg["verdict"])
+        self.assertTrue(any("held-out clean_cases Fisher" in m for m in sc_prec_rg["release_gate_failures"]))
+        self.assertTrue(any("held-out clean_cases case-cluster t-test" in m for m in sc_prec_rg["release_gate_failures"]))
+
+        # 3. Dev-carried efficiency passes dev_diagnostic, fails release_gate when heldout n=3 gives sign-flip p=0.125; n=6 passes
+        eff_dev_carried = {
+            "defects": [
+                {"case": f"d{i}", "defect": "k1", "split": "dev", "arm_a_hits": 9, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10, "arm_a_cost": 100.0, "arm_b_cost": 50.0}
+                for i in range(10)
+            ] + [
+                {"case": f"h{i}", "defect": "k1", "split": "heldout", "arm_a_hits": 9, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10, "arm_a_cost": 100.0, "arm_b_cost": 50.0}
+                for i in range(3)
+            ],
+            "clean_cases": clean_ok,
+        }
+        self.assertEqual(
+            "efficiency_supported",
+            self.bench.score_ab(eff_dev_carried, min_replicates=6, non_inferiority_margin=0.15, min_cost_reduction=0.15, suite_role="dev_diagnostic")["verdict"],
+        )
+        sc_eff_rg = self.bench.score_ab(eff_dev_carried, min_replicates=6, non_inferiority_margin=0.15, min_cost_reduction=0.15, suite_role="release_gate")
+        self.assertNotEqual("efficiency_supported", sc_eff_rg["verdict"])
+        self.assertTrue(any("held-out shifted sign-flip" in m for m in sc_eff_rg["release_gate_failures"]))
+        self.assertTrue(any("held-out per-case cost sign-flip" in m for m in sc_eff_rg["release_gate_failures"]))
+
+        eff_ho6 = json.loads(json.dumps(eff_dev_carried))
+        eff_ho6["defects"].extend(
+            {"case": f"h{i}", "defect": "k1", "split": "heldout", "arm_a_hits": 9, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10, "arm_a_cost": 100.0, "arm_b_cost": 50.0}
+            for i in range(3, 6)
+        )
+        self.assertEqual(
+            "efficiency_supported",
+            self.bench.score_ab(eff_ho6, min_replicates=6, non_inferiority_margin=0.15, min_cost_reduction=0.15, suite_role="release_gate")["verdict"],
+        )
 
 
 if __name__ == "__main__":
