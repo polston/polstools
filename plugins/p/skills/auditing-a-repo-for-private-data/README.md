@@ -1,8 +1,8 @@
 # Auditing a Repo for Private Data (`repo-privacy-audit`)
 
-Read-only, history-wide sweep of every place a Git repository can retain private data — personal paths, real names, emails, LAN/machine identifiers, credentials, harvested session history, and account spend or billing metadata.
+Read-only sweep of seven Git surfaces (commits, trees, patches, tags, identities, paths, and working files) for private data — personal paths, emails, LAN/machine identifiers, credentials, harvested session history, and account spend or billing metadata (plus custom `-p` patterns for real names or project names).
 
-Powered by `bin/repo-privacy-audit` (Python 3 stdlib only), which reports **counts and locations only** and never prints a matched secret into logs or transcripts.
+Uses `bin/repo-privacy-audit` (Python 3 stdlib only), which reports **counts and locations only** without printing matched values.
 
 ## When to use it
 
@@ -25,7 +25,7 @@ sh plugins/p/bin/repo-privacy-audit -C <repo> [-v] [-k] [-p <pattern>]...
 
 | Flag | Purpose |
 |---|---|
-| `-C <repo>` | Repository to audit (defaults to current working directory). Refuses shallow clones because missing history cannot be vouched for (`git fetch --unshallow` first). |
+| `-C <repo>` | Repository to audit (defaults to current working directory). Refuses shallow clones because pre-boundary history is absent (`git fetch --unshallow` first). |
 | `-v` | List repository paths and commit IDs behind each hit. A path whose own name matches a category is printed as `<name withheld: ...>` so the log never leaks the value. |
 | `-k` | Also sweep for secret-style key/value assignments (off by default because configuration code matches legitimately). |
 | `-p <pattern>` | Repeatable extra regex (Python `re` syntax plus POSIX bracket classes) for custom identifiers like real names, hostnames, or other project names. Pass on the command line — never commit search patterns into tracked files. |
@@ -70,12 +70,12 @@ flowchart TD
 6. `mac_address` — colon-, hyphen-, and dot-separated hardware addresses.
 7. `internal_hostname` — dotted names under private-use TLDs.
 8. `uuid` — non-nil UUIDs (session, account, or device IDs).
-9. `money_amount` — four-figure or larger dollar totals (catches measured spend without flagging small published per-unit rates).
+9. `money_amount` — four-figure or larger dollar totals (flags four-figure or larger dollar totals without matching small per-unit rates).
 10. `account_billing_field` — harness billing, plan, rate-limit, and subscription tier fields.
 
 Plus two structural reports below the table:
 - **Sensitive filenames** ever present in history, renames, merges, or the working tree (environment files, key/certificate files, credential stores, shell histories, SQLite/JSONL dumps).
-- **Largest blobs** (`> 256 KiB`), because harvested corpora and logs are usually the biggest files in a repository.
+- **Largest blobs** (top 10 blobs `> 256 KiB`), because harvested corpora and logs are usually the biggest files in a repository.
 - Binary/UTF-16 files containing NUL bytes have their text runs extracted and swept rather than silently skipped.
 
 ### Accepted metadata & unscanned boundaries
@@ -87,7 +87,7 @@ Plus two structural reports below the table:
 
 ## Exit codes
 
-- `0`: every category read zero in every scanned place (check `note: NOT SCANNED:` lines in CI or pre-push checks so unreadable working-tree files do not pass silently).
+- `0`: every category read zero in every scanned place and no sensitive filename matched (check `note: NOT SCANNED:` lines in CI or pre-push checks so unreadable working-tree files do not pass silently).
 - `1`: at least one category or sensitive filename hit.
 - `2`: could not run (not a Git repo, shallow clone, invalid regex/argument, or Git failure).
 
