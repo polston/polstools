@@ -14,8 +14,9 @@ debates.
 
 ## Authoring rules
 
-1. Put the bottom-line takeaway and boundary conditions up top in plain English.
-2. Include both supporting evidence and the strongest credible counter-points, plus their caveats.
-3. Label every source as **Peer-reviewed**, **Preprint**, or **Engineering report**; link only directly verified URLs or repositories, and list any unlinked engineering report as a plain bibliographic citation.
-4. Keep private data, local paths, unreleased model names, and other project names strictly out of every document.
-5. Keep tone deadpan and factual. Describe what code does, omits, or has not proven; never write "what we already got right" victory laps or self-congratulatory adjectives ("rigorous", "anti-theater", "battle-tested", "comprehensive").
+1. Organize neutrally by question or claim — keep what works, where it breaks down, and scope caveats together under each topic rather than splitting one topic into separate "for" and "against" sections.
+2. Lead each topic with a one-to-two-sentence plain-English takeaway before listing studies; never bury claims behind author roll calls.
+3. Put one study per short bullet and link verified URLs inline right where cited (never pack multiple papers into one paragraph or strand links only at the bottom).
+4. Reserve backticks strictly for actual code, commands, or filenames — never wrap numbers, percentages, benchmark names, or plain words in inline code.
+5. Tag non-peer-reviewed sources plainly ("preprint" or "engineering report"), link only directly verified URLs, and cite unlinked reports as plain text.
+6. Keep private data, local paths, unreleased model names, and other project names strictly out of every note, and keep tone deadpan and factual without promotional adjectives.
