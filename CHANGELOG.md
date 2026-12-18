@@ -4,6 +4,17 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.45.0] (2026-12-18)
+
+### Features
+
+- **skills**: require explicit model selection in review and eval tools (#96)
+
+### Documentation
+
+- **research**: add multi-agent and code-review reference notes (#94)
+- **workflow**: require model IDs in evals and factual doc tone (#93)
+
 ## [1.44.1] (2026-12-18)
 
 ### Bug Fixes
