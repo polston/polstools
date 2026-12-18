@@ -1,12 +1,14 @@
 # Multi-agent ensembles, personas, and code review
 
+*Last verified: 2026-12-18 · Revisit when equal-token multi-agent benchmarks show consistent gains above a ~50% single-agent baseline on current reasoning models.*
+
 ## 30-second bottom line
 
 Passing summaries between copies of the same model cannot create new
 information — every handoff can only preserve or lose context. Multi-agent
 setups earn their extra cost only when they solve a concrete single-pass
 bottleneck: isolated context windows, independent parallel samples plus one
-skeptical verifier, external evidence from tests or static analysis, or parallel
+verification pass, external evidence from tests or static analysis, or parallel
 breadth-first search worth ~15x standard chat tokens (~4x a single-agent loop)
 — not when you bolt job-title personas onto identical models or let clones chat
 in debate loops.
@@ -68,7 +70,7 @@ in debate loops.
    benchmarks (`BrowseComp-Plus`, `GPQA-Diamond`, `SWE-bench Lite`): automated
    multi-agent systems cost up to 10x more while losing to Chain-of-Thought
    with Self-Consistency (majority vote over multiple single-agent samples),
-   whereas carefully hand-designed workflows still won on decomposable
+   whereas hand-designed workflows still won on decomposable
    multi-hop financial reasoning (`SMFR`).
 
 5. **Multi-agent traces fail often and gains saturate early.**
@@ -133,10 +135,10 @@ in debate loops.
    Zhang et al. (`LAURA`, **Peer-reviewed**, ASE 2025) retrieved historical
    review-comment exemplars alongside surrounding code context.
 
-## How this maps to polstools (`adequacy-review`)
+## Open questions for `adequacy-review`
 
-- **What already aligns:** [adequacy-review](../../plugins/p/skills/adequacy-review/README.md) ([SKILL.md](../../plugins/p/skills/adequacy-review/SKILL.md)) and [Architecture Decision Record 0004](../adr/0004-portable-blinded-adequacy-review.md) avoid conversational clone debate, avoid job-title role play, sample cold reviewers independently in parallel, and pass outputs to one centralized skeptical verifier. At the default 4 reviewers, it uses two concrete technical checklists (`Core` spec/boundaries vs. `Operational` state/portability/fail-open) rather than persona labels — *honest caveat:* existing benchmarks tested the full bundle rather than isolating split checklists against 4 identical Core reviewers, and model defaults still vary by harness adapter.
-- **Unbuilt levers worth benchmarking:** (1) pre-attaching 1-hop callers/tests into reviewer packets instead of relying only on self-directed reads, (2) optional high-severity static-analyzer hints (without style noise), and (3) strictly opt-in automated sandbox test execution during verification (keeping the deterministic helper non-executing on the host per Architecture Decision Record 0004).
+- **Unisolated design choices:** [adequacy-review](../../plugins/p/skills/adequacy-review/README.md) ([Architecture Decision Record 0004](../adr/0004-portable-blinded-adequacy-review.md)) runs parallel independent reviewers split across two checklists (`Core` and `Operational` at 4 reviewers) followed by one verifier, without debate rounds. Whether split checklists beat 4 identical Core reviewers has not been isolated in a held-out ablation, and model defaults currently differ across harness adapters.
+- **Missing external evidence:** The helper does not pre-attach 1-hop callers or related tests into reviewer packets, does not pass static-analyzer diagnostics, and does not run automated sandboxed test reproduction (per Architecture Decision Record 0004, the helper never executes reviewed code on the host).
 
 ## Verified citations
 
