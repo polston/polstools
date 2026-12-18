@@ -36,8 +36,13 @@ restate either in an adapter or improvise their behavior.
    - Codex: `references/codex.md`
    - Antigravity: `references/antigravity.md`
 3. Follow that adapter with the filtered `target`, optional `spec`, inferred
-   repository root, every exclusion, and optional reviewer count. The skill
-   explicitly authorizes the adapter's native parallel subagent calls.
+   repository root, every exclusion, optional reviewer count, explicit
+   `--reviewer-model`, explicit `--distiller-model`, and optional
+   `--reasoning-effort`. Reject bare harness or placeholder names (`auto`,
+   `default`, `inherit`, `claude`, `codex`); when intentionally matching the
+   parent session model, resolve it to an explicit ID or pass
+   `inherit:<explicit-model-id>`. The skill explicitly authorizes the adapter's
+   native parallel subagent calls.
 4. Report the helper result's `distilled` field verbatim. It already contains
    reviewer verdicts. Do not editorialize or re-rank the result.
 

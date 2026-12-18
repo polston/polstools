@@ -8,7 +8,10 @@
     "spec": "Optional sealed requirements-only specification path. It must exclude author rationale, progress, prior reviews, and remediation history.",
     "repo": "Repository root used for grounding. Infer it when omitted.",
     "exclusions": "Paths containing author rationale, progress, prior reviews, or remediation history; exclude them from the target and repository grounding.",
-    "reviewers": "Positive reviewer count; the same count must bind packet rendering, collection, semantic distillation, and final distillation."
+    "reviewers": "Positive reviewer count; the same count must bind packet rendering, collection, semantic distillation, and final distillation.",
+    "reviewer_model": "Explicit model identifier for every blind reviewer (for example, claude-sonnet-4-6, gpt-5.3-codex, or inherit:<explicit-model-id> when explicitly matching the parent model); bare harness or placeholder names are rejected.",
+    "distiller_model": "Explicit model identifier for semantic finding clustering and verification (for example, claude-sonnet-4-6, gpt-5.3-codex, or inherit:<explicit-model-id> when explicitly matching the parent model); bare harness or placeholder names are rejected.",
+    "reasoning_effort": "Optional reasoning-effort label applied when supported (for example, low, medium, high, or max)."
   },
   "reviewer_schema": {
     "type": "object",
@@ -168,6 +171,8 @@
     "summary_heading": "Summary",
     "summary_line_template": "Verdicts: {verdicts} | Agreed: {stable_total} ({stable_breakdown}) | Single-reviewer: {contested_total}",
     "summary_none_label": "none",
+    "models_line_template": "Models: reviewers={reviewer_model} | distiller={distiller_model}",
+    "models_effort_line_template": "Models: reviewers={reviewer_model} | distiller={distiller_model} | reasoning_effort={reasoning_effort}",
     "stable_heading": "Fix first (agreed by 2+ reviewers)",
     "stable_non_blocking_heading": "Agreed suggestions (2+ reviewers; non-blocking)",
     "contested_heading": "Single-reviewer / contested",

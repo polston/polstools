@@ -48,7 +48,16 @@ class AdequacyReviewContractTests(unittest.TestCase):
             contract["distillation"]["severity_order"],
         )
         self.assertEqual(
-            {"target", "spec", "repo", "exclusions", "reviewers"},
+            {
+                "target",
+                "spec",
+                "repo",
+                "exclusions",
+                "reviewers",
+                "reviewer_model",
+                "distiller_model",
+                "reasoning_effort",
+            },
             set(contract["inputs"]),
         )
         self.assertTrue(
@@ -108,6 +117,7 @@ class AdequacyReviewContractTests(unittest.TestCase):
             '"TARGET: "',
             '"Two non-negotiable steps:"',
             '"REVIEWS:"',
+            '"Models: "',
             '"RESPONSE SCHEMA (return JSON only):"',
             '"DISTILLER RESPONSE SCHEMA (return JSON only):"',
         ):
@@ -117,6 +127,7 @@ class AdequacyReviewContractTests(unittest.TestCase):
         adapters = {
             "claude-code": SKILL_ROOT / "references" / "claude-code.md",
             "codex": SKILL_ROOT / "references" / "codex.md",
+            "antigravity": SKILL_ROOT / "references" / "antigravity.md",
         }
         forbidden = ("agreement_threshold", "stable_cap", "GROUND", "TRACE")
         for harness, path in adapters.items():
@@ -125,9 +136,14 @@ class AdequacyReviewContractTests(unittest.TestCase):
                 self.assertIn("scripts/adequacy_review.py", text)
                 self.assertIn("contract-v1.json", text)
                 self.assertIn("distiller-packet", text)
+                self.assertIn("--reviewer-model", text)
+                self.assertIn("--distiller-model", text)
+                self.assertNotIn("Use `sonnet` when available", text)
+                self.assertNotIn("retain the parent model", text)
                 self.assertTrue(all(token not in text for token in forbidden))
         self.assertIn("Agent", adapters["claude-code"].read_text(encoding="utf-8"))
         self.assertIn("spawn_agent", adapters["codex"].read_text(encoding="utf-8"))
+        self.assertIn("invoke_subagent", adapters["antigravity"].read_text(encoding="utf-8"))
 
     def test_legacy_claude_only_workflow_is_removed(self):
         self.assertFalse((PLUGIN_ROOT / "workflows" / "adequacy-review.js").exists())
@@ -166,15 +182,20 @@ class AdequacyReviewParityTests(unittest.TestCase):
         bound["reviews_sha256"] = distiller_request["reviews_sha256"]
         return bound
 
+    def _build_packet(self, harness, *args, **kwargs):
+        kwargs.setdefault("reviewer_model", "claude-sonnet-4-6")
+        kwargs.setdefault("distiller_model", "claude-sonnet-4-6")
+        return self.helper.build_packet(harness, *args, **kwargs)
+
     def test_adapters_receive_equivalent_canonical_packets(self):
         invocation = self.fixture["invocation"]
-        claude = self.helper.build_packet("claude-code", **invocation)
-        codex = self.helper.build_packet("codex", **invocation)
+        claude = self._build_packet("claude-code", **invocation)
+        codex = self._build_packet("codex", **invocation)
         self.assertNotEqual(claude["transport"], codex["transport"])
         self.assertEqual(claude["canonical"], codex["canonical"])
 
     def test_packet_embeds_schema_for_schema_less_native_transports(self):
-        packet = self.helper.build_packet("codex", **self.fixture["invocation"])
+        packet = self._build_packet("codex", **self.fixture["invocation"])
         request = packet["canonical"]["review_requests"][0]
         self.assertIn("RESPONSE SCHEMA", request["prompt"])
         self.assertIn(json.dumps(request["schema"], sort_keys=True), request["prompt"])
@@ -197,14 +218,14 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertNotIn("parallel", packet["transport"])
 
     def test_no_spec_prompt_does_not_require_an_unreportable_inference(self):
-        packet = self.helper.build_packet(
+        packet = self._build_packet(
             "codex", "example.py", repo=".", reviewers=1
         )
         prompt = packet["canonical"]["review_requests"][0]["prompt"]
         self.assertNotIn("state what you inferred", prompt)
 
     def test_distiller_packet_embeds_schema_and_reviews(self):
-        packet = self.helper.build_packet(
+        packet = self._build_packet(
             "codex", **self.fixture["invocation"]
         )
         reviews = self._bound_reviews(self.fixture["reviews"], packet)
@@ -221,7 +242,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
 
     def test_review_without_unchecked_disclosure_is_rejected(self):
         review = {"verdict": "good", "findings": []}
-        packet = self.helper.build_packet("codex", "example.py", reviewers=1)
+        packet = self._build_packet("codex", "example.py", reviewers=1)
         review["request_id"] = packet["canonical"]["review_requests"][0][
             "request_id"
         ]
@@ -229,7 +250,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
             self.helper.build_distiller_request([review], packet)
 
     def test_reviewer_results_reject_excess_fields_and_blank_disclosures(self):
-        packet = self.helper.build_packet("codex", "example.py", reviewers=1)
+        packet = self._build_packet("codex", "example.py", reviewers=1)
         base = self._bound_reviews(
             [{"verdict": "good", "findings": [], "unchecked": []}], packet
         )[0]
@@ -253,7 +274,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
                     self.helper.build_distiller_request([review], packet)
 
     def test_distiller_results_reject_excess_fields(self):
-        packet = self.helper.build_packet("codex", "example.py", reviewers=1)
+        packet = self._build_packet("codex", "example.py", reviewers=1)
         reviews = self._bound_reviews(
             [
                 {
@@ -290,7 +311,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
             "properties"
         ]["issue"]["enum"] = ["Allowed"]
         with mock.patch.object(self.helper, "load_contract", return_value=contract):
-            packet = self.helper.build_packet("codex", "example.py", reviewers=1)
+            packet = self._build_packet("codex", "example.py", reviewers=1)
             review = self._bound_reviews(
                 [
                     {
@@ -314,7 +335,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         ]
         contract["review"]["required_steps"][0]["label"] = "SEARCH"
         with mock.patch.object(self.helper, "load_contract", return_value=contract):
-            packet = self.helper.build_packet("codex", "example.py", reviewers=1)
+            packet = self._build_packet("codex", "example.py", reviewers=1)
             self.assertIn("1. SEARCH -", packet["canonical"]["review_requests"][0]["prompt"])
             review = self._bound_reviews(
                 [{"verdict": "accepted", "findings": [], "unchecked": []}], packet
@@ -330,7 +351,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
             "first_seen",
         ]
         with mock.patch.object(self.helper, "load_contract", return_value=contract):
-            packet = self.helper.build_packet("codex", "example.py", reviewers=3)
+            packet = self._build_packet("codex", "example.py", reviewers=3)
             reviews = self._bound_reviews(
                 [
                     {
@@ -384,7 +405,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertEqual("Suggestion trio", result["stable"][0]["issue"])
 
     def test_distillation_requires_the_packet_reviewer_count(self):
-        packet = self.helper.build_packet(
+        packet = self._build_packet(
             "codex", **self.fixture["invocation"]
         )
         reviews = self._bound_reviews(self.fixture["reviews"], packet)
@@ -398,7 +419,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
             )
 
     def test_distillation_rejects_a_packet_from_another_contract(self):
-        packet = self.helper.build_packet(
+        packet = self._build_packet(
             "codex", **self.fixture["invocation"]
         )
         packet = copy.deepcopy(packet)
@@ -407,8 +428,8 @@ class AdequacyReviewParityTests(unittest.TestCase):
             self.helper.build_distiller_request(self.fixture["reviews"], packet)
 
     def test_packet_prompt_and_stale_review_results_are_rejected(self):
-        packet_a = self.helper.build_packet("codex", "a.py", reviewers=1)
-        packet_b = self.helper.build_packet("codex", "b.py", reviewers=1)
+        packet_a = self._build_packet("codex", "a.py", reviewers=1)
+        packet_b = self._build_packet("codex", "b.py", reviewers=1)
         reviews_a = self._bound_reviews(
             [{"verdict": "good", "findings": [], "unchecked": []}], packet_a
         )
@@ -420,7 +441,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
             self.helper.build_distiller_request(reviews_a, changed)
 
     def test_stale_clusters_are_rejected_for_changed_reviews(self):
-        packet = self.helper.build_packet("codex", "example.py", reviewers=1)
+        packet = self._build_packet("codex", "example.py", reviewers=1)
         reviews = self._bound_reviews(
             [
                 {
@@ -444,7 +465,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
             )
 
     def test_multiline_reviewer_text_is_rejected_before_markdown_rendering(self):
-        packet = self.helper.build_packet("codex", "example.py", reviewers=1)
+        packet = self._build_packet("codex", "example.py", reviewers=1)
         base = {
             "verdict": "has-issues",
             "unchecked": [],
@@ -528,7 +549,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
                 {"finding_refs": [{"review": 1, "finding": 2}]},
             ]
         }
-        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        packet = self._build_packet("codex", "example.py", reviewers=2)
         reviews = self._bound_reviews(reviews, packet)
         request = self.helper.build_distiller_request(reviews, packet)
         clusters = self._bound_clusters(clusters, request)
@@ -566,7 +587,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
                 for finding in range(1, len(severities) + 1)
             ]
         }
-        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        packet = self._build_packet("codex", "example.py", reviewers=2)
         reviews = self._bound_reviews(reviews, packet)
         request = self.helper.build_distiller_request(reviews, packet)
         clusters = self._bound_clusters(clusters, request)
@@ -627,7 +648,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
                 for idx in range(1, 8)
             ]
         }
-        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        packet = self._build_packet("codex", "example.py", reviewers=2)
         reviews = self._bound_reviews(reviews, packet)
         request = self.helper.build_distiller_request(reviews, packet)
         clusters = self._bound_clusters(clusters, request)
@@ -659,7 +680,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
                 "findings": [],
             },
         ]
-        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        packet = self._build_packet("codex", "example.py", reviewers=2)
         reviews = self._bound_reviews(reviews, packet)
         request = self.helper.build_distiller_request(reviews, packet)
         clusters = self._bound_clusters({"clusters": []}, request)
@@ -673,7 +694,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         )
 
     def test_paired_lenses_and_tui_cards_render_markers_and_fix_divergence(self):
-        packet_4 = self.helper.build_packet("antigravity", "main...HEAD", reviewers=4)
+        packet_4 = self._build_packet("antigravity", "main...HEAD", reviewers=4)
         prompts_4 = [req["prompt"] for req in packet_4["canonical"]["review_requests"]]
         self.assertIn("Two non-negotiable steps:", prompts_4[0])
         self.assertIn("Two non-negotiable steps:", prompts_4[1])
@@ -682,7 +703,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertIn("1-hop caller, callee", prompts_4[2])
         self.assertIn("SEVERITY CALIBRATION", prompts_4[0])
 
-        packet_2 = self.helper.build_packet("antigravity", "main...HEAD", reviewers=2)
+        packet_2 = self._build_packet("antigravity", "main...HEAD", reviewers=2)
         for req in packet_2["canonical"]["review_requests"]:
             self.assertNotIn("Operational, State-Transition & Fail-Open lens", req["prompt"])
 
@@ -732,7 +753,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertIn("Option 2: Keep raw prompt evidence in the adapter and unwrap inside packs.py instead.", text)
 
     def test_stage2_adversarial_verification_promotes_confirmed_and_filters_false_alarms(self):
-        packet = self.helper.build_packet(
+        packet = self._build_packet(
             "antigravity",
             "main...HEAD",
             spec="docs/plans/example.md",
@@ -874,14 +895,14 @@ class AdequacyReviewParityTests(unittest.TestCase):
         for bad_target in ("--output=foo", " -n"):
             with self.subTest(bad_target=bad_target):
                 with self.assertRaisesRegex(self.helper.ContractError, "target must not start with '-'"):
-                    self.helper.build_packet("codex", bad_target, reviewers=1)
+                    self._build_packet("codex", bad_target, reviewers=1)
 
         for bad_exclusion in ("--exec=bad", " -rf"):
             with self.subTest(bad_exclusion=bad_exclusion):
                 with self.assertRaisesRegex(self.helper.ContractError, "exclusion must not start with '-'"):
-                    self.helper.build_packet("codex", "main...HEAD", exclusions=[bad_exclusion], reviewers=1)
+                    self._build_packet("codex", "main...HEAD", exclusions=[bad_exclusion], reviewers=1)
 
-        packet = self.helper.build_packet("codex", "example.py", reviewers=1)
+        packet = self._build_packet("codex", "example.py", reviewers=1)
         reviews = self._bound_reviews(
             [
                 {
@@ -904,7 +925,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertEqual("--verify-test-cmd rejects leading dashes in user arguments.", res["contested"][0]["issue"])
 
     def test_git_range_prompt_rendering_is_syntactic_idempotent_and_preserves_canonical_input(self):
-        packet = self.helper.build_packet(
+        packet = self._build_packet(
             "codex",
             "main...HEAD",
             repo=".",
@@ -928,7 +949,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertEqual(["good", "good"], self.helper.distill_reviews(reviews, clusters, packet=packet)["reviewer_verdicts"])
 
         # Explicit `--` separator (including trailing space stripped by _required_text) forces Git-range handling
-        forced = self.helper.build_packet(
+        forced = self._build_packet(
             "codex",
             "main..fix.py -- ",
             exclusions=["docs/plans/progress.md"],
@@ -943,7 +964,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         # Dotted version/rc refs are still treated as Git ranges
         for git_range in ("main..v1.0.rc1", "v1.0..v1.0.post1", "v1.0.0..v1.1.0", "HEAD~3..HEAD"):
             with self.subTest(git_range=git_range):
-                pkt = self.helper.build_packet("codex", git_range, exclusions=["docs/a.md"], reviewers=1)
+                pkt = self._build_packet("codex", git_range, exclusions=["docs/a.md"], reviewers=1)
                 self.assertIn(
                     f'TARGET: {git_range} -- ":(exclude)docs/a.md"\n',
                     pkt["canonical"]["review_requests"][0]["prompt"],
@@ -954,7 +975,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
             'main...HEAD -- src/ :(exclude)docs/a.md \':(exclude)docs/b.md\' '
             '":(exclude)docs/c.md" :!docs/d.md :(exclude,top)docs/e.md'
         )
-        pkt_idem = self.helper.build_packet(
+        pkt_idem = self._build_packet(
             "codex",
             idempotent_target,
             exclusions=["docs/a.md", "docs/b.md", "docs/c.md", "docs/d.md", "docs/e.md", "docs/f.md"],
@@ -976,14 +997,14 @@ class AdequacyReviewParityTests(unittest.TestCase):
             "a....b",
         ):
             with self.subTest(non_range=non_range):
-                pkt = self.helper.build_packet("codex", non_range, exclusions=["docs/a.md"], reviewers=1)
+                pkt = self._build_packet("codex", non_range, exclusions=["docs/a.md"], reviewers=1)
                 self.assertIn(
                     f"TARGET: {non_range}\n",
                     pkt["canonical"]["review_requests"][0]["prompt"],
                 )
 
         # Cross-shell quoting: apostrophes, spaces, Windows backslashes
-        pkt_quote = self.helper.build_packet(
+        pkt_quote = self._build_packet(
             "codex",
             "main...HEAD",
             exclusions=["notes/don't read.md", r"docs\plans\progress.md"],
@@ -998,7 +1019,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
 
     def test_severity_aggregation_prevents_lone_blocking_vote_escalation_and_aligns_representative(self):
         # [critical, suggestion, suggestion] without confirmation -> suggestion, R2 representative, Clean report
-        packet_3 = self.helper.build_packet("codex", "example.py", reviewers=3)
+        packet_3 = self._build_packet("codex", "example.py", reviewers=3)
         reviews_3 = self._bound_reviews(
             [
                 {
@@ -1054,7 +1075,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertIn("Clean: no important or critical finding reached ensemble agreement.", res_3["distilled"])
 
         # [critical, important] -> important (2nd-worst rank), R2 representative, still blocks Clean
-        packet_2 = self.helper.build_packet("codex", "example.py", reviewers=2)
+        packet_2 = self._build_packet("codex", "example.py", reviewers=2)
         reviews_ci = self._bound_reviews(
             [
                 {
@@ -1139,7 +1160,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertEqual("1/2", res_same["contested"][0]["agreement"])
 
     def test_fix_deduplication_prefers_longer_specific_fix_while_unchecked_stays_concise(self):
-        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        packet = self._build_packet("codex", "example.py", reviewers=2)
         specific_fix = "Update both plugins/p/skills/auditing-agent-contracts/SKILL.md and tests/fixtures/adequacy-review-v1.json."
         reviews = self._bound_reviews(
             [
@@ -1184,7 +1205,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         )
 
     def test_where_locator_normalization_strips_backticks_backslashes_and_leading_dot_slash(self):
-        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        packet = self._build_packet("codex", "example.py", reviewers=2)
         reviews = self._bound_reviews(
             [
                 {
@@ -1224,30 +1245,30 @@ class AdequacyReviewParityTests(unittest.TestCase):
 
         bad_multiline = self._bound_reviews(
             [{"verdict": "has-issues", "unchecked": [], "findings": [{"issue": "Multiline", "severity": "important", "where": "a.py:1\nb.py:2"}]}],
-            self.helper.build_packet("codex", "example.py", reviewers=1),
+            self._build_packet("codex", "example.py", reviewers=1),
         )
         with self.assertRaisesRegex(self.helper.ContractError, "single line"):
-            self.helper.build_distiller_request(bad_multiline, self.helper.build_packet("codex", "example.py", reviewers=1))
+            self.helper.build_distiller_request(bad_multiline, self._build_packet("codex", "example.py", reviewers=1))
 
     def test_odd_reviewer_count_gives_primary_lens_the_extra_seat(self):
         marker = "Operational, State-Transition & Fail-Open lens"
-        packet_5 = self.helper.build_packet("codex", "main...HEAD", reviewers=5)
+        packet_5 = self._build_packet("codex", "main...HEAD", reviewers=5)
         secondary_5 = [marker in req["prompt"] for req in packet_5["canonical"]["review_requests"]]
         self.assertEqual([False, False, False, True, True], secondary_5)
 
-        packet_6 = self.helper.build_packet("codex", "main...HEAD", reviewers=6)
+        packet_6 = self._build_packet("codex", "main...HEAD", reviewers=6)
         secondary_6 = [marker in req["prompt"] for req in packet_6["canonical"]["review_requests"]]
         self.assertEqual([False, False, False, True, True, True], secondary_6)
 
         contract = copy.deepcopy(self.helper.load_contract())
         contract["review"]["secondary_lens_min_reviewers"] = 3
         with mock.patch.object(self.helper, "load_contract", return_value=contract):
-            packet_3 = self.helper.build_packet("codex", "main...HEAD", reviewers=3)
+            packet_3 = self._build_packet("codex", "main...HEAD", reviewers=3)
         secondary_3 = [marker in req["prompt"] for req in packet_3["canonical"]["review_requests"]]
         self.assertEqual([False, False, True], secondary_3)
 
     def test_clean_report_with_agreed_suggestions_uses_non_blocking_heading(self):
-        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        packet = self._build_packet("codex", "example.py", reviewers=2)
         sugg_reviews = self._bound_reviews(
             [
                 {
@@ -1302,7 +1323,7 @@ class AdequacyReviewParityTests(unittest.TestCase):
         self.assertIn("## Fix first (agreed by 2+ reviewers)\nNone.", empty_res["distilled"])
 
     def test_overflow_index_lists_omitted_titles_and_unchecked_items(self):
-        packet = self.helper.build_packet("codex", "example.py", reviewers=2)
+        packet = self._build_packet("codex", "example.py", reviewers=2)
         stable_reviews = self._bound_reviews(
             [
                 {
@@ -1365,6 +1386,120 @@ class AdequacyReviewParityTests(unittest.TestCase):
             "Additional unchecked items omitted by cap: 1.\nOmitted: Zeta long external telemetry stream integration was never exercised...",
             contested_res["distilled"],
         )
+
+    def test_explicit_models_and_reasoning_effort_enforcement(self):
+        for bad_cli in (
+            ["packet", "--harness", "codex", "--target", "example.py"],
+            ["packet", "--harness", "codex", "--target", "example.py", "--reviewer-model", "claude-sonnet-4-6"],
+            ["packet", "--harness", "codex", "--target", "example.py", "--distiller-model", "claude-sonnet-4-6"],
+            [
+                "packet",
+                "--harness",
+                "codex",
+                "--target",
+                "example.py",
+                "--reviewer-model",
+                "codex",
+                "--distiller-model",
+                "claude-sonnet-4-6",
+            ],
+        ):
+            with self.subTest(bad_cli=bad_cli):
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(HELPER_PATH), *bad_cli],
+                    text=True,
+                    encoding="utf-8",
+                    capture_output=True,
+                )
+                self.assertEqual(2, proc.returncode, proc.stdout + proc.stderr)
+
+        for bad_model in (
+            "",
+            "   ",
+            "auto",
+            "default",
+            "inherit",
+            "inherited",
+            "parent",
+            "same",
+            "claude",
+            "claude-code",
+            "codex",
+            "antigravity",
+            "agy",
+            "openai",
+            "anthropic",
+            "google",
+            "inherit:",
+            "inherit:codex",
+            "inherit:inherit:gemini-2.5-pro",
+            "-flag-injection",
+            "claude-sonnet-4-6\ninjected",
+        ):
+            with self.subTest(bad_model=bad_model):
+                with self.assertRaises(self.helper.ContractError):
+                    self.helper.build_packet(
+                        "codex",
+                        "example.py",
+                        reviewers=1,
+                        reviewer_model=bad_model,
+                        distiller_model="claude-sonnet-4-6",
+                    )
+                with self.assertRaises(self.helper.ContractError):
+                    self.helper.build_packet(
+                        "codex",
+                        "example.py",
+                        reviewers=1,
+                        reviewer_model="claude-sonnet-4-6",
+                        distiller_model=bad_model,
+                    )
+
+        with self.assertRaises(self.helper.ContractError):
+            self.helper.build_packet(
+                "codex",
+                "example.py",
+                reviewers=1,
+                reviewer_model="claude-sonnet-4-6",
+                distiller_model="claude-sonnet-4-6",
+                reasoning_effort="-high",
+            )
+
+        packet = self.helper.build_packet(
+            "antigravity",
+            "example.py",
+            reviewers=1,
+            reviewer_model="inherit:gemini-2.5-pro",
+            distiller_model="gpt-5.3-codex",
+            reasoning_effort="high",
+        )
+        self.assertNotIn("model", packet["transport"])
+        self.assertEqual("inherit:gemini-2.5-pro", packet["canonical"]["input"]["reviewer_model"])
+        self.assertEqual("gpt-5.3-codex", packet["canonical"]["input"]["distiller_model"])
+        self.assertEqual("high", packet["canonical"]["input"]["reasoning_effort"])
+
+        reviews = self._bound_reviews([{"verdict": "good", "findings": [], "unchecked": []}], packet)
+        distiller_req = self.helper.build_distiller_request(reviews, packet)
+        clusters = self._bound_clusters({"clusters": []}, distiller_req)
+        res = self.helper.distill_reviews(reviews, clusters, packet=packet)
+        self.assertEqual(
+            {
+                "reviewer": "inherit:gemini-2.5-pro",
+                "distiller": "gpt-5.3-codex",
+                "reasoning_effort": "high",
+            },
+            res["models"],
+        )
+        self.assertIn(
+            "Models: reviewers=inherit:gemini-2.5-pro | distiller=gpt-5.3-codex | reasoning_effort=high",
+            res["distilled"],
+        )
+
+        tampered = copy.deepcopy(packet)
+        tampered["canonical"]["input"]["reviewer_model"] = "claude-opus-4-6"
+        with self.assertRaisesRegex(self.helper.ContractError, "canonical"):
+            self.helper.build_distiller_request(reviews, tampered)
+        with self.assertRaisesRegex(self.helper.ContractError, "canonical"):
+            self.helper.distill_reviews(reviews, clusters, packet=tampered)
 
 
 class AdequacyReviewInstalledCopyTests(unittest.TestCase):
@@ -1546,6 +1681,12 @@ class AdequacyReviewInstalledCopyTests(unittest.TestCase):
             ),
             "empty non-blocking stable heading": lambda value: value["distillation"].update(
                 stable_non_blocking_heading="   "
+            ),
+            "incomplete models line": lambda value: value["distillation"].update(
+                models_line_template="Models: {reviewer_model}"
+            ),
+            "incomplete models effort line": lambda value: value["distillation"].update(
+                models_effort_line_template="Models: {reviewer_model} | {distiller_model}"
             ),
         }
         for label, mutate in mutations.items():

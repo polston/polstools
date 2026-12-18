@@ -40,6 +40,30 @@ SCHEMA_KEYWORDS = {
 }
 SCHEMA_TYPES = {"array", "integer", "object", "string"}
 LINE_BOUNDARIES = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+DISALLOWED_MODEL_NAMES = frozenset(
+    {
+        "auto",
+        "default",
+        "inherit",
+        "inherited",
+        "parent",
+        "same",
+        "none",
+        "null",
+        "unknown",
+        "n/a",
+        "na",
+        "tbd",
+        "claude",
+        "claude-code",
+        "codex",
+        "antigravity",
+        "agy",
+        "openai",
+        "anthropic",
+        "google",
+    }
+)
 _NON_REF_FILE_EXTENSIONS = frozenset(
     {
         ".bat",
@@ -258,8 +282,21 @@ def load_contract(path=CONTRACT_PATH):
         or defaults["reviewers"] < 1
     ):
         raise ContractError("default reviewer count must be positive")
-    if set(inputs) != {"target", "spec", "repo", "exclusions", "reviewers"} or not all(
-        isinstance(value, str) and value.strip() for value in inputs.values()
+    if (
+        set(inputs)
+        != {
+            "target",
+            "spec",
+            "repo",
+            "exclusions",
+            "reviewers",
+            "reviewer_model",
+            "distiller_model",
+            "reasoning_effort",
+        }
+        or not all(
+            isinstance(value, str) and value.strip() for value in inputs.values()
+        )
     ):
         raise ContractError("contract inputs are invalid")
     _validate_schema_keywords(reviewer_schema, "reviewer")
@@ -462,6 +499,8 @@ def load_contract(path=CONTRACT_PATH):
         "summary_heading",
         "summary_line_template",
         "summary_none_label",
+        "models_line_template",
+        "models_effort_line_template",
         "stable_heading",
         "stable_non_blocking_heading",
         "contested_heading",
@@ -593,6 +632,16 @@ def load_contract(path=CONTRACT_PATH):
         "summary_line",
     )
     _validate_template(
+        distillation["models_line_template"],
+        {"reviewer_model", "distiller_model"},
+        "models_line",
+    )
+    _validate_template(
+        distillation["models_effort_line_template"],
+        {"reviewer_model", "distiller_model", "reasoning_effort"},
+        "models_effort_line",
+    )
+    _validate_template(
         distillation["stable_omitted_line"], {"count"}, "stable_omitted_line"
     )
     _validate_template(
@@ -678,6 +727,31 @@ def _optional_text(value, label):
     if any(boundary in value for boundary in LINE_BOUNDARIES):
         raise ContractError(label + " must be a single line")
     return value.strip()
+
+
+def _validate_explicit_model(value, label):
+    cleaned = _required_text(value, label)
+    if cleaned.startswith("-"):
+        raise ContractError(label + " must not start with '-'")
+    low = cleaned.lower()
+    if low.startswith("inherit:"):
+        suffix = cleaned.split(":", 1)[1].strip()
+        if (
+            not suffix
+            or suffix.startswith("-")
+            or suffix.lower().startswith("inherit:")
+            or suffix.lower() in DISALLOWED_MODEL_NAMES
+        ):
+            raise ContractError(
+                label + " must identify an explicit model ID after 'inherit:'"
+            )
+        return "inherit:" + suffix
+    if low in DISALLOWED_MODEL_NAMES:
+        raise ContractError(
+            label
+            + " must specify an explicit model ID rather than a bare harness or placeholder"
+        )
+    return cleaned
 
 
 def _normalize_exclusions(exclusions):
@@ -873,7 +947,18 @@ def _reviewer_prompt(
     return "\n".join(lines)
 
 
-def build_packet(harness, target, spec="", repo="", reviewers=None, exclusions=None):
+def build_packet(
+    harness,
+    target,
+    spec="",
+    repo="",
+    reviewers=None,
+    exclusions=None,
+    *,
+    reviewer_model=None,
+    distiller_model=None,
+    reasoning_effort="",
+):
     if harness not in ADAPTERS:
         raise ContractError("unsupported harness: " + str(harness))
     contract = load_contract()
@@ -883,6 +968,11 @@ def build_packet(harness, target, spec="", repo="", reviewers=None, exclusions=N
     spec = _optional_text(spec, "spec")
     repo = _optional_text(repo, "repo")
     exclusions = _normalize_exclusions(exclusions)
+    reviewer_model = _validate_explicit_model(reviewer_model, "reviewer_model")
+    distiller_model = _validate_explicit_model(distiller_model, "distiller_model")
+    reasoning_effort = _optional_text(reasoning_effort, "reasoning_effort")
+    if reasoning_effort.startswith("-"):
+        raise ContractError("reasoning_effort must not start with '-'")
     count = contract["defaults"]["reviewers"] if reviewers is None else reviewers
     if not isinstance(count, int) or isinstance(count, bool) or count < 1:
         raise ContractError("reviewer count must be a positive integer")
@@ -892,6 +982,9 @@ def build_packet(harness, target, spec="", repo="", reviewers=None, exclusions=N
         "repo": repo,
         "exclusions": exclusions,
         "reviewers": count,
+        "reviewer_model": reviewer_model,
+        "distiller_model": distiller_model,
+        "reasoning_effort": reasoning_effort,
     }
     digest = contract_sha256()
     run_id = _json_sha256(
@@ -992,7 +1085,16 @@ def _packet_reviewer_count(packet, contract):
     transport = packet.get("transport")
     if not isinstance(invocation, dict) or not isinstance(transport, dict):
         raise ContractError("packet canonical review data is invalid")
-    if set(invocation) != {"target", "spec", "repo", "exclusions", "reviewers"}:
+    if set(invocation) != {
+        "target",
+        "spec",
+        "repo",
+        "exclusions",
+        "reviewers",
+        "reviewer_model",
+        "distiller_model",
+        "reasoning_effort",
+    }:
         raise ContractError("packet canonical review data is invalid")
     harness = transport.get("harness")
     try:
@@ -1003,6 +1105,9 @@ def _packet_reviewer_count(packet, contract):
             repo=invocation["repo"],
             exclusions=invocation["exclusions"],
             reviewers=invocation["reviewers"],
+            reviewer_model=invocation["reviewer_model"],
+            distiller_model=invocation["distiller_model"],
+            reasoning_effort=invocation["reasoning_effort"],
         )
     except (ContractError, KeyError, TypeError):
         raise ContractError("packet canonical review data is invalid") from None
@@ -1424,6 +1529,7 @@ def _render_summary(
     stable_groups,
     contested_groups,
     verdict_enum,
+    models_info,
 ):
     severity_order = distillation["severity_order"]
     verdict_counts = {}
@@ -1444,7 +1550,7 @@ def _render_summary(
         for name in severity_order
         if sev_counts.get(name)
     ]
-    return [
+    lines = [
         distillation["heading_template"].format(
             heading=distillation["summary_heading"]
         ),
@@ -1455,6 +1561,23 @@ def _render_summary(
             contested_total=len(contested_groups),
         ),
     ]
+    effort = models_info.get("reasoning_effort", "")
+    if effort:
+        lines.append(
+            distillation["models_effort_line_template"].format(
+                reviewer_model=models_info["reviewer"],
+                distiller_model=models_info["distiller"],
+                reasoning_effort=effort,
+            )
+        )
+    else:
+        lines.append(
+            distillation["models_line_template"].format(
+                reviewer_model=models_info["reviewer"],
+                distiller_model=models_info["distiller"],
+            )
+        )
+    return lines
 
 
 def distill_reviews(reviews, clusters, unchecked=None, packet=None):
@@ -1684,6 +1807,13 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
         if (important or not stable)
         else distillation["stable_non_blocking_heading"]
     )
+    invocation = packet["canonical"]["input"]
+    models_info = {
+        "reviewer": invocation["reviewer_model"],
+        "distiller": invocation["distiller_model"],
+    }
+    if invocation["reasoning_effort"]:
+        models_info["reasoning_effort"] = invocation["reasoning_effort"]
     section_lines = {
         "summary": _render_summary(
             distillation,
@@ -1691,6 +1821,7 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
             stable_groups,
             contested_groups,
             verdict_enum,
+            models_info,
         ),
         "stable": _render_findings(
             distillation,
@@ -1748,6 +1879,7 @@ def distill_reviews(reviews, clusters, unchecked=None, packet=None):
         "unchecked": unchecked,
         "reviewer_verdicts": [review["verdict"] for review in checked],
         "raw_finding_counts": [len(review["findings"]) for review in checked],
+        "models": models_info,
         "distilled": "\n".join(sections),
     }
     if filtered:
@@ -1781,6 +1913,9 @@ def _parser():
     packet.add_argument("--repo", default="")
     packet.add_argument("--exclude", dest="exclusions", action="append", default=[])
     packet.add_argument("-k", "--reviewers", type=int)
+    packet.add_argument("--reviewer-model", required=True)
+    packet.add_argument("--distiller-model", required=True)
+    packet.add_argument("--reasoning-effort", default="")
     distiller_packet = subparsers.add_parser("distiller-packet")
     distiller_packet.add_argument("--reviews-file", type=Path, required=True)
     distiller_packet.add_argument("--packet-file", type=Path, required=True)
@@ -1807,6 +1942,9 @@ def main(argv=None):
                 repo=args.repo,
                 reviewers=args.reviewers,
                 exclusions=args.exclusions,
+                reviewer_model=args.reviewer_model,
+                distiller_model=args.distiller_model,
+                reasoning_effort=args.reasoning_effort,
             )
         elif args.command == "distiller-packet":
             reviews = json.loads(args.reviews_file.read_text(encoding="utf-8"))
@@ -1829,8 +1967,19 @@ def main(argv=None):
         else:
             contract = load_contract()
             for harness in ADAPTERS:
-                build_packet(harness, "main...HEAD")
-            sample_packet = build_packet("codex", "main...HEAD", reviewers=1)
+                build_packet(
+                    harness,
+                    "main...HEAD",
+                    reviewer_model="claude-sonnet-4-6",
+                    distiller_model="claude-sonnet-4-6",
+                )
+            sample_packet = build_packet(
+                "codex",
+                "main...HEAD",
+                reviewers=1,
+                reviewer_model="claude-sonnet-4-6",
+                distiller_model="claude-sonnet-4-6",
+            )
             sample_reviews = [
                 {
                     "request_id": sample_packet["canonical"]["review_requests"][0][
