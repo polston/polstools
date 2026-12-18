@@ -49,8 +49,10 @@ fixes into releases). Write them for a human reader, not a diff dump:
   raw `* sub-commit` logs or symbol-by-symbol tours of internal helpers.
 - **Cold-reader check:** before posting public PR descriptions, issue updates,
   or docs, run a cold-reader subagent on the draft to cut AI fluff, insider
-  jargon, and unverified commit or benchmark claims so a stranger understands
-  what changed, why, and the real impact in 30 seconds.
+  jargon, self-congratulatory framing or promotional adjectives ("rigorous",
+  "anti-theater", "battle-tested", absolute "prevents/catches" guarantees), and
+  unverified commit or benchmark claims so a stranger understands what changed,
+  why, and the real impact in 30 seconds.
 - **Shell safety:** never pass commit messages through a double-quoted shell
   string (`git commit -m "…"`), because backticks and `$(…)` execute silently
   and paste their output into repository metadata. Use `git commit -F -` fed by
@@ -83,6 +85,13 @@ Before opening or merging a PR that changes agent behavior:
   `efficiency_supported`) showing measurable lift, false-positive reduction, or
   non-inferior cost reduction without regressing guardrails (`false_positives`,
   `clean_specificity`, `harmful_fixes`).
+- Record and state exact provider, model ID, and reasoning effort (when
+  applicable) for every arm and subagent role in an evaluation or experiment.
+  Never refer to a model by harness name alone, never assert or assume two
+  models belong to the same capability or pricing class without verifying
+  current provider specifications and pricing, and never attribute a benchmark
+  gain to a prompt, skill, or diversity change when arms differ in model ID,
+  capability class, or reasoning effort.
 - Purely deterministic plumbing, packaging, bug fixes in scripts, or
   documentation edits still require unit tests and `p-validate`, and do not
   need an LLM A/B benchmark unless they alter skill prompts or judgment policy.
