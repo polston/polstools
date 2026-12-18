@@ -37,40 +37,21 @@ All review rules live in `contract-v1.json`. A Python helper (`scripts/adequacy_
 
 ```mermaid
 flowchart TD
-    A["You ask for a review<br/>(file, directory, or Git range; optional spec, exclusions; default 4 reviewers)"] --> B["Prepare blinded prompts<br/>Hide conversation history and excluded notes.<br/>Lock the inputs so responses cannot be mixed up."]
+    A["Code or diff to review"] --> B["Hide chat history and excluded notes"]
 
-    subgraph Core["Core check (2 of 4 default reviewers; sole check if under 4)"]
-        C1["Reviewer 1<br/>Checks spec fit, callers, config, and edge cases"]
-        C2["Reviewer 2<br/>Checks spec fit, callers, config, and edge cases"]
-    end
+    B --> C1["Core reviewers (2)<br/>Spec, callers, edge cases"]
+    B --> C2["Operational reviewers (2)<br/>State, OS, silent failures"]
 
-    subgraph Ops["Operational check (2 of 4 default reviewers; added at 4+)"]
-        O1["Reviewer 3<br/>Checks state bugs, OS quirks, and silent failures"]
-        O2["Reviewer 4<br/>Checks state bugs, OS quirks, and silent failures"]
-    end
+    C1 --> V["1 fresh verifier<br/>Merge duplicates and verify bugs in code"]
+    C2 --> V
 
-    B --> C1
-    B --> C2
-    B --> O1
-    B --> O2
-
-    C1 --> D["Collect and validate responses<br/>Confirm every reviewer returned complete structured findings"]
-    C2 --> D
-    O1 --> D
-    O2 --> D
-
-    D --> V["Verify with one blinded reader (Stage 2)<br/>1. Group duplicate findings across reviewers<br/>2. Check critical or important claims line-by-line against code"]
-
-    V --> E["Assemble the final report<br/>Confirm every reviewer finding is accounted for"]
-
-    E --> R1{"What survived<br/>verification?"}
-    R1 -- "Confirmed blocking bug<br/>(verified in code, or 2+ blocking)" --> S1["Fix first<br/>Blocking bugs, plus any<br/>2+ agreed suggestions"]
-    R1 -- "Only 2+ agreed suggestions<br/>(no confirmed blocking bugs)" --> S1B["Marked Clean +<br/>Agreed suggestions (non-blocking)"]
-    R1 -- "No agreed or verified findings" --> S1C["Marked Clean +<br/>Fix first: None."]
-    R1 -- "1 reviewer (unconfirmed)<br/>or downgraded to suggestion" --> S2["Single-reviewer / contested"]
-    R1 -- "Refuted in code or<br/>downgraded to suggestion" --> S3["Filtered / downgraded by verification<br/>(shown only if any; cites code reason)"]
-    E --> S4["Summary, Not checked,<br/>and Reviewer verdicts"]
+    V --> F["Fix first<br/>Confirmed bugs"]
+    V --> C["Clean<br/>No confirmed bugs"]
+    V --> S["Contested<br/>1 reviewer or downgraded"]
+    V --> X["Filtered / downgraded<br/>Disproved or lowered with reason"]
 ```
+
+Default is 4 reviewers; runs with fewer than 4 use only the Core check. See the table below for how each report section works.
 
 ### Why the pipeline is shaped this way
 
