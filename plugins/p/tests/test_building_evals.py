@@ -15,6 +15,11 @@ from unittest import mock
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 SKILL_ROOT = PLUGIN_ROOT / "skills" / "building-evals"
 SCRIPT_PATH = SKILL_ROOT / "scripts" / "eval_bench.py"
+_MATCHED_MODELS = {
+    "comparison_type": "skill_or_prompt",
+    "arm_a_model": {"provider": "anthropic", "model_id": "claude-sonnet-4-6"},
+    "arm_b_model": {"provider": "anthropic", "model_id": "claude-sonnet-4-6"},
+}
 
 
 def _load_bench():
@@ -1216,6 +1221,7 @@ class BuildingEvalsTests(unittest.TestCase):
         }
         priced_payload = {
             "suite_role": "release_gate",
+            **_MATCHED_MODELS,
             "cost": {"pricing": pricing_cfg},
             "defects": priced_defects,
             "clean_cases": clean_cases,
@@ -1543,6 +1549,7 @@ class BuildingEvalsTests(unittest.TestCase):
     def test_clean_cases_fp_completeness_and_heldout_precision_gating(self):
         # 1. Deduplicated multi-defect FP auto-derivation across case_fps + clean_cases
         multi_fp = {
+            **_MATCHED_MODELS,
             "defects": [
                 {"case": "c1", "defect": "d1", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
                 {"case": "c1", "defect": "d2", "split": "dev", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6, "arm_a_fp": 2, "arm_b_fp": 0},
@@ -1650,6 +1657,7 @@ class BuildingEvalsTests(unittest.TestCase):
         # 2. 4 improved cases with clean heldout (>=3 for df>=2) and missing clean trials passes dev_diagnostic, fails release_gate
         no_clean_data = {
             "suite_role": "dev_diagnostic",
+            **_MATCHED_MODELS,
             "defects": [
                 {"case": "d1", "defect": "o", "split": "dev", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
                 {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
@@ -3165,6 +3173,7 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertTrue(any("all held-out defect cases" in f for f in sc_eff_partial["release_gate_failures"]))
 
         eff_complete = {
+            **_MATCHED_MODELS,
             "defects": (
                 [_eff_case(f"d{i}", "dev", 100.0, 50.0) for i in range(5)]
                 + [_eff_case(f"h{i}", "heldout", 100.0, 50.0) for i in range(6)]
@@ -3285,6 +3294,7 @@ class BuildingEvalsTests(unittest.TestCase):
             self.assertEqual("continue", json.loads(r_blk.stdout)["recommended_action"])
 
             seq_2ho_clean = json.loads(json.dumps(seq_1ho))
+            seq_2ho_clean.update(_MATCHED_MODELS)
             seq_2ho_clean["suite_role"] = "release_gate"
             seq_2ho_clean["defects"].append(
                 {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 0, "arm_a_trials": 6, "arm_b_hits": 6, "arm_b_trials": 6}
@@ -3336,6 +3346,7 @@ class BuildingEvalsTests(unittest.TestCase):
             self.assertEqual("continue", json.loads(r_ho_pay_blk.stdout)["recommended_action"])
 
             seq_ho_rg_clean = json.loads(json.dumps(seq_ho_rg_payload))
+            seq_ho_rg_clean.update(_MATCHED_MODELS)
             seq_ho_rg_clean["clean_cases"] = [
                 {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
                 {"case": "cn2", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
@@ -3582,6 +3593,7 @@ class BuildingEvalsTests(unittest.TestCase):
 
         base = {
             "suite_role": "release_gate",
+            **_MATCHED_MODELS,
             "defects": _make_strong_defects(),
             "clean_cases": _make_clean_14(bad_arm_b_ok=2, trials=3),  # 42/42 -> 41/42 overall, 36/36 -> 35/36 heldout
         }
@@ -3659,6 +3671,7 @@ class BuildingEvalsTests(unittest.TestCase):
         # 6. Larger-sample stochastic blip (84/84 -> 83/84 across 14 cases): fails at 0.05, passes at 0.07
         larger = {
             "suite_role": "release_gate",
+            **_MATCHED_MODELS,
             "defects": _make_strong_defects(trials=6),
             "clean_cases": _make_clean_14(bad_arm_b_ok=5, trials=6),
         }
@@ -3757,6 +3770,7 @@ class BuildingEvalsTests(unittest.TestCase):
         # 9. Large-N clean specificity (-0.5 pp across 100 cases, 2000/2000 -> 1990/2000) clears 0.05 even with Fisher p < 0.05
         large_n = {
             "suite_role": "release_gate",
+            **_MATCHED_MODELS,
             "defects": _make_strong_defects(),
             "clean_cases": [
                 {
@@ -4070,6 +4084,7 @@ class BuildingEvalsTests(unittest.TestCase):
         # fp_b == 0 aggregate FPs stay supported; negative cluster upper formats cleanly without "+-"
         omitted_clean_improving = {
             "suite_role": "release_gate",
+            **_MATCHED_MODELS,
             "defects": _make_strong_defects(),
             "guardrails": {
                 "arm_a_clean_ok": 10,
@@ -4084,6 +4099,7 @@ class BuildingEvalsTests(unittest.TestCase):
 
         clean_b_100pct = {
             "suite_role": "release_gate",
+            **_MATCHED_MODELS,
             "defects": _make_strong_defects(),
             "clean_cases": _make_clean_14(bad_arm_b_ok=3, trials=3),
         }
@@ -4095,6 +4111,7 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertNotIn("clean_case_fp_coverage", sc_clean_b_100["guardrails"]["non_inferiority"]["checks"])
 
         agg_zero_arm_b_fp = json.loads(json.dumps(agg_masks_ho_no_case_fps))
+        agg_zero_arm_b_fp.update(_MATCHED_MODELS)
         agg_zero_arm_b_fp["guardrails"]["arm_b_false_positives"] = 0
         sc_agg_zero_b = self.bench.score_ab(agg_zero_arm_b_fp, min_replicates=3, guardrail_non_inferiority_margin=0.14)
         self.assertEqual("supported", sc_agg_zero_b["verdict"])
@@ -4250,6 +4267,7 @@ class BuildingEvalsTests(unittest.TestCase):
 
         # 3. Dev-carried efficiency passes dev_diagnostic, fails release_gate when heldout n=3 gives sign-flip p=0.125; n=6 passes
         eff_dev_carried = {
+            **_MATCHED_MODELS,
             "defects": [
                 {"case": f"d{i}", "defect": "k1", "split": "dev", "arm_a_hits": 9, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10, "arm_a_cost": 100.0, "arm_b_cost": 50.0}
                 for i in range(10)
@@ -4277,6 +4295,148 @@ class BuildingEvalsTests(unittest.TestCase):
             "efficiency_supported",
             self.bench.score_ab(eff_ho6, min_replicates=6, non_inferiority_margin=0.15, min_cost_reduction=0.15, suite_role="release_gate")["verdict"],
         )
+
+    def test_model_provenance_enforcement_and_report_rendering(self):
+        # Clean release_gate-ready payloads for supported, precision_supported, and efficiency_supported
+        sup_payload = {
+            "suite_role": "release_gate",
+            "comparison_type": "skill_or_prompt",
+            "arm_a_model": {"provider": "anthropic", "model_id": "claude-sonnet-4-6"},
+            "arm_b_model": {"provider": "anthropic", "model_id": "claude-sonnet-4-6"},
+            "defects": [
+                {"case": f"d{i}", "defect": "o", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 10, "arm_b_hits": 10, "arm_b_trials": 10}
+                for i in range(10)
+            ] + [
+                {"case": "h0", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
+                {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 2, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
+                {"case": "h2", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
+            ],
+            "clean_cases": [
+                {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+                {"case": "cn2", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+            ],
+        }
+        self.assertEqual("supported", self.bench.score_ab(sup_payload, min_replicates=6)["verdict"])
+        self.assertEqual("stop_supported", self.bench.sequential_check(sup_payload, split="all")["recommended_action"])
+
+        # 1. Omitting arm models or comparison_type blocks release_gate supported and sequential stop_supported
+        for drop_keys in (("arm_a_model", "arm_b_model"), ("comparison_type",)):
+            missing_meta = json.loads(json.dumps(sup_payload))
+            for k in drop_keys:
+                missing_meta.pop(k)
+            sc_missing = self.bench.score_ab(missing_meta, min_replicates=6)
+            self.assertNotEqual("supported", sc_missing["verdict"])
+            self.assertTrue(sc_missing["release_gate_failures"])
+            seq_missing = self.bench.sequential_check(missing_meta, split="all")
+            self.assertEqual("continue", seq_missing["recommended_action"])
+
+        # 2. Invalid or bare harness placeholders raise ValueError / CLI exit 2 in all suite roles
+        for bad_model in ("codex", "claude", "claude-code", "antigravity", "inherit", "default", "auto", "inherit:", "inherit:codex", "-flag", "a\nb"):
+            bad_arm = json.loads(json.dumps(sup_payload))
+            bad_arm["suite_role"] = "dev_diagnostic"
+            bad_arm["arm_b_model"] = {"provider": "anthropic", "model_id": bad_model}
+            with self.assertRaises(ValueError):
+                self.bench.score_ab(bad_arm, min_replicates=6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_p = Path(tmp) / "bad_model.json"
+            bad_payload = json.loads(json.dumps(sup_payload))
+            bad_payload["arm_b_model"] = {"provider": "openai", "model_id": "codex"}
+            bad_p.write_text(json.dumps(bad_payload), encoding="utf-8")
+            r_bad = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "score-ab", "--results", str(bad_p)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(2, r_bad.returncode, r_bad.stderr)
+
+        # One-sided arm_a_model without arm_b_model or invalid comparison_type raises ValueError
+        one_sided = json.loads(json.dumps(sup_payload))
+        one_sided.pop("arm_b_model")
+        with self.assertRaises(ValueError):
+            self.bench.score_ab(one_sided, min_replicates=6)
+        bad_cmp = json.loads(json.dumps(sup_payload))
+        bad_cmp["comparison_type"] = "bogus"
+        with self.assertRaises(ValueError):
+            self.bench.score_ab(bad_cmp, min_replicates=6)
+
+        # 3. Mismatched model_id or reasoning_effort blocks skill_or_prompt across supported, precision_supported, and efficiency_supported
+        for override_b in (
+            {"provider": "anthropic", "model_id": "claude-opus-4-6"},
+            {"provider": "anthropic", "model_id": "claude-sonnet-4-6", "reasoning_effort": "high"},
+        ):
+            mismatched = json.loads(json.dumps(sup_payload))
+            mismatched["arm_a_model"] = {"provider": "anthropic", "model_id": "claude-sonnet-4-6", "reasoning_effort": "low"}
+            mismatched["arm_b_model"] = override_b
+            sc_mis = self.bench.score_ab(mismatched, min_replicates=6)
+            self.assertFalse(sc_mis["model_provenance"]["models_match"])
+            self.assertNotEqual("supported", sc_mis["verdict"])
+            self.assertTrue(any("skill_or_prompt" in f for f in sc_mis["release_gate_failures"]))
+            self.assertEqual("continue", self.bench.sequential_check(mismatched, split="all")["recommended_action"])
+
+        # Same mismatch intentionally comparing model_or_config is allowed under release_gate
+        model_cmp = json.loads(json.dumps(sup_payload))
+        model_cmp["comparison_type"] = "model_or_config"
+        model_cmp["arm_b_model"] = {"provider": "openai", "model_id": "gpt-5.3-codex", "reasoning_effort": "medium"}
+        sc_mc = self.bench.score_ab(model_cmp, min_replicates=6)
+        self.assertEqual("supported", sc_mc["verdict"])
+        self.assertFalse(sc_mc["model_provenance"]["models_match"])
+
+        prec_mismatch = {
+            "suite_role": "release_gate",
+            "comparison_type": "skill_or_prompt",
+            "arm_a_model": {"provider": "anthropic", "model_id": "claude-sonnet-4-6"},
+            "arm_b_model": {"provider": "anthropic", "model_id": "claude-opus-4-6"},
+            "defects": [
+                {"case": "h0", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+                {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 4, "arm_a_trials": 6, "arm_b_hits": 4, "arm_b_trials": 6},
+            ],
+            "clean_cases": [
+                {"case": f"cn{i}", "split": "heldout", "arm_a_ok": 1, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6}
+                for i in range(4)
+            ],
+        }
+        sc_pm = self.bench.score_ab(prec_mismatch, min_replicates=6)
+        self.assertNotEqual("precision_supported", sc_pm["verdict"])
+        self.assertTrue(any("skill_or_prompt" in f for f in sc_pm["release_gate_failures"]))
+
+        eff_mismatch = {
+            "suite_role": "release_gate",
+            "comparison_type": "skill_or_prompt",
+            "arm_a_model": {"provider": "anthropic", "model_id": "claude-sonnet-4-6"},
+            "arm_b_model": {"provider": "anthropic", "model_id": "claude-opus-4-6"},
+            "defects": [
+                {"case": f"h{i}", "defect": "o", "split": "heldout", "arm_a_hits": 9, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10, "arm_a_cost": 100.0, "arm_b_cost": 50.0}
+                for i in range(6)
+            ],
+            "clean_cases": sup_payload["clean_cases"],
+        }
+        sc_em = self.bench.score_ab(eff_mismatch, min_replicates=6, non_inferiority_margin=0.15, min_cost_reduction=0.15)
+        self.assertNotEqual("efficiency_supported", sc_em["verdict"])
+        self.assertTrue(any("skill_or_prompt" in f for f in sc_em["release_gate_failures"]))
+
+        # 4. Multi-seat list canonical matching handles reordered/grouped identical seats & HTML rendering
+        multi_seat = json.loads(json.dumps(sup_payload))
+        multi_seat["arm_a_model"] = [
+            {"provider": "anthropic", "model_id": "claude-sonnet-4-6", "role": "reviewer", "count": 4},
+            {"provider": "anthropic", "model_id": "claude-sonnet-4-6", "role": "distiller"},
+        ]
+        multi_seat["arm_b_model"] = [
+            {"provider": "anthropic", "model_id": "claude-sonnet-4-6", "role": "distiller", "count": 1},
+            {"provider": "anthropic", "model_id": "claude-sonnet-4-6", "role": "reviewer", "count": 2},
+            {"provider": "anthropic", "model_id": "claude-sonnet-4-6", "role": "reviewer", "count": 2},
+        ]
+        sc_ms = self.bench.score_ab(multi_seat, min_replicates=6)
+        self.assertEqual("supported", sc_ms["verdict"])
+        self.assertTrue(sc_ms["model_provenance"]["models_match"])
+
+        rep_spec = importlib.util.spec_from_file_location("eval_report", SCRIPT_PATH.parent / "eval_report.py")
+        eval_report = importlib.util.module_from_spec(rep_spec)
+        rep_spec.loader.exec_module(eval_report)
+        html_mc = eval_report.render_html_report(sc_mc, fisher_dist=self.bench.fisher_exact_distribution(5, 35, 36, 4))
+        self.assertIn("Model Provenance", html_mc)
+        self.assertIn("Intentional Model/Config Comparison", html_mc)
+        self.assertIn("gpt-5.3-codex", html_mc)
 
 
 if __name__ == "__main__":

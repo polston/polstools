@@ -57,6 +57,45 @@ DEFAULT_VERIFY_TIMEOUT = 60
 DEFAULT_E_LAMBDAS = (0.05, 0.15, 0.30, 0.50, 0.75)
 SEVERITY_WEIGHTS = {"critical": 3.0, "important": 2.0, "suggestion": 1.0}
 RELIABILITY_KS = (1, 2, 3, 4, 6)
+_LINE_BOUNDARIES = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+DISALLOWED_MODEL_NAMES = frozenset({
+    "auto",
+    "default",
+    "inherit",
+    "inherited",
+    "parent",
+    "same",
+    "none",
+    "null",
+    "unknown",
+    "n/a",
+    "na",
+    "tbd",
+    "claude",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "agy",
+    "openai",
+    "anthropic",
+    "google",
+})
+DISALLOWED_PROVIDER_NAMES = frozenset({
+    "auto",
+    "default",
+    "inherit",
+    "inherited",
+    "parent",
+    "same",
+    "none",
+    "null",
+    "unknown",
+    "n/a",
+    "na",
+    "tbd",
+})
+VALID_COMPARISON_TYPES = frozenset({"skill_or_prompt", "model_or_config"})
+_MODEL_SPEC_KEYS = frozenset({"provider", "model_id", "reasoning_effort", "role", "count"})
 
 
 def compute_pass_pow_k(hits: int, trials: int, k: int) -> float | None:
@@ -3330,6 +3369,92 @@ def _parse_provider_breakdown(
     return normalized
 
 
+def _require_single_line_text(value: object, label: str, *, allow_leading_dash: bool = False) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    if any(ch in value for ch in _LINE_BOUNDARIES):
+        raise ValueError(f"{label} must be a single line")
+    cleaned = value.strip()
+    if not allow_leading_dash and cleaned.startswith("-"):
+        raise ValueError(f"{label} must not start with '-'")
+    return cleaned
+
+
+def _validate_explicit_model(value: object, label: str) -> str:
+    cleaned = _require_single_line_text(value, label)
+    low = cleaned.lower()
+    if low.startswith("inherit:"):
+        suffix = cleaned.split(":", 1)[1].strip()
+        if (
+            not suffix
+            or suffix.startswith("-")
+            or suffix.lower().startswith("inherit:")
+            or suffix.lower() in DISALLOWED_MODEL_NAMES
+        ):
+            raise ValueError(
+                f"{label} must identify an explicit model ID after 'inherit:', got {cleaned!r}"
+            )
+        return "inherit:" + suffix
+    if low in DISALLOWED_MODEL_NAMES:
+        raise ValueError(
+            f"{label} must specify an explicit model ID rather than a bare harness or placeholder ({cleaned!r})"
+        )
+    return cleaned
+
+
+def _parse_model_spec_entry(entry: object, label: str) -> dict:
+    if not isinstance(entry, dict) or not entry:
+        raise ValueError(f"{label} entries must be non-empty objects")
+    unknown = set(entry) - _MODEL_SPEC_KEYS
+    if unknown:
+        raise ValueError(f"{label} has unknown key(s): {sorted(unknown)}")
+    provider = _require_single_line_text(entry.get("provider"), f"{label}.provider")
+    if provider.lower() in DISALLOWED_PROVIDER_NAMES:
+        raise ValueError(f"{label}.provider must identify a concrete provider, got {provider!r}")
+    model_id = _validate_explicit_model(entry.get("model_id"), f"{label}.model_id")
+    out: dict = {
+        "provider": provider,
+        "model_id": model_id,
+    }
+    raw_effort = entry.get("reasoning_effort")
+    if raw_effort is not None:
+        effort = _require_single_line_text(raw_effort, f"{label}.reasoning_effort")
+        out["reasoning_effort"] = effort.lower()
+    raw_role = entry.get("role")
+    if raw_role is not None:
+        role = _require_single_line_text(raw_role, f"{label}.role")
+        out["role"] = role.lower()
+    raw_count = entry.get("count")
+    if raw_count is not None:
+        if type(raw_count) is not int or raw_count < 1:
+            raise ValueError(f"{label}.count must be a positive integer")
+        out["count"] = raw_count
+    else:
+        out["count"] = 1
+    return out
+
+
+def _parse_arm_model_spec(raw: object, label: str) -> list[dict]:
+    if isinstance(raw, dict):
+        return [_parse_model_spec_entry(raw, label)]
+    if isinstance(raw, list) and raw:
+        return [_parse_model_spec_entry(item, f"{label}[{idx}]") for idx, item in enumerate(raw)]
+    raise ValueError(f"{label} must be a model object or a non-empty list of model objects")
+
+
+def _canonical_model_signature(entries: list[dict]) -> list[tuple[tuple[str, str, str, str], int]]:
+    counts: dict[tuple[str, str, str, str], int] = {}
+    for entry in entries:
+        key = (
+            str(entry.get("role") or ""),
+            str(entry["provider"]).lower(),
+            str(entry["model_id"]).lower(),
+            str(entry.get("reasoning_effort") or "").lower(),
+        )
+        counts[key] = counts.get(key, 0) + int(entry.get("count", 1))
+    return sorted(counts.items())
+
+
 def _breakdowns_equal(left: dict[str, dict], right: dict[str, dict]) -> bool:
     if set(left) != set(right):
         return False
@@ -3547,6 +3672,47 @@ def score_ab(
         guardrails = guardrails_raw
     else:
         raise ValueError("results.guardrails must be an object")
+
+    raw_comparison_type = results.get("comparison_type")
+    if raw_comparison_type is not None:
+        if not isinstance(raw_comparison_type, str) or raw_comparison_type not in VALID_COMPARISON_TYPES:
+            raise ValueError(
+                f"results.comparison_type must be one of {sorted(VALID_COMPARISON_TYPES)}, got {raw_comparison_type!r}"
+            )
+    raw_arm_a_model = results.get("arm_a_model")
+    raw_arm_b_model = results.get("arm_b_model")
+    if (raw_arm_a_model is None) != (raw_arm_b_model is None):
+        raise ValueError("results must provide both arm_a_model and arm_b_model together")
+    arm_a_models = _parse_arm_model_spec(raw_arm_a_model, "results.arm_a_model") if raw_arm_a_model is not None else None
+    arm_b_models = _parse_arm_model_spec(raw_arm_b_model, "results.arm_b_model") if raw_arm_b_model is not None else None
+    models_present = arm_a_models is not None and arm_b_models is not None
+    models_match = (
+        _canonical_model_signature(arm_a_models) == _canonical_model_signature(arm_b_models)
+        if models_present
+        else None
+    )
+    model_rg_issues: list[str] = []
+    if not models_present:
+        model_rg_issues.append(
+            "release_gate requires explicit arm_a_model and arm_b_model metadata (provider, model_id, optional reasoning_effort)"
+        )
+    if raw_comparison_type is None:
+        model_rg_issues.append(
+            "release_gate requires comparison_type ('skill_or_prompt' or 'model_or_config')"
+        )
+    if models_present and raw_comparison_type == "skill_or_prompt" and models_match is False:
+        model_rg_issues.append(
+            "release_gate forbids comparison_type='skill_or_prompt' when arm_a_model and arm_b_model differ; "
+            "use matched arms or set comparison_type='model_or_config'"
+        )
+    model_provenance = {
+        "present": models_present,
+        "comparison_type": raw_comparison_type,
+        "arm_a_model": arm_a_models,
+        "arm_b_model": arm_b_models,
+        "models_match": models_match,
+        "release_gate_issues": model_rg_issues,
+    }
 
     cost_raw = results.get("cost")
     cost_a = cost_b = cost_reduction_pct = raw_cost_reduction_pct = None
@@ -4828,7 +4994,7 @@ def score_ab(
     )
 
     if resolved_suite_role == "release_gate":
-        common_gate_issues: list[str] = []
+        common_gate_issues: list[str] = list(model_rg_issues)
         if splits["heldout"]["n_cases"] < 2:
             common_gate_issues.append(
                 f"release_gate requires >= 2 held-out independent cases (observed {splits['heldout']['n_cases']})"
@@ -5085,6 +5251,19 @@ def score_ab(
                 reason = f"no clear lift over noise (all delta={all_delta}, heldout delta={heldout_delta}, Fisher p={p_all})"
 
     presumption_warnings: list[str] = []
+    if not models_present and resolved_suite_role != "release_gate":
+        presumption_warnings.append(
+            "arm_a_model/arm_b_model provenance metadata is absent; cross-model or reasoning-effort confounds are unverified."
+        )
+    elif models_present and models_match is False:
+        if raw_comparison_type == "model_or_config":
+            presumption_warnings.append(
+                "Arm A and Arm B use different models, seat counts, or reasoning effort (comparison_type='model_or_config')."
+            )
+        else:
+            presumption_warnings.append(
+                "Arm A and Arm B use different models, seat counts, or reasoning effort; do not attribute gains solely to prompts or skills."
+            )
     if ni_tolerated:
         presumption_warnings.append(
             f"Guardrail non-inferiority margin ({guardrail_margin}) tolerated point degradation(s) on: "
@@ -5285,6 +5464,7 @@ def score_ab(
         "precision": precision_stats,
         "multiple_testing": multiple_testing_stats,
         "item_diagnostics": item_diagnostics,
+        "model_provenance": model_provenance,
         "guardrails": {
             "arm_a_false_positives": fp_a,
             "arm_b_false_positives": fp_b,
@@ -5411,6 +5591,7 @@ def sequential_check(
             prec = scored["precision"]
             if prec.get("arm_a_clean_rate") is None or prec.get("arm_b_clean_rate") is None:
                 rg_issues.append("release_gate requires clean-negative trials in both arms")
+            rg_issues.extend((scored.get("model_provenance") or {}).get("release_gate_issues") or ())
             if rg_issues:
                 action = "continue"
                 stop_reason = "release_gate criteria not yet met: " + "; ".join(rg_issues)
