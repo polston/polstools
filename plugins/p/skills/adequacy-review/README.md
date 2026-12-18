@@ -1,8 +1,8 @@
 # Adequacy Review
 
-Blinded, grounded multi-reviewer code and design review that runs from one versioned contract across **Claude Code**, **Codex**, and **Antigravity**.
+Multi-reviewer code and design review with hidden author rationale, 1-hop repository checks, and one versioned contract across **Claude Code**, **Codex**, and **Antigravity**.
 
-It catches reinvention, over-complex choices, subtle specification mismatches, operational/state-transition bugs, and documentation drift without letting conversation history or author rationale bias the reviewers.
+It inspects diffs, files, or directories for reinvention, unnecessary complexity, specification mismatches, operational/state-transition bugs, and documentation drift while hiding conversation history and author rationale from the reviewers.
 
 ## When to use it
 
@@ -21,7 +21,7 @@ It catches reinvention, over-complex choices, subtle specification mismatches, o
 | `<target>` | Yes | A file path, directory path, or Git range (e.g., `main..HEAD`). For a Git range whose right side looks like a filename, append ` --`; for a file path containing `..`, prefix with `./`. |
 | `spec:<path>` | No | A sealed requirements-only specification the target must satisfy. Must exclude author rationale, progress logs, prior reviews, and remediation history. If omitted, reviewers infer intended behavior from docstrings, types, names, and tests. |
 | `exclude:<path>` | No (repeatable) | Paths containing author rationale, progress, prior reviews, or remediation history. Excluded from repository grounding and, for Git ranges, appended to the target via `:(exclude)` pathspecs. |
-| Reviewer count | No | Defaults to `4` (configured in `contract-v1.json`). Setting `4` or more enables the paired Core + Operational lenses. |
+| Reviewer count | No | Defaults to `4` (configured in `contract-v1.json`; specify in the request or pass `-k`/`--reviewers` to the helper). Setting `4` or more enables the paired Core + Operational lenses. |
 
 ### Examples
 
@@ -59,7 +59,7 @@ flowchart TD
     O1 --> D
     O2 --> D
 
-    D --> V["Stage 2: Adversarial Skeptical Verifier<br/>(1 blinded read-only subagent)<br/>1. Semantically clusters paraphrased findings<br/>2. Checks critical/important clusters line-by-line against code"]
+    D --> V["Stage 2: Verifier<br/>(1 blinded read-only subagent)<br/>1. Semantically clusters paraphrased findings<br/>2. Checks critical/important clusters line-by-line against code"]
 
     V --> E["Stage 3: adequacy_review.py distill (deterministic)<br/>Verifies reviews_sha256 & 1-to-1 finding coverage"]
 
@@ -74,14 +74,14 @@ flowchart TD
 
 ### Why the pipeline is shaped this way
 
-1. **Blinding prevents confirmation bias.** Reviewers are launched cold with zero conversation history and never see commit messages, author rationale, or progress logs.
-2. **Paired 2+2 lenses (`reviewers >= 4`).** Half the ensemble checks specification alignment, 1-hop repository grounding, and boundary/error traces; the other half hunts operational failures (non-idempotent toggles, CWD/OS coupling, silent fail-open exits, and questionable workarounds).
-3. **Strict severity calibration.** A reviewer may mark a finding `critical` or `important` only when it provides a `concrete_trigger` — a realistic input, state sequence, or environment condition that causes real breakage.
-4. **Adversarial Stage-2 verification.** A single blinded verifier semantically merges paraphrased findings across reviewers and inspects the target code line-by-line for every blocking cluster:
+1. **Blinding removes author framing.** Reviewers are launched cold with no conversation history and never see commit messages, author rationale, or progress logs.
+2. **Paired 2+2 lenses (`reviewers >= 4`).** Half the ensemble checks specification alignment, 1-hop repository grounding, and boundary/error traces; the other half checks operational failure modes (non-idempotent toggles, CWD/OS coupling, silent fail-open exits, and workarounds).
+3. **Severity calibration.** A reviewer marks a finding `critical` or `important` only when it states a `concrete_trigger` — a specific input, state sequence, or environment condition that reproduces the issue.
+4. **Stage-2 verification.** A single blinded verifier semantically merges paraphrased findings across reviewers and checks the target code line-by-line for every blocking cluster:
    - `confirmed`: keeps agreed bugs and promotes verified single-reviewer catches (`1/N, verified`) into **Fix first**.
    - `downgrade_to_suggestion`: moves defensive hardening or polish down to `suggestion` and logs why.
    - `refuted`: removes factually wrong or already-guarded claims from active findings and logs the reason.
-5. **Digest-bound determinism.** `adequacy_review.py` rejects stale, missing, reordered, or extra reviewer responses before rendering, and reports `distilled` verbatim so the parent session cannot editorialize or re-rank findings.
+5. **SHA-256 response verification.** `adequacy_review.py` rejects stale, missing, reordered, or extra reviewer responses before rendering, and skill instructions tell the parent session to report `distilled` verbatim without editorializing or re-ranking findings.
 
 ## Reading the report
 
@@ -98,6 +98,6 @@ flowchart TD
 
 ## Safety and cross-harness notes
 
-- **No host execution:** `scripts/adequacy_review.py` never runs reviewed code. Reviewers may run a small confirmation only inside an isolated harness sandbox; otherwise they reason by reading and list gaps under `Not checked`.
+- **No host execution:** `scripts/adequacy_review.py` never runs reviewed code. Reviewer prompts forbid host execution and allow a small confirmation only inside an isolated harness sandbox; otherwise reviewers reason by reading and list gaps under `Not checked`.
 - **Single-pass review (bound re-reviews):** `adequacy-review` is a single-pass check, not an unbounded fix-and-recheck loop. If you fix findings and re-run it, stop after `1–2` passes, and never treat a `Clean:` result on a repeated pass of the same ensemble as proof that all design flaws are gone—identical passes hit correlated blind spots.
-- **Cross-harness parity:** `references/claude-code.md`, `references/codex.md`, and `references/antigravity.md` use each harness's native parallel subagents while calling the exact same contract and Python helper. See also [ADR 0004](https://github.com/polston/polstools/blob/main/docs/adr/0004-portable-blinded-adequacy-review.md).
+- **Shared contract across harnesses:** `references/claude-code.md`, `references/codex.md`, and `references/antigravity.md` use each harness's native parallel subagents while calling the exact same contract and Python helper (model defaults still depend on each harness adapter). See also [ADR 0004](https://github.com/polston/polstools/blob/main/docs/adr/0004-portable-blinded-adequacy-review.md).
