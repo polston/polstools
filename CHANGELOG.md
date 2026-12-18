@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.44.1] (2026-12-18)
+
+### Bug Fixes
+
+- **building-evals**: require held-out significance in release gates (#92)
+
 ## [1.44.0] (2026-12-17)
 
 ### Features
