@@ -63,8 +63,14 @@ with observed inputs. Ask at most one concise question if it exits 1.
    - Claude Code: `references/claude-code.md`
    - Codex: `references/codex.md`
    - Antigravity: `references/antigravity.md`
-3. Follow that adapter: `init`, parallel isolated workers, `anonymize`,
-   `judge-packet`, cold comparative judges, and `unblind-score`.
+3. Follow that adapter: `init` (passing explicit `--worker-model` and
+   optional `--worker-reasoning-effort` so both control and treatment arms use
+   the same explicit model), parallel isolated workers, `anonymize`,
+   `judge-packet` (passing explicit `--judge-model` and optional
+   `--judge-reasoning-effort`), cold comparative judges, and `unblind-score`.
+   Reject bare harness or placeholder names (`auto`, `default`, `inherit`,
+   `claude`, `codex`); pass `inherit:<explicit-model-id>` when intentionally
+   matching the parent session model.
 4. When a comparison finds actionable feedback for any participating skill
    (including `sparring-skills`), first classify its `--scope` (`ephemeral`,
    `repo_local`, or `upstream_general`) and run `publish-feedback` with a

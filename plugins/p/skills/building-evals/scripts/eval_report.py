@@ -719,6 +719,58 @@ def _fmt_tok_summary(prov_info: dict, arm_prefix: str) -> str:
     return " / ".join(parts)
 
 
+def _fmt_model_entries(entries: list[dict] | None) -> str:
+    if not entries:
+        return "not recorded"
+    parts = []
+    for entry in entries:
+        label = f"{entry.get('provider', '?')}/{entry.get('model_id', '?')}"
+        extras = []
+        if entry.get("reasoning_effort"):
+            extras.append(f"effort={entry['reasoning_effort']}")
+        if entry.get("role"):
+            extras.append(f"role={entry['role']}")
+        if entry.get("count", 1) != 1:
+            extras.append(f"x{entry['count']}")
+        if extras:
+            label += f" ({', '.join(extras)})"
+        parts.append(label)
+    return "; ".join(parts)
+
+
+def _render_model_provenance_html(mp: dict | None) -> str:
+    if not isinstance(mp, dict):
+        return ""
+    cmp_type = mp.get("comparison_type") or "unspecified"
+    if not mp.get("present"):
+        status_pill = '<span class="pill" style="background:rgba(245,158,11,0.18);color:#f59e0b;">Missing</span>'
+        body = (
+            f'<div class="sub">Comparison: <code>{_esc(cmp_type)}</code> &middot; '
+            'Old/New arm model IDs and reasoning effort were omitted.</div>'
+        )
+    else:
+        match = mp.get("models_match")
+        if match:
+            status_pill = '<span class="pill" style="background:rgba(52,211,153,0.16);color:#34d399;">Matched Arms</span>'
+        elif cmp_type == "model_or_config":
+            status_pill = '<span class="pill" style="background:rgba(56,189,248,0.16);color:#38bdf8;">Intentional Model/Config Comparison</span>'
+        else:
+            status_pill = '<span class="pill" style="background:rgba(248,113,113,0.18);color:#f87171;">Model Mismatch</span>'
+        body = (
+            f'<div class="sub" style="margin-top:4px;">'
+            f'Comparison: <code>{_esc(cmp_type)}</code> &middot; '
+            f'<strong>Old (Arm A):</strong> <code>{_esc(_fmt_model_entries(mp.get("arm_a_model")))}</code> &middot; '
+            f'<strong>New (Arm B):</strong> <code>{_esc(_fmt_model_entries(mp.get("arm_b_model")))}</code>'
+            f'</div>'
+        )
+    return (
+        '<div style="margin-top:12px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:rgba(15,23,42,0.35);">'
+        f'<div style="display:flex;align-items:center;gap:8px;font-size:0.86rem;"><strong>Model Provenance</strong>{status_pill}</div>'
+        f'{body}'
+        '</div>'
+    )
+
+
 def _render_cost_breakdown_table(cb: dict) -> str:
     """Render per-provider USD spend, token usage, and unpriced-provider status."""
     all_cb = cb.get("all") or {}
@@ -968,6 +1020,7 @@ def render_html_report(
         )
     cb = scored.get("cost_breakdown")
     cb_html = _render_cost_breakdown_table(cb) if cb else ""
+    mp_html = _render_model_provenance_html(scored.get("model_provenance"))
     pcc_kpi_html = ""
     pcc_section_html = ""
     if pcc and pcc.get("all", {}).get("n_cases", 0) > 0:
@@ -1313,6 +1366,7 @@ def render_html_report(
       </div>
       {pcc_kpi_html}
     </div>
+    {mp_html}
   </div>
 
   <div class="card">

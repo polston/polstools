@@ -42,6 +42,77 @@ _RESERVED_CONTEXT_NAMES = {
     "candidate-x.md",
     "candidate-y.md",
 }
+_LINE_BOUNDARIES = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+DISALLOWED_MODEL_NAMES = frozenset(
+    {
+        "auto",
+        "default",
+        "inherit",
+        "inherited",
+        "parent",
+        "same",
+        "none",
+        "null",
+        "unknown",
+        "n/a",
+        "na",
+        "tbd",
+        "claude",
+        "claude-code",
+        "codex",
+        "antigravity",
+        "agy",
+        "openai",
+        "anthropic",
+        "google",
+    }
+)
+
+
+def _require_single_line_text(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    if any(ch in value for ch in _LINE_BOUNDARIES):
+        raise ValueError(f"{label} must be a single line")
+    cleaned = value.strip()
+    if cleaned.startswith("-"):
+        raise ValueError(f"{label} must not start with '-'")
+    return cleaned
+
+
+def _optional_single_line_text(value: object, label: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if any(ch in value for ch in _LINE_BOUNDARIES):
+        raise ValueError(f"{label} must be a single line")
+    cleaned = value.strip()
+    if cleaned.startswith("-"):
+        raise ValueError(f"{label} must not start with '-'")
+    return cleaned
+
+
+def _validate_explicit_model(value: object, label: str) -> str:
+    cleaned = _require_single_line_text(value, label)
+    low = cleaned.lower()
+    if low.startswith("inherit:"):
+        suffix = cleaned.split(":", 1)[1].strip()
+        if (
+            not suffix
+            or suffix.startswith("-")
+            or suffix.lower().startswith("inherit:")
+            or suffix.lower() in DISALLOWED_MODEL_NAMES
+        ):
+            raise ValueError(
+                f"{label} must identify an explicit model ID after 'inherit:', got {cleaned!r}"
+            )
+        return "inherit:" + suffix
+    if low in DISALLOWED_MODEL_NAMES:
+        raise ValueError(
+            f"{label} must specify an explicit model ID rather than a bare harness or placeholder ({cleaned!r})"
+        )
+    return cleaned
 
 
 def _load_contract() -> dict:
@@ -704,6 +775,10 @@ def cmd_init(args) -> int:
     contract = _load_contract()
     if args.stage not in contract["stages"]:
         raise ValueError(f"unsupported stage {args.stage!r}; expected one of {contract['stages']}")
+    worker_model = _validate_explicit_model(getattr(args, "worker_model", None), "--worker-model")
+    worker_effort = _optional_single_line_text(
+        getattr(args, "worker_reasoning_effort", ""), "--worker-reasoning-effort"
+    )
     work_dir = _require_external_dir(args.work_dir)
     skill_dir = args.skill_dir.resolve()
     skill_md = skill_dir / "SKILL.md"
@@ -751,6 +826,7 @@ def cmd_init(args) -> int:
         "round_id": round_id,
         "stage": args.stage,
         "harness": args.harness,
+        "worker_model": worker_model,
         "skill_dir": str(skill_dir),
         "skill_sha256": hash_instruction_source(skill_dir),
         "skill_bytes": sum(p.stat().st_size for p in _markdown_files(skill_dir)),
@@ -758,6 +834,8 @@ def cmd_init(args) -> int:
         "control_output": str(round_dir / "control.md"),
         "treatment_output": str(round_dir / "treatment.md"),
     }
+    if worker_effort:
+        meta["worker_reasoning_effort"] = worker_effort
     if context_records:
         meta["context_files"] = context_records
     (round_dir / "round.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
@@ -890,6 +968,10 @@ def cmd_anonymize(args) -> int:
 
 def cmd_judge_packet(args) -> int:
     contract = _load_contract()
+    judge_model = _validate_explicit_model(getattr(args, "judge_model", None), "--judge-model")
+    judge_effort = _optional_single_line_text(
+        getattr(args, "judge_reasoning_effort", ""), "--judge-reasoning-effort"
+    )
     round_dir = _require_external_dir(args.round_dir)
     key_data = json.loads((round_dir / "sealed-key.json").read_text(encoding="utf-8"))
     blinded_dir = round_dir / "blinded"
@@ -1009,8 +1091,11 @@ def cmd_judge_packet(args) -> int:
         "artifacts_sha256": key_data["artifacts_sha256"],
         "blinded_dir": str(blinded_dir),
         "judges": judges,
+        "judge_model": judge_model,
         "requests": requests,
     }
+    if judge_effort:
+        packet["judge_reasoning_effort"] = judge_effort
     if wrapped_files is not None:
         packet["judge_files_dir"] = str(wrapped_files["judge_files_dir"])
     if all_context:
@@ -1019,9 +1104,12 @@ def cmd_judge_packet(args) -> int:
     out_path.write_text(json.dumps(packet, indent=2) + "\n", encoding="utf-8")
     result = {
         "judge_packets_file": str(out_path),
+        "judge_model": judge_model,
         "request_ids": [r["request_id"] for r in requests],
         "max_prompt_bytes": max_prompt_bytes,
     }
+    if judge_effort:
+        result["judge_reasoning_effort"] = judge_effort
     if warnings:
         result["warnings"] = warnings
         for warning in warnings:
@@ -1046,8 +1134,28 @@ def _majority_consensus(votes: dict) -> str:
 
 def cmd_unblind_score(args) -> int:
     round_dir = _require_external_dir(args.round_dir)
+    round_path = round_dir / "round.json"
+    try:
+        round_meta = json.loads(round_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError("round.json is missing or unreadable; cannot verify worker_model") from exc
+    if not isinstance(round_meta, dict):
+        raise ValueError("round.json must be a JSON object")
+    worker_model = _validate_explicit_model(round_meta.get("worker_model"), "round.json worker_model")
+    worker_effort = _optional_single_line_text(
+        round_meta.get("worker_reasoning_effort", ""), "round.json worker_reasoning_effort"
+    )
     key_data = json.loads((round_dir / "sealed-key.json").read_text(encoding="utf-8"))
     packets = json.loads((round_dir / "judge-packets.json").read_text(encoding="utf-8"))
+    judge_model = _validate_explicit_model(packets.get("judge_model"), "judge-packets.json judge_model")
+    judge_effort = _optional_single_line_text(
+        packets.get("judge_reasoning_effort", ""), "judge-packets.json judge_reasoning_effort"
+    )
+    models_meta = {"worker": worker_model, "judge": judge_model}
+    if worker_effort:
+        models_meta["worker_reasoning_effort"] = worker_effort
+    if judge_effort:
+        models_meta["judge_reasoning_effort"] = judge_effort
     responses = json.loads(args.responses_file.resolve().read_text(encoding="utf-8-sig"))
     if not isinstance(responses, list) or len(responses) != len(packets["requests"]):
         raise ValueError("judge responses must be a JSON array matching the canonical judge request count")
@@ -1101,6 +1209,7 @@ def cmd_unblind_score(args) -> int:
 
     verdict = {
         "artifacts_sha256": expected_sha,
+        "models": models_meta,
         "judges": len(unblinded),
         "consensus_winner": consensus,
         "contested": contested,
@@ -1361,6 +1470,8 @@ def cmd_self_check(_args) -> int:
                 skill_dir=PLUGIN_ROOT / "skills" / "writing-goals",
                 brief=brief,
                 harness="codex",
+                worker_model="claude-sonnet-4-6",
+                worker_reasoning_effort="",
                 round_id="round1",
                 context_file=[promoted],
             )
@@ -1390,7 +1501,16 @@ def cmd_self_check(_args) -> int:
         )
         if rc != 0 or not (round_dir / "blinded" / "context" / "promoted-plan.md").is_file():
             raise ValueError("self-check anonymize failed")
-        rc = cmd_judge_packet(argparse.Namespace(round_dir=round_dir, judges=2, inline=False, context_file=[]))
+        rc = cmd_judge_packet(
+            argparse.Namespace(
+                round_dir=round_dir,
+                judges=2,
+                judge_model="claude-sonnet-4-6",
+                judge_reasoning_effort="",
+                inline=False,
+                context_file=[],
+            )
+        )
         if rc != 0:
             raise ValueError("self-check judge-packet failed")
         judge_files = round_dir / "blinded" / "judge-files"
@@ -1431,6 +1551,8 @@ def cmd_self_check(_args) -> int:
         verdict = json.loads((round_dir / "verdict.json").read_text(encoding="utf-8"))
         if not verdict.get("contested") or verdict.get("contested_reason") != "unanimous_tie" or not verdict.get("axis_divergence"):
             raise ValueError(f"self-check unexpected tie verdict: {verdict}")
+        if verdict.get("models") != {"worker": "claude-sonnet-4-6", "judge": "claude-sonnet-4-6"}:
+            raise ValueError(f"self-check unexpected verdict models: {verdict.get('models')}")
 
         # Verify resolve-defaults across all routing modes and rationale emission
         def _check_route(ns, expected_rc, expected_route, expected_mode=None, expected_skills=None):
@@ -1762,9 +1884,9 @@ def main(argv: list[str] | None = None) -> int:
         epilog=(
             "Typical chained workflow:\n"
             "  1. resolve-defaults --workspace-dir <repo> --task-summary '...'\n"
-            "  2. init --work-dir <tmp> --stage plan --skill-dir <dir> --brief <brief> --harness <h> [--context-file <path>]\n"
+            "  2. init --work-dir <tmp> --stage plan --skill-dir <dir> --brief <brief> --harness <h> --worker-model <model> [--context-file <path>]\n"
             "  3. anonymize --round-dir <tmp>/<round> --control-file <c> --treatment-file <t> [--context-file <path>]\n"
-            "  4. judge-packet --round-dir <tmp>/<round> [--judges 2] [--inline] [--context-file <path>]\n"
+            "  4. judge-packet --round-dir <tmp>/<round> --judge-model <model> [--judges 2] [--inline] [--context-file <path>]\n"
             "  5. unblind-score --round-dir <tmp>/<round> --responses-file <responses.json>\n"
             "  6. chain-advance --work-dir <tmp> --stage plan --next-stage goal --selected-arm <arm> --promoted-artifact <path>\n"
             "  7. publish-feedback --scope ephemeral|repo_local|upstream_general --disposition auto|local_guidance|ready_edit|needs_experiment|none ...\n"
@@ -1824,6 +1946,8 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--skill-dir", type=Path, required=True, help="Candidate skill directory containing SKILL.md.")
     p_init.add_argument("--brief", type=Path, required=True, help="Shared task brief markdown file.")
     p_init.add_argument("--harness", required=True, help="Active harness name (claude-code, codex, antigravity).")
+    p_init.add_argument("--worker-model", required=True, help="Explicit model ID for both control and treatment workers (or inherit:<explicit-model-id>).")
+    p_init.add_argument("--worker-reasoning-effort", default="", help="Optional reasoning-effort label for both workers.")
     p_init.add_argument("--round-id", help="Optional explicit round directory name.")
     p_init.add_argument("--context-file", action="append", type=Path, default=[], help="Repeatable shared reference/promoted artifact to stage for workers and blinded judges.")
 
@@ -1854,6 +1978,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_jp.add_argument("--round-dir", type=Path, required=True, help="Round directory containing sealed-key.json and blinded/.")
     p_jp.add_argument("--judges", type=int, help="Number of cold comparative judges (1-5; default from contract).")
+    p_jp.add_argument("--judge-model", required=True, help="Explicit model ID for cold comparative judges (or inherit:<explicit-model-id>).")
+    p_jp.add_argument("--judge-reasoning-effort", default="", help="Optional reasoning-effort label for cold judges.")
     p_jp.add_argument("--harness", help="Override the harness recorded in round.json.")
     p_jp.add_argument("--inline", action="store_true", help="Embed artifacts inline (40 KiB limit on Antigravity). Defaults to file-backed blinded paths.")
     p_jp.add_argument("--context-file", action="append", type=Path, default=[], help="Optional late shared context file to stage into blinded/context/ without mutating sealed-key.json.")

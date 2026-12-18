@@ -57,6 +57,7 @@ class SparringSkillsTests(unittest.TestCase):
                 "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
                 "--brief", str(brief),
                 "--harness", "antigravity",
+                "--worker-model", "claude-sonnet-4-6",
             )
             self.assertEqual(2, bad.returncode)
 
@@ -70,6 +71,7 @@ class SparringSkillsTests(unittest.TestCase):
                 "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
                 "--brief", str(brief),
                 "--harness", "antigravity",
+                "--worker-model", "claude-sonnet-4-6",
             )
             self.assertEqual(2, bad_link.returncode)
 
@@ -82,6 +84,7 @@ class SparringSkillsTests(unittest.TestCase):
                 "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
                 "--brief", str(brief),
                 "--harness", "antigravity",
+                "--worker-model", "claude-sonnet-4-6",
                 "--round-id", "plan-r1",
             )
             self.assertEqual(0, ok.returncode, ok.stderr)
@@ -103,6 +106,7 @@ class SparringSkillsTests(unittest.TestCase):
                 "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
                 "--brief", str(brief),
                 "--harness", "codex",
+                "--worker-model", "claude-sonnet-4-6",
                 "--round-id", "r1",
             )
             self.assertEqual(0, init_r.returncode, init_r.stderr)
@@ -140,7 +144,7 @@ class SparringSkillsTests(unittest.TestCase):
                 self.assertEqual(0o600, key_mode)
 
             # Judge packets (default 2 judges)
-            jp = _run_helper("judge-packet", "--round-dir", str(round_dir))
+            jp = _run_helper("judge-packet", "--round-dir", str(round_dir), "--judge-model", "claude-sonnet-4-6")
             self.assertEqual(0, jp.returncode, jp.stderr)
             jp_data = json.loads((round_dir / "judge-packets.json").read_text(encoding="utf-8"))
             self.assertEqual(2, len(jp_data["requests"]))
@@ -552,6 +556,7 @@ class SparringSkillsTests(unittest.TestCase):
                 "--skill-dir", str(PLUGIN_ROOT / "skills" / "robust-over-simple"),
                 "--brief", str(brief),
                 "--harness", "antigravity",
+                "--worker-model", "claude-sonnet-4-6",
                 "--round-id", "skill-r1",
             )
             self.assertEqual(0, r_init.returncode, r_init.stderr)
@@ -573,7 +578,7 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertTrue((round_dir / "blinded" / "candidate-Y.md").is_file())
             self.assertFalse((round_dir / "blinded" / "sealed-key.json").exists())
 
-            r_jp = _run_helper("judge-packet", "--round-dir", str(round_dir))
+            r_jp = _run_helper("judge-packet", "--round-dir", str(round_dir), "--judge-model", "claude-sonnet-4-6")
             self.assertEqual(0, r_jp.returncode, r_jp.stderr)
             jp_text = (round_dir / "judge-packets.json").read_text(encoding="utf-8")
             self.assertLess(json.loads(r_jp.stdout)["max_prompt_bytes"], 12000)
@@ -593,7 +598,7 @@ class SparringSkillsTests(unittest.TestCase):
             metadata = round_dir / "round.json"
             metadata.write_text(json.dumps({"harness": "Antigravity"}), encoding="utf-8")
             packet = round_dir / "judge-packets.json"
-            command = ("judge-packet", "--round-dir", str(round_dir), "--inline")
+            command = ("judge-packet", "--round-dir", str(round_dir), "--judge-model", "claude-sonnet-4-6", "--inline")
 
             def check_success(*options):
                 run = _run_helper(*command, *options)
@@ -656,6 +661,7 @@ class SparringSkillsTests(unittest.TestCase):
                 "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-goals"),
                 "--brief", str(brief),
                 "--harness", "codex",
+                "--worker-model", "claude-sonnet-4-6",
                 "--round-id", "g1",
                 "--context-file", str(promoted),
                 "--context-file", str(promoted),
@@ -704,7 +710,7 @@ class SparringSkillsTests(unittest.TestCase):
             late_ctx = tmp_path / "late-notes.md"
             late_ctx.write_text("# Late Notes\nExtra read-only ref.\n", encoding="utf-8")
             key_before = (round_dir / "sealed-key.json").read_text(encoding="utf-8")
-            r_jp = _run_helper("judge-packet", "--round-dir", str(round_dir), "--context-file", str(late_ctx))
+            r_jp = _run_helper("judge-packet", "--round-dir", str(round_dir), "--judge-model", "claude-sonnet-4-6", "--context-file", str(late_ctx))
             self.assertEqual(0, r_jp.returncode, r_jp.stderr)
             self.assertEqual(key_before, (round_dir / "sealed-key.json").read_text(encoding="utf-8"))
             jp_text = (round_dir / "judge-packets.json").read_text(encoding="utf-8")
@@ -716,14 +722,14 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertNotIn("treatment.md", jp_text)
 
             # 4. --inline embeds === CONTEXT: ... === cleanly
-            r_inline = _run_helper("judge-packet", "--round-dir", str(round_dir), "--inline")
+            r_inline = _run_helper("judge-packet", "--round-dir", str(round_dir), "--judge-model", "claude-sonnet-4-6", "--inline")
             self.assertEqual(0, r_inline.returncode, r_inline.stderr)
             jp_inline = (round_dir / "judge-packets.json").read_text(encoding="utf-8")
             self.assertIn("=== CONTEXT: promoted-plan.md ===", jp_inline)
 
             # 5. Tampering with a blinded/context file fails closed with exit 2
             (round_dir / "blinded" / "context" / "promoted-plan.md").write_text("tampered\n", encoding="utf-8")
-            r_tamper = _run_helper("judge-packet", "--round-dir", str(round_dir))
+            r_tamper = _run_helper("judge-packet", "--round-dir", str(round_dir), "--judge-model", "claude-sonnet-4-6")
             self.assertEqual(2, r_tamper.returncode)
 
             # 6. Security rejections: sealed-key.json (raw basename, symlink target, round sealed-key), non-UTF-8, missing, directory
@@ -741,6 +747,7 @@ class SparringSkillsTests(unittest.TestCase):
                     "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-goals"),
                     "--brief", str(brief),
                     "--harness", "codex",
+                    "--worker-model", "claude-sonnet-4-6",
                     "--round-id", "g-bad",
                     "--context-file", str(bad_arg),
                 )
@@ -755,7 +762,7 @@ class SparringSkillsTests(unittest.TestCase):
             r_init = _run_helper(
                 "init", "--work-dir", str(work), "--stage", "plan",
                 "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
-                "--brief", str(brief), "--harness", "codex", "--round-id", "r1",
+                "--brief", str(brief), "--harness", "codex", "--worker-model", "claude-sonnet-4-6", "--round-id", "r1",
             )
             self.assertEqual(0, r_init.returncode, r_init.stderr)
             round_dir = work / "r1"
@@ -777,7 +784,7 @@ class SparringSkillsTests(unittest.TestCase):
             def _score(judge_votes):
                 self.assertEqual(
                     0,
-                    _run_helper("judge-packet", "--round-dir", str(round_dir), "--judges", str(len(judge_votes))).returncode,
+                    _run_helper("judge-packet", "--round-dir", str(round_dir), "--judge-model", "claude-sonnet-4-6", "--judges", str(len(judge_votes))).returncode,
                 )
                 jp = json.loads((round_dir / "judge-packets.json").read_text(encoding="utf-8"))
                 payload = [
@@ -858,6 +865,7 @@ class SparringSkillsTests(unittest.TestCase):
             round_dir = tmp_path / "r_win"
             round_dir.mkdir()
             (round_dir / "brief.md").write_text("Compact task brief.\n", encoding="utf-8")
+            (round_dir / "round.json").write_text(json.dumps({"worker_model": "claude-sonnet-4-6"}), encoding="utf-8")
             ctrl = round_dir / "control.md"
             treat = round_dir / "treatment.md"
             ctrl.write_text("# Plan A\nStep 1.\n", encoding="utf-8")
@@ -882,7 +890,7 @@ class SparringSkillsTests(unittest.TestCase):
             self.assertTrue((round_dir / "sealed-key.json").is_file())
             chmod_spy.assert_called_once_with(round_dir.resolve() / "sealed-key.json", 0o600)
 
-            jp = _run_helper("judge-packet", "--round-dir", str(round_dir))
+            jp = _run_helper("judge-packet", "--round-dir", str(round_dir), "--judge-model", "claude-sonnet-4-6")
             self.assertEqual(0, jp.returncode, jp.stderr)
             jp_data = json.loads((round_dir / "judge-packets.json").read_text(encoding="utf-8"))
 
@@ -1044,6 +1052,7 @@ class SparringSkillsTests(unittest.TestCase):
                 "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
                 "--brief", str(plan_brief),
                 "--harness", "antigravity",
+                "--worker-model", "claude-sonnet-4-6",
                 "--round-id", "plan-from-goal",
                 "--context-file", str(promoted_goal),
             )
@@ -2374,6 +2383,7 @@ class SparringSkillsTests(unittest.TestCase):
                         "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
                         "--brief", str(brief),
                         "--harness", "antigravity",
+                        "--worker-model", "claude-sonnet-4-6",
                         "--round-id", f"round-{stage}",
                     )
                     self.assertEqual(0, r_init.returncode, r_init.stderr)
@@ -2404,6 +2414,7 @@ class SparringSkillsTests(unittest.TestCase):
                 "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-goals"),
                 "--brief", str(brief),
                 "--harness", "antigravity",
+                "--worker-model", "claude-sonnet-4-6",
                 "--round-id", "g-wrap",
                 "--context-file", str(ctx),
             )
@@ -2427,7 +2438,7 @@ class SparringSkillsTests(unittest.TestCase):
             anon_data = json.loads(r_anon.stdout)
             bundle_tag = anon_data["artifacts_sha256"][:12]
 
-            r_jp = _run_helper("judge-packet", "--round-dir", str(round_dir), "--context-file", str(late))
+            r_jp = _run_helper("judge-packet", "--round-dir", str(round_dir), "--judge-model", "claude-sonnet-4-6", "--context-file", str(late))
             self.assertEqual(0, r_jp.returncode, r_jp.stderr)
             jp_meta = json.loads(r_jp.stdout)
             self.assertLess(jp_meta["max_prompt_bytes"], 12000)
@@ -2461,13 +2472,13 @@ class SparringSkillsTests(unittest.TestCase):
                 self.assertIn(f"({line_count} lines)", prompt)
 
             # Re-running judge-packet without --context-file removes stale late wrapped files
-            r_jp2 = _run_helper("judge-packet", "--round-dir", str(round_dir))
+            r_jp2 = _run_helper("judge-packet", "--round-dir", str(round_dir), "--judge-model", "claude-sonnet-4-6")
             self.assertEqual(0, r_jp2.returncode, r_jp2.stderr)
             self.assertFalse((judge_dir / "context" / "late-ref.md").exists())
             self.assertTrue((judge_dir / "context" / "promoted-plan.md").is_file())
 
             # Inline mode leaves integrity instruction out and remains unaffected
-            r_inline = _run_helper("judge-packet", "--round-dir", str(round_dir), "--inline")
+            r_inline = _run_helper("judge-packet", "--round-dir", str(round_dir), "--judge-model", "claude-sonnet-4-6", "--inline")
             self.assertEqual(0, r_inline.returncode, r_inline.stderr)
             inline_packets = json.loads((round_dir / "judge-packets.json").read_text(encoding="utf-8"))
             self.assertNotIn("judge_files_dir", inline_packets)
@@ -2475,8 +2486,183 @@ class SparringSkillsTests(unittest.TestCase):
 
             # Tampering with candidate-X.md fails closed with exit 2
             (round_dir / "blinded" / "candidate-X.md").write_text("tampered\n", encoding="utf-8")
-            r_tamper = _run_helper("judge-packet", "--round-dir", str(round_dir))
+            r_tamper = _run_helper("judge-packet", "--round-dir", str(round_dir), "--judge-model", "claude-sonnet-4-6")
             self.assertEqual(2, r_tamper.returncode)
+
+    def test_explicit_worker_and_judge_model_enforcement(self):
+        self.assertLessEqual(len((SKILL_ROOT / "SKILL.md").read_bytes()), 8192)
+        for name in ("claude-code.md", "codex.md", "antigravity.md"):
+            text = (SKILL_ROOT / "references" / name).read_text(encoding="utf-8")
+            self.assertIn("--worker-model", text)
+            self.assertIn("--judge-model", text)
+            self.assertNotIn("retaining the parent model", text)
+            self.assertNotIn("inheriting the parent model", text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            brief = tmp_path / "brief.md"
+            brief.write_text("Evaluate explicit model enforcement.\n", encoding="utf-8")
+            work = tmp_path / "spar"
+
+            # Missing --worker-model fails closed (argparse exit 2)
+            r_missing_worker = _run_helper(
+                "init",
+                "--work-dir", str(work),
+                "--stage", "plan",
+                "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
+                "--brief", str(brief),
+                "--harness", "codex",
+                "--round-id", "m-missing",
+            )
+            self.assertEqual(2, r_missing_worker.returncode)
+
+            bad_names = (
+                "auto",
+                "default",
+                "inherit",
+                "inherited",
+                "parent",
+                "same",
+                "claude",
+                "claude-code",
+                "codex",
+                "antigravity",
+                "agy",
+                "openai",
+                "anthropic",
+                "google",
+                "inherit:",
+                "inherit:codex",
+                "inherit:inherit:gemini-2.5-pro",
+                "-bad-model",
+                "claude-sonnet-4-6\ninjected",
+            )
+            for bad in bad_names:
+                with self.subTest(bad_worker_model=bad):
+                    r_bad = _run_helper(
+                        "init",
+                        "--work-dir", str(work),
+                        "--stage", "plan",
+                        "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
+                        "--brief", str(brief),
+                        "--harness", "codex",
+                        "--worker-model", bad,
+                        "--round-id", "m-bad",
+                    )
+                    self.assertEqual(2, r_bad.returncode)
+
+            r_ok = _run_helper(
+                "init",
+                "--work-dir", str(work),
+                "--stage", "plan",
+                "--skill-dir", str(PLUGIN_ROOT / "skills" / "writing-plans"),
+                "--brief", str(brief),
+                "--harness", "antigravity",
+                "--worker-model", "inherit:gemini-2.5-pro",
+                "--worker-reasoning-effort", "high",
+                "--round-id", "m-ok",
+            )
+            self.assertEqual(0, r_ok.returncode, r_ok.stderr)
+            round_dir = work / "m-ok"
+            round_meta = json.loads((round_dir / "round.json").read_text(encoding="utf-8"))
+            self.assertEqual("inherit:gemini-2.5-pro", round_meta["worker_model"])
+            self.assertEqual("high", round_meta["worker_reasoning_effort"])
+            wp_meta = json.loads((round_dir / "worker-packets.json").read_text(encoding="utf-8"))
+            self.assertEqual("inherit:gemini-2.5-pro", wp_meta["worker_model"])
+
+            ctrl = round_dir / "control.md"
+            treat = round_dir / "treatment.md"
+            ctrl.write_text("# Control\nStep 1.\n", encoding="utf-8")
+            treat.write_text("# Treatment\nStep 1 with check.\n", encoding="utf-8")
+            r_anon = _run_helper(
+                "anonymize",
+                "--round-dir", str(round_dir),
+                "--control-file", str(ctrl),
+                "--treatment-file", str(treat),
+                "--seed", "5",
+            )
+            self.assertEqual(0, r_anon.returncode, r_anon.stderr)
+
+            # Missing or disallowed --judge-model fails closed
+            self.assertEqual(2, _run_helper("judge-packet", "--round-dir", str(round_dir)).returncode)
+            for bad in bad_names:
+                with self.subTest(bad_judge_model=bad):
+                    r_bad_j = _run_helper(
+                        "judge-packet",
+                        "--round-dir", str(round_dir),
+                        "--judge-model", bad,
+                    )
+                    self.assertEqual(2, r_bad_j.returncode)
+
+            r_jp = _run_helper(
+                "judge-packet",
+                "--round-dir", str(round_dir),
+                "--judge-model", "gpt-5.3-codex",
+                "--judge-reasoning-effort", "medium",
+            )
+            self.assertEqual(0, r_jp.returncode, r_jp.stderr)
+            jp_doc = json.loads((round_dir / "judge-packets.json").read_text(encoding="utf-8"))
+            self.assertEqual("gpt-5.3-codex", jp_doc["judge_model"])
+            self.assertEqual("medium", jp_doc["judge_reasoning_effort"])
+
+            resp_path = round_dir / "responses.json"
+            resp_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "request_id": req["request_id"],
+                            "artifacts_sha256": jp_doc["artifacts_sha256"],
+                            "axis_a_winner": "X",
+                            "axis_b_winner": "X",
+                            "overall_winner": "X",
+                            "candidate_x_defects": [],
+                            "candidate_y_defects": [],
+                            "concrete_skill_gaps": [],
+                            "unchecked": [],
+                        }
+                        for req in jp_doc["requests"]
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            # unblind-score succeeds and records full model metadata
+            r_un = _run_helper("unblind-score", "--round-dir", str(round_dir), "--responses-file", str(resp_path))
+            self.assertEqual(0, r_un.returncode, r_un.stderr)
+            verdict = json.loads((round_dir / "verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                {
+                    "worker": "inherit:gemini-2.5-pro",
+                    "judge": "gpt-5.3-codex",
+                    "worker_reasoning_effort": "high",
+                    "judge_reasoning_effort": "medium",
+                },
+                verdict["models"],
+            )
+
+            # unblind-score fails closed if worker_model or judge_model is tampered or stripped
+            orig_jp = (round_dir / "judge-packets.json").read_text(encoding="utf-8")
+            bad_jp = json.loads(orig_jp)
+            bad_jp["judge_model"] = "inherit"
+            (round_dir / "judge-packets.json").write_text(json.dumps(bad_jp), encoding="utf-8")
+            self.assertEqual(
+                2,
+                _run_helper("unblind-score", "--round-dir", str(round_dir), "--responses-file", str(resp_path)).returncode,
+            )
+            (round_dir / "judge-packets.json").write_text(orig_jp, encoding="utf-8")
+
+            bad_round = dict(round_meta)
+            bad_round["worker_model"] = "codex"
+            (round_dir / "round.json").write_text(json.dumps(bad_round), encoding="utf-8")
+            self.assertEqual(
+                2,
+                _run_helper("unblind-score", "--round-dir", str(round_dir), "--responses-file", str(resp_path)).returncode,
+            )
+            (round_dir / "round.json").unlink()
+            self.assertEqual(
+                2,
+                _run_helper("unblind-score", "--round-dir", str(round_dir), "--responses-file", str(resp_path)).returncode,
+            )
 
 
 if __name__ == "__main__":
