@@ -4163,6 +4163,18 @@ def score_ab(
         if parsed_clean_cases
         else None
     )
+    ho_clean_cluster_inf = (
+        cluster_robust_paired_inference(
+            ho_clean_case_rate_diffs,
+            pooled_hits_a=ho_clean_a_ok,
+            pooled_trials_a=ho_clean_a_n,
+            pooled_hits_b=ho_clean_b_ok,
+            pooled_trials_b=ho_clean_b_n,
+            alpha=alpha,
+        )
+        if ho_clean_cases and ho_clean_a_n > 0 and ho_clean_b_n > 0
+        else None
+    )
     ho_defect_cases = {cid for cid, sp in seen_case_splits.items() if sp == "heldout"}
     ho_defect_fp_complete = bool(ho_defect_cases) and all(cid in case_fps for cid in ho_defect_cases)
     ho_clean_fp_complete = (
@@ -4237,6 +4249,7 @@ def score_ab(
         "improved_clean_cases": improved_clean_cases,
         "heldout_improved_clean_cases": ho_improved_clean_cases,
         "clean_cluster_robust": clean_cluster_inf,
+        "heldout_clean_cluster_robust": ho_clean_cluster_inf,
         "clean_case_sign_flip": clean_case_sign_flip,
         "fp_heldout_complete": fp_ho_complete,
         "fp_reduction_pct": fp_reduction_pct,
@@ -4505,6 +4518,12 @@ def score_ab(
                     and clean_cluster_inf["status"] == "ok"
                     and clean_cluster_inf["t_stat"] > 0.0
                     and clean_cluster_inf["p_two_sided"] < alpha
+                    and ho_clean_fisher_p is not None
+                    and ho_clean_fisher_p < alpha
+                    and ho_clean_cluster_inf is not None
+                    and ho_clean_cluster_inf["status"] == "ok"
+                    and ho_clean_cluster_inf["t_stat"] > 0.0
+                    and ho_clean_cluster_inf["p_two_sided"] < alpha
                 )
             )
         )
@@ -4818,20 +4837,47 @@ def score_ab(
             common_gate_issues.append(
                 "release_gate requires clean-negative trials in both arms"
             )
+        def _append_cluster_t_issues(issues: list[str], cr: dict, label_prefix: str) -> None:
+            if cr.get("status") != "ok" or cr.get("t_stat") is None or cr.get("p_two_sided") is None:
+                issues.append(
+                    f"{label_prefix}cluster-robust paired Student-t unavailable (status={cr.get('status')}, df={cr.get('df')})"
+                )
+            elif cr["t_stat"] <= 0.0:
+                issues.append(
+                    f"{label_prefix}cluster-robust paired Student-t is non-positive (mean_delta={cr.get('mean_delta')}, t={cr.get('t_stat')}, df={cr.get('df')})"
+                )
+            elif cr["p_two_sided"] >= alpha:
+                issues.append(
+                    f"{label_prefix}cluster-robust paired Student-t p={cr.get('p_two_sided')} (df={cr.get('df')}) >= {alpha}"
+                )
+
+        def _append_clean_cluster_issue(issues: list[str], inf: dict | None, scope_label: str) -> None:
+            if inf is None or inf["status"] != "ok" or inf["t_stat"] <= 0.0 or inf["p_two_sided"] >= alpha:
+                p_txt = inf.get("p_two_sided") if inf else None
+                t_txt = inf.get("t_stat") if inf else None
+                st_txt = inf.get("status") if inf else "none"
+                issues.append(
+                    f"release_gate requires {scope_label} case-cluster t-test t>0 & p<{alpha} "
+                    f"(status={st_txt}, t={t_txt}, p={p_txt})"
+                )
+
         supported_gate_issues = list(common_gate_issues)
         if raw_supported:
-            if cr_all.get("status") != "ok" or cr_all.get("t_stat") is None or cr_all.get("p_two_sided") is None:
-                supported_gate_issues.append(
-                    f"cluster-robust paired Student-t unavailable (status={cr_all.get('status')}, df={cr_all.get('df')})"
-                )
-            elif cr_all["t_stat"] <= 0.0:
-                supported_gate_issues.append(
-                    f"cluster-robust paired Student-t is non-positive (mean_delta={cr_all.get('mean_delta')}, t={cr_all.get('t_stat')}, df={cr_all.get('df')})"
-                )
-            elif cr_all["p_two_sided"] >= alpha:
-                supported_gate_issues.append(
-                    f"cluster-robust paired Student-t p={cr_all.get('p_two_sided')} (df={cr_all.get('df')}) >= {alpha}"
-                )
+            _append_cluster_t_issues(supported_gate_issues, cr_all, "")
+            if splits["dev"]["n_cases"] > 0:
+                ho_split = splits["heldout"]
+                p_ho = ho_split["pooled_fisher_p"]
+                ho_improved = ho_split["improved_cases"]
+                cr_ho = ho_split.get("cluster_robust_paired_inference") or {}
+                if ho_improved < 2:
+                    supported_gate_issues.append(
+                        f"release_gate requires >= 2 improved held-out independent cases (observed {ho_improved})"
+                    )
+                if p_ho >= alpha:
+                    supported_gate_issues.append(
+                        f"release_gate requires held-out pooled Fisher p < {alpha} (observed {p_ho})"
+                    )
+                _append_cluster_t_issues(supported_gate_issues, cr_ho, "held-out ")
         supported_ready = raw_supported and not supported_gate_issues
         precision_candidate = all_delta >= 0 and heldout_delta >= 0 and (
             clean_sig_win
@@ -4860,14 +4906,13 @@ def score_ab(
                         f"release_gate requires >= 2 improved held-out clean_cases with positive delta "
                         f"(improved={improved_clean_cases}, heldout_improved={ho_improved_clean_cases}, heldout clean cases={len(ho_clean_cases)}, delta={ho_clean_delta})"
                     )
-                if clean_cluster_inf is None or clean_cluster_inf["status"] != "ok" or clean_cluster_inf["t_stat"] <= 0.0 or clean_cluster_inf["p_two_sided"] >= alpha:
-                    p_txt = clean_cluster_inf.get("p_two_sided") if clean_cluster_inf else None
-                    t_txt = clean_cluster_inf.get("t_stat") if clean_cluster_inf else None
-                    st_txt = clean_cluster_inf.get("status") if clean_cluster_inf else "none"
-                    precision_gate_issues.append(
-                        f"release_gate requires clean_cases case-cluster t-test t>0 & p<{alpha} "
-                        f"(status={st_txt}, t={t_txt}, p={p_txt})"
-                    )
+                _append_clean_cluster_issue(precision_gate_issues, clean_cluster_inf, "clean_cases")
+                if len(ho_clean_cases) < len(parsed_clean_cases):
+                    if ho_clean_fisher_p is None or ho_clean_fisher_p >= alpha:
+                        precision_gate_issues.append(
+                            f"release_gate requires held-out clean_cases Fisher p < {alpha} (observed {ho_clean_fisher_p})"
+                        )
+                    _append_clean_cluster_issue(precision_gate_issues, ho_clean_cluster_inf, "held-out clean_cases")
             if fp_sf_ho is not None and fp_sf_ho["mean_diff"] > 0 and fp_sf_ho["p_two_sided"] < alpha:
                 if not fp_ho_complete:
                     precision_gate_issues.append(
@@ -4902,6 +4947,11 @@ def score_ab(
             and non_inferior_ho
         )
         if efficiency_win or unpriced_blocked or clean_offset_gate_blocked:
+            if ho_shift_sf is None or ho_shift_sf["p_positive"] >= alpha:
+                efficiency_gate_issues.append(
+                    f"release_gate requires held-out shifted sign-flip non-inferiority p < {alpha} "
+                    f"(observed {ho_shift_sf['p_positive'] if ho_shift_sf else None})"
+                )
             if unpriced_blocked:
                 parts = [
                     f"{arm}: {', '.join(provs)}"
@@ -4927,6 +4977,11 @@ def score_ab(
                 if ho_cost_n_cases < 2:
                     efficiency_gate_issues.append(
                         f"release_gate requires >= 2 held-out costed cases for efficiency_supported (observed {ho_cost_n_cases})"
+                    )
+                if ho_cost_n_cases >= 2 and pcc_raw["heldout"]["sign_flip"]["p_positive"] >= alpha:
+                    efficiency_gate_issues.append(
+                        f"release_gate requires held-out per-case cost sign-flip p < {alpha} "
+                        f"(observed {pcc_raw['heldout']['sign_flip']['p_positive']})"
                     )
         precision_ready = all_delta >= 0 and heldout_delta >= 0 and (clean_sig_win or fp_ho_sig_win) and not common_gate_issues and not ni_tolerated
         if precision_candidate and ni_tolerated:
