@@ -116,6 +116,7 @@ def inventory_sources(roots, salt, *, file_limit=1000, adapters=None, hint_reade
             report['truncated'] = len(paths) > quotas[name]
             if stopped():
                 report.update(truncated=True, reason='planning_deadline_exhausted')
+            seen_relatives = set()
             for path in paths[:quotas[name]]:
                 if stopped():
                     report.update(truncated=True, reason='planning_deadline_exhausted')
@@ -130,6 +131,8 @@ def inventory_sources(roots, salt, *, file_limit=1000, adapters=None, hint_reade
                     file_stat = resolved.stat()
                     if not stat.S_ISREG(file_stat.st_mode):
                         continue
+                    if relative in seen_relatives:
+                        continue
                     entry = {'source': name, 'relative_path': relative,
                         'key': ids.make(name, relative), 'bytes': file_stat.st_size,
                         'mtime_ns': file_stat.st_mtime_ns}
@@ -138,6 +141,7 @@ def inventory_sources(roots, salt, *, file_limit=1000, adapters=None, hint_reade
                 except OSError as exc:
                     unreadable(exc)
                     continue
+                seen_relatives.add(relative)
                 files.append(entry)
                 report['enumerated'] += 1
             report['available'] = True
