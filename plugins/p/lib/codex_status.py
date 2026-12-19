@@ -170,7 +170,7 @@ def set_codex_status(text, items):
     layout = _layout(text)
     status = layout.status
     newline = "\r\n" if "\r\n" in text else "\n"
-    value = json.dumps(list(items), ensure_ascii=False)
+    value = json.dumps(list(items), ensure_ascii=False).replace("\x7f", "\\u007f")
     previous = {
         "present": status is not None,
         "raw": None,
@@ -246,9 +246,9 @@ def restore_codex_status(text, previous):
         if (layout.header is not None and text[start:status.start] == "status_line = "
                 and not text[status.end:end].strip() and prior_end == len(prior_text)
                 and prior_text[len("[tui]\n"):prior.key].strip() == ""):
-            # The managed assignment still owns the whole line. Keep its terminator.
-            newline = "\r\n" if "\r\n" in text else "\n"
-            replacement = raw.rstrip("\r\n").replace("\r\n", "\n").replace("\n", newline)
+            # The managed assignment still owns the whole line. Keep its terminator
+            # and preserve the original array's own internal line endings.
+            replacement = raw.rstrip("\r\n")
             if array != saved_array:
                 _check_comments(array)
             restored = text[:start] + replacement + text[status.end:]
