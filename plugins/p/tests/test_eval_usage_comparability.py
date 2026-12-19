@@ -63,13 +63,16 @@ class UsageComparabilityTests(unittest.TestCase):
         for field in ('input_tokens', 'cached_input_tokens', 'output_tokens'):
             for value in invalid:
                 with self.subTest(field=field, value=value):
-                    with self.assertRaises(ValueError):
+                    with self.assertRaisesRegex(ValueError, f'nonnegative integer {field}'):
                         validate_usage_comparison([
-                            row('claude', 'p1', **{field: value}), row('codex', 'p1')])
+                            row('claude', 'p1', **{field: value}), row('codex', 'p1')],
+                            dimensions=('output_tokens',))
             first = row('claude', 'p1')
             del first[field]
-            with self.subTest(field=field, missing=True), self.assertRaises(ValueError):
-                validate_usage_comparison([first, row('codex', 'p1')])
+            with self.subTest(field=field, missing=True), \
+                    self.assertRaisesRegex(ValueError, f'nonnegative integer {field}'):
+                validate_usage_comparison([first, row('codex', 'p1')],
+                                          dimensions=('output_tokens',))
 
     def test_observed_zero_counts_remain_eligible(self):
         zero = dict(input_tokens=0, cached_input_tokens=0, output_tokens=0)
@@ -80,17 +83,21 @@ class UsageComparabilityTests(unittest.TestCase):
 
     def test_profile_version_must_be_an_integer_without_coercion(self):
         for value in (3.0, 3.9, '3', True, None, [], {}):
-            with self.subTest(value=value), self.assertRaises(ValueError):
+            with self.subTest(value=value), \
+                    self.assertRaisesRegex(ValueError, 'accounting_profile_version'):
                 validate_usage_comparison([
-                    row('claude', 'p1', accounting_profile_version=value), row('codex', 'p1')])
+                    row('claude', 'p1', accounting_profile_version=value), row('codex', 'p1')],
+                    dimensions=('output_tokens',))
 
     def test_pair_metadata_must_be_nonempty_text(self):
         for field in ('task_family', 'difficulty', 'cache_treatment', 'paired_case_id'):
             for value in (False, 0, 1.5, [], {}, '   '):
-                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                with self.subTest(field=field, value=value), \
+                        self.assertRaisesRegex(ValueError, field):
                     validate_usage_comparison([
                         row('claude', 'p1', **{field: value}),
-                        row('codex', 'p1', **{field: value})])
+                        row('codex', 'p1', **{field: value})],
+                        dimensions=('output_tokens',))
 
     def test_profile_file_rejects_coerced_versions_and_missing_source_contracts(self):
         source = PLUGIN_ROOT / 'profiles' / 'usage-accounting.json'
