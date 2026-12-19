@@ -771,6 +771,37 @@ def _render_model_provenance_html(mp: dict | None) -> str:
     )
 
 
+def _render_preflight_html(pf: dict | None) -> str:
+    if not isinstance(pf, dict) or not pf.get("present"):
+        return ""
+    passed = bool(pf.get("passed"))
+    if passed:
+        pill = '<span class="pill" style="background:rgba(52,211,153,0.16);color:#34d399;">Passed</span>'
+    else:
+        pill = '<span class="pill" style="background:rgba(248,113,113,0.18);color:#f87171;">Failed</span>'
+    details = [
+        f'Arm A denials: <code>{int(pf.get("arm_a_search_denials") or 0)}</code>',
+        f'Arm B denials: <code>{int(pf.get("arm_b_search_denials") or 0)}</code>',
+        f'Snapshot mutated: <code>{"yes" if pf.get("snapshot_mutated") else "no"}</code>',
+        f'MCP calls: <code>{int(pf.get("unexpected_mcp_calls") or 0)}</code>',
+        f'Hooks: <code>{int(pf.get("unexpected_hooks") or 0)}</code>',
+    ]
+    if pf.get("harness"):
+        details.insert(0, f'Harness: <code>{_esc(pf["harness"])}</code>')
+    asym_html = (
+        f'<div class="sub" style="margin-top:4px;"><strong>Tool asymmetry:</strong> {_esc(pf["tool_asymmetry"])}</div>'
+        if pf.get("tool_asymmetry")
+        else ""
+    )
+    return (
+        '<div style="margin-top:12px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:rgba(15,23,42,0.35);">'
+        f'<div style="display:flex;align-items:center;gap:8px;font-size:0.86rem;"><strong>Clean-Room Preflight</strong>{pill}</div>'
+        f'<div class="sub" style="margin-top:4px;">{" &middot; ".join(details)}</div>'
+        f'{asym_html}'
+        '</div>'
+    )
+
+
 def _render_cost_breakdown_table(cb: dict) -> str:
     """Render per-provider USD spend, token usage, and unpriced-provider status."""
     all_cb = cb.get("all") or {}
@@ -1021,6 +1052,7 @@ def render_html_report(
     cb = scored.get("cost_breakdown")
     cb_html = _render_cost_breakdown_table(cb) if cb else ""
     mp_html = _render_model_provenance_html(scored.get("model_provenance"))
+    pf_html = _render_preflight_html(scored.get("preflight"))
     pcc_kpi_html = ""
     pcc_section_html = ""
     if pcc and pcc.get("all", {}).get("n_cases", 0) > 0:
@@ -1367,6 +1399,7 @@ def render_html_report(
       {pcc_kpi_html}
     </div>
     {mp_html}
+    {pf_html}
   </div>
 
   <div class="card">

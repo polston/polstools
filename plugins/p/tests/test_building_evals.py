@@ -4438,6 +4438,100 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertIn("Intentional Model/Config Comparison", html_mc)
         self.assertIn("gpt-5.3-codex", html_mc)
 
+    def test_preflight_parity_gating_and_report_rendering(self):
+        base_payload = {
+            "suite_role": "release_gate",
+            "comparison_type": "skill_or_prompt",
+            "arm_a_model": {"provider": "anthropic", "model_id": "claude-sonnet-4-6"},
+            "arm_b_model": {"provider": "anthropic", "model_id": "claude-sonnet-4-6"},
+            "defects": [
+                {"case": f"d{i}", "defect": "o", "split": "dev", "arm_a_hits": 0, "arm_a_trials": 10, "arm_b_hits": 10, "arm_b_trials": 10}
+                for i in range(10)
+            ] + [
+                {"case": "h0", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
+                {"case": "h1", "defect": "o", "split": "heldout", "arm_a_hits": 2, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
+                {"case": "h2", "defect": "o", "split": "heldout", "arm_a_hits": 1, "arm_a_trials": 10, "arm_b_hits": 9, "arm_b_trials": 10},
+            ],
+            "clean_cases": [
+                {"case": "cn1", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+                {"case": "cn2", "split": "heldout", "arm_a_ok": 6, "arm_a_trials": 6, "arm_b_ok": 6, "arm_b_trials": 6},
+            ],
+        }
+
+        # Omitted preflight keeps legacy fixtures passing but logs an unattested-parity warning.
+        sc_absent = self.bench.score_ab(base_payload, min_replicates=6)
+        self.assertEqual("supported", sc_absent["verdict"])
+        self.assertFalse(sc_absent["preflight"]["present"])
+        self.assertTrue(any("preflight telemetry is absent" in w for w in sc_absent["presumption_warnings"]))
+
+        # Clean preflight passes release_gate and sequential_check without warnings on tool asymmetry.
+        clean_pf = json.loads(json.dumps(base_payload))
+        clean_pf["preflight"] = {
+            "arm_a_search_denials": 0,
+            "arm_b_search_denials": 0,
+            "snapshot_mutated": False,
+            "unexpected_mcp_calls": 0,
+            "unexpected_hooks": 0,
+            "harness": "claude-code",
+        }
+        sc_clean = self.bench.score_ab(clean_pf, min_replicates=6)
+        self.assertEqual("supported", sc_clean["verdict"])
+        self.assertTrue(sc_clean["preflight"]["present"])
+        self.assertTrue(sc_clean["preflight"]["passed"])
+        self.assertEqual("stop_supported", self.bench.sequential_check(clean_pf, split="all")["recommended_action"])
+
+        # Each declared violation blocks release_gate and sequential_check, and warns in dev_diagnostic.
+        violations = (
+            ({"arm_a_search_denials": 2}, "Arm A search denial"),
+            ({"arm_b_search_denials": 1}, "Arm B search denial"),
+            ({"snapshot_mutated": True}, "snapshot mutation"),
+            ({"unexpected_mcp_calls": 3}, "unexpected MCP tool call"),
+            ({"unexpected_hooks": 1}, "unexpected hook execution"),
+        )
+        for patch, needle in violations:
+            bad = json.loads(json.dumps(clean_pf))
+            bad["preflight"].update(patch)
+            sc_bad = self.bench.score_ab(bad, min_replicates=6)
+            self.assertNotEqual("supported", sc_bad["verdict"])
+            self.assertFalse(sc_bad["preflight"]["passed"])
+            self.assertTrue(any(needle in f for f in sc_bad["release_gate_failures"]))
+            self.assertEqual("continue", self.bench.sequential_check(bad, split="all")["recommended_action"])
+
+            dev_bad = json.loads(json.dumps(bad))
+            dev_bad["suite_role"] = "dev_diagnostic"
+            sc_dev = self.bench.score_ab(dev_bad, min_replicates=6)
+            self.assertTrue(any(needle in w for w in sc_dev["presumption_warnings"]))
+
+        # Tool asymmetry warns without blocking release_gate and escapes HTML in report rendering.
+        asym = json.loads(json.dumps(clean_pf))
+        asym["preflight"]["tool_asymmetry"] = "native search absent <shell-only>"
+        sc_asym = self.bench.score_ab(asym, min_replicates=6)
+        self.assertEqual("supported", sc_asym["verdict"])
+        self.assertTrue(any("tool asymmetry" in w for w in sc_asym["presumption_warnings"]))
+
+        rep_spec = importlib.util.spec_from_file_location("eval_report", SCRIPT_PATH.parent / "eval_report.py")
+        eval_report = importlib.util.module_from_spec(rep_spec)
+        rep_spec.loader.exec_module(eval_report)
+        html = eval_report.render_html_report(sc_asym, fisher_dist=self.bench.fisher_exact_distribution(5, 35, 36, 4))
+        self.assertIn("Clean-Room Preflight", html)
+        self.assertIn("native search absent &lt;shell-only&gt;", html)
+
+        # Invalid schemas raise ValueError.
+        for bad_pf in (
+            "not-an-object",
+            {"unknown_field": 1},
+            {"arm_a_search_denials": -1},
+            {"arm_b_search_denials": True},
+            {"snapshot_mutated": "yes"},
+            {"unexpected_mcp_calls": 1.5},
+            {"harness": "bad\nline"},
+            {"tool_asymmetry": 42},
+        ):
+            invalid = json.loads(json.dumps(base_payload))
+            invalid["preflight"] = bad_pf
+            with self.assertRaises(ValueError):
+                self.bench.score_ab(invalid, min_replicates=6)
+
 
 if __name__ == "__main__":
     unittest.main()
