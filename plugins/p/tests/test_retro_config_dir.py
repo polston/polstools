@@ -88,6 +88,25 @@ class ConfigDirOverride(unittest.TestCase):
             retro = load_retro()
             self.assertEqual({"fixture-skill"}, retro.installed_skills()["claude"])
 
+    def test_empty_or_whitespace_home_overrides_fall_back_to_defaults(self):
+        for blank in ("", "   "):
+            with self.subTest(blank=blank), mock.patch.dict(
+                os.environ,
+                {
+                    **self.env,
+                    "CLAUDE_CONFIG_DIR": blank,
+                    "CODEX_HOME": blank,
+                    "RETRO_ANTIGRAVITY_HOME": blank,
+                },
+            ):
+                retro = load_retro()
+                self.assertEqual(retro.claude_config_dir(), retro.HOME / ".claude")
+                self.assertEqual(retro.codex_home_dir(), retro.HOME / ".codex")
+                self.assertEqual(
+                    retro.antigravity_home_dir(),
+                    retro.HOME / ".gemini" / "antigravity-cli",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

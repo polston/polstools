@@ -394,6 +394,24 @@ class SourceTests(unittest.TestCase):
             import_manifest(None, self.store)
         self.assertEqual(self.store.heads(), [])
 
+    def test_default_roots_ignore_empty_or_whitespace_env_overrides(self):
+        fake_home = Path(self.temp.name) / 'fake-home'
+        for blank in ('', '   '):
+            with self.subTest(blank=blank), \
+                    patch.dict(os.environ, {
+                        'CLAUDE_CONFIG_DIR': blank,
+                        'CODEX_HOME': blank,
+                        'RETRO_ANTIGRAVITY_HOME': blank,
+                    }), \
+                    patch.object(Path, 'home', return_value=fake_home):
+                roots = sources.default_roots()
+                self.assertEqual(roots['claude'], fake_home / '.claude' / 'projects')
+                self.assertEqual(roots['codex'], fake_home / '.codex' / 'sessions')
+                self.assertEqual(
+                    roots['antigravity'],
+                    fake_home / '.gemini' / 'antigravity-cli' / 'brain',
+                )
+
 
 if __name__ == '__main__':
     unittest.main()

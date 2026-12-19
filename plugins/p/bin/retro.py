@@ -88,7 +88,7 @@ def claude_projects_dir():
 def codex_home_dir():
     """The Codex home directory, resolved at call time so tests can inject
     it and so CODEX_HOME is honoured."""
-    home = os.environ.get("CODEX_HOME")
+    home = (os.environ.get("CODEX_HOME") or "").strip()
     return Path(home) if home else HOME / ".codex"
 
 
@@ -98,7 +98,7 @@ def codex_sessions_dir():
 
 def antigravity_home_dir():
     """RETRO_ANTIGRAVITY_HOME is an ingestion override, not a harness setting."""
-    value = os.environ.get("RETRO_ANTIGRAVITY_HOME")
+    value = (os.environ.get("RETRO_ANTIGRAVITY_HOME") or "").strip()
     return Path(value) if value else HOME / ".gemini" / "antigravity-cli"
 
 
