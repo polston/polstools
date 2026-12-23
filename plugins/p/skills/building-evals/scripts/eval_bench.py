@@ -3442,6 +3442,97 @@ def _parse_arm_model_spec(raw: object, label: str) -> list[dict]:
     raise ValueError(f"{label} must be a model object or a non-empty list of model objects")
 
 
+PREFLIGHT_REQUIRED_KEYS = frozenset({
+    "arm_a_search_denials",
+    "arm_b_search_denials",
+    "snapshot_mutated",
+    "unexpected_mcp_calls",
+    "unexpected_hooks",
+})
+PREFLIGHT_KEYS = PREFLIGHT_REQUIRED_KEYS | frozenset({
+    "harness",
+    "tool_asymmetry",
+})
+
+
+def _parse_preflight_metadata(raw: object) -> dict:
+    """Validate optional clean-room harness parity preflight telemetry."""
+    if raw is None:
+        return {
+            "present": False,
+            "passed": None,
+            "arm_a_search_denials": None,
+            "arm_b_search_denials": None,
+            "snapshot_mutated": None,
+            "unexpected_mcp_calls": None,
+            "unexpected_hooks": None,
+            "harness": None,
+            "tool_asymmetry": None,
+            "release_gate_issues": [],
+        }
+    if not isinstance(raw, dict):
+        raise ValueError("results.preflight must be an object")
+    unknown = sorted(set(raw) - PREFLIGHT_KEYS)
+    if unknown:
+        raise ValueError(f"results.preflight contains unknown key(s): {', '.join(unknown)}")
+    missing = sorted(PREFLIGHT_REQUIRED_KEYS - set(raw))
+    if missing:
+        raise ValueError(f"results.preflight is missing required key(s): {', '.join(missing)}")
+    counts: dict[str, int] = {}
+    for key in ("arm_a_search_denials", "arm_b_search_denials", "unexpected_mcp_calls", "unexpected_hooks"):
+        val = raw[key]
+        _require_nonneg_int(val, f"results.preflight.{key}")
+        counts[key] = int(val)
+    snap = raw["snapshot_mutated"]
+    if type(snap) is not bool:
+        raise ValueError("results.preflight.snapshot_mutated must be a boolean")
+    harness = raw.get("harness")
+    if harness is not None:
+        harness = _require_single_line_text(harness, "results.preflight.harness")
+    tool_asymmetry = raw.get("tool_asymmetry")
+    if tool_asymmetry is not None:
+        if not isinstance(tool_asymmetry, str):
+            raise ValueError("results.preflight.tool_asymmetry must be a string")
+        tool_asymmetry = tool_asymmetry.strip() or None
+    rg_issues: list[str] = []
+    if counts["arm_a_search_denials"] > 0:
+        rg_issues.append(
+            f"preflight recorded {counts['arm_a_search_denials']} unintended Arm A search denial(s); "
+            "fix read-only baseline tool parity before gating"
+        )
+    if counts["arm_b_search_denials"] > 0:
+        rg_issues.append(
+            f"preflight recorded {counts['arm_b_search_denials']} unintended Arm B search denial(s); "
+            "fix read-only candidate tool parity before gating"
+        )
+    if snap:
+        rg_issues.append(
+            "preflight detected target snapshot mutation; isolate read-only benchmark runs before gating"
+        )
+    if counts["unexpected_mcp_calls"] > 0:
+        rg_issues.append(
+            f"preflight recorded {counts['unexpected_mcp_calls']} unexpected MCP tool call(s); "
+            "disable external MCP servers before gating"
+        )
+    if counts["unexpected_hooks"] > 0:
+        rg_issues.append(
+            f"preflight recorded {counts['unexpected_hooks']} unexpected hook execution(s); "
+            "isolate hooks before gating"
+        )
+    return {
+        "present": True,
+        "passed": not rg_issues,
+        "arm_a_search_denials": counts["arm_a_search_denials"],
+        "arm_b_search_denials": counts["arm_b_search_denials"],
+        "snapshot_mutated": snap,
+        "unexpected_mcp_calls": counts["unexpected_mcp_calls"],
+        "unexpected_hooks": counts["unexpected_hooks"],
+        "harness": harness,
+        "tool_asymmetry": tool_asymmetry,
+        "release_gate_issues": rg_issues,
+    }
+
+
 def _canonical_model_signature(entries: list[dict]) -> list[tuple[tuple[str, str, str, str], int]]:
     counts: dict[tuple[str, str, str, str], int] = {}
     for entry in entries:
@@ -3713,6 +3804,7 @@ def score_ab(
         "models_match": models_match,
         "release_gate_issues": model_rg_issues,
     }
+    preflight_audit = _parse_preflight_metadata(results.get("preflight"))
 
     cost_raw = results.get("cost")
     cost_a = cost_b = cost_reduction_pct = raw_cost_reduction_pct = None
@@ -4994,7 +5086,7 @@ def score_ab(
     )
 
     if resolved_suite_role == "release_gate":
-        common_gate_issues: list[str] = list(model_rg_issues)
+        common_gate_issues: list[str] = list(model_rg_issues) + list(preflight_audit["release_gate_issues"])
         if splits["heldout"]["n_cases"] < 2:
             common_gate_issues.append(
                 f"release_gate requires >= 2 held-out independent cases (observed {splits['heldout']['n_cases']})"
@@ -5264,6 +5356,17 @@ def score_ab(
             presumption_warnings.append(
                 "Arm A and Arm B use different models, seat counts, or reasoning effort; do not attribute gains solely to prompts or skills."
             )
+    if not preflight_audit["present"]:
+        presumption_warnings.append(
+            "Clean-room preflight telemetry is absent; read-only tool parity, snapshot immutability, and MCP/hook isolation are unattested."
+        )
+    else:
+        if preflight_audit["tool_asymmetry"]:
+            presumption_warnings.append(
+                f"Preflight recorded harness tool asymmetry: {preflight_audit['tool_asymmetry']}."
+            )
+        if resolved_suite_role != "release_gate" and preflight_audit["release_gate_issues"]:
+            presumption_warnings.extend(preflight_audit["release_gate_issues"])
     if ni_tolerated:
         presumption_warnings.append(
             f"Guardrail non-inferiority margin ({guardrail_margin}) tolerated point degradation(s) on: "
@@ -5465,6 +5568,7 @@ def score_ab(
         "multiple_testing": multiple_testing_stats,
         "item_diagnostics": item_diagnostics,
         "model_provenance": model_provenance,
+        "preflight": preflight_audit,
         "guardrails": {
             "arm_a_false_positives": fp_a,
             "arm_b_false_positives": fp_b,
@@ -5592,6 +5696,7 @@ def sequential_check(
             if prec.get("arm_a_clean_rate") is None or prec.get("arm_b_clean_rate") is None:
                 rg_issues.append("release_gate requires clean-negative trials in both arms")
             rg_issues.extend((scored.get("model_provenance") or {}).get("release_gate_issues") or ())
+            rg_issues.extend((scored.get("preflight") or {}).get("release_gate_issues") or ())
             if rg_issues:
                 action = "continue"
                 stop_reason = "release_gate criteria not yet met: " + "; ".join(rg_issues)

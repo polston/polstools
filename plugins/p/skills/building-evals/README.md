@@ -26,7 +26,7 @@ sh plugins/p/bin/python-launcher plugins/p/skills/building-evals/scripts/eval_be
 
 ## How it works
 
-Every benchmark must pass six structural and statistical checks before its verdict can justify a behavioral change:
+Every benchmark must pass seven structural and statistical checks before its verdict can justify a behavioral change:
 
 ```mermaid
 flowchart TD
@@ -54,7 +54,7 @@ flowchart TD
     ITER --> RUN
 ```
 
-## The six checks
+## The seven checks
 
 1. **Real failure-mode corpus over toy fixtures (`mine-history`).** Extracts historical `(intro -> later_fix)` pairs using git blame (`-w -M -C`, `.git-blame-ignore-revs`, AST/`-W` attribution, `Fixes:`/`Introduced-by:` trailers) and optional fail-to-pass worktree verification. Because it traverses merged branches rather than only first-parent history, non-squash merge commits do not hide fix commits or `Fixes:`/`Introduced-by:` pairs on feature branches. Multi-repo corpora must be saved outside any Git repository so private history is not committed.
 2. **Paired positives, audited clean negatives, and a sealed held-out split.** Requires at least 2 clean negatives (manually audited and test-verified per skill instructions; never assume an untouched commit is bug-free) plus separate `dev` and `heldout` (`>= 2` cases) splits. Error analysis inspects `dev` only; promotion requires gains to hold on `heldout`.
@@ -62,6 +62,7 @@ flowchart TD
 4. **Three-tier discrimination & ceiling gate (`sanity-gate`).** Rejects suites where dummy baselines pass, the gold oracle misses `1.0`, or a weak baseline reaches `>= 0.85` recall (ceiling-saturated). Separates valid `hard_items` from `impossible_floor_items`.
 5. **Multi-replicate power & cluster-aware statistics (`plan-replicates`, `score-ab`, `sequential-check`).** Defaults to a floor of 6 independent runs per arm per case, models intra-case correlation (`--icc`, Kish's design effect) so you know when more independent cases are required rather than extra replicates of the same cases, and computes case-level paired sign-flip p-values (exact up to `16` cases) plus anytime-valid e-values (Ville's inequality) so streaming checks control Type I error under sequential peeking.
 6. **Error-analysis refinement loop with guardrails.** Separates target metrics from safety guardrails (`false_positives`, `clean_specificity`, `harmful_fixes`) so a change cannot pass by trading accuracy for false alarms. By default (`--guardrail-non-inferiority-margin 0.0`), any increase in false-positive rate or drop in clean-case pass rate fails a powered run as a `regression`. Passing `--guardrail-non-inferiority-margin <delta>` (up to `0.2`) allows bounded one-sided non-inferiority on false-positive rates and clean specificity so a minor noisy blip does not block an otherwise clear win—while keeping `harmful_fixes`, missing clean-negative trials, and eligibility for `precision_supported` strictly unrelaxed.
+7. **Clean-room harness parity preflight.** Runs a 1-trial dry check per arm/harness before launching full replicate batches, confirming read-only search/read tools work without unintended denials, snapshots stay unchanged, no unauthorized MCP calls or hooks fire, and any structural tool asymmetry is recorded. Declared preflight violations block `release_gate` and `sequential-check` promotion.
 
 ## CLI subcommands (`scripts/eval_bench.py`)
 
@@ -88,7 +89,7 @@ flowchart TD
 
 - **`dev_diagnostic` vs. `release_gate` (`--suite-role`):** Use `dev_diagnostic` during exploratory iteration; use `release_gate` before merging behavioral changes to enforce cluster-robust and case-count promotion checks across splits.
 - **`suite.json`:** Declares cases with `id`, `split` (`dev` | `heldout`), `expected_verdict` (`has-issues` | `good`), `oracle_defects`, and optional `context_sufficient`, `weak_hits`/`weak_trials`, and `strong_hits`/`strong_trials`.
-- **`results.json`:** Declares per-defect arm hit/trial counts (`defects`), optional `clean_cases`, `guardrails`, per-row or aggregate `cost`, and optional `paired_counts` (for Tango paired non-inferiority).
+- **`results.json`:** Declares per-defect arm hit/trial counts (`defects`), optional `preflight` clean-room parity metadata, optional `clean_cases`, `guardrails`, per-row or aggregate `cost`, and optional `paired_counts` (for Tango paired non-inferiority).
 - **`calibration.json`:** Declares paired human/grader labels plus unlabeled grader scores for PPI++, or confusion-matrix summary counts for Rogan-Gladen calibration.
 
 See `SKILL.md` for the complete JSON field definitions.
