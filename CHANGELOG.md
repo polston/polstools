@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.46.0] (2026-12-23)
+
+### Features
+
+- **building-evals**: add clean-room harness parity preflight gate (#98)
+
 ## [1.45.2] (2026-12-23)
 
 ### Bug Fixes
