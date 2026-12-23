@@ -3442,12 +3442,14 @@ def _parse_arm_model_spec(raw: object, label: str) -> list[dict]:
     raise ValueError(f"{label} must be a model object or a non-empty list of model objects")
 
 
-PREFLIGHT_KEYS = frozenset({
+PREFLIGHT_REQUIRED_KEYS = frozenset({
     "arm_a_search_denials",
     "arm_b_search_denials",
     "snapshot_mutated",
     "unexpected_mcp_calls",
     "unexpected_hooks",
+})
+PREFLIGHT_KEYS = PREFLIGHT_REQUIRED_KEYS | frozenset({
     "harness",
     "tool_asymmetry",
 })
@@ -3473,12 +3475,15 @@ def _parse_preflight_metadata(raw: object) -> dict:
     unknown = sorted(set(raw) - PREFLIGHT_KEYS)
     if unknown:
         raise ValueError(f"results.preflight contains unknown key(s): {', '.join(unknown)}")
+    missing = sorted(PREFLIGHT_REQUIRED_KEYS - set(raw))
+    if missing:
+        raise ValueError(f"results.preflight is missing required key(s): {', '.join(missing)}")
     counts: dict[str, int] = {}
     for key in ("arm_a_search_denials", "arm_b_search_denials", "unexpected_mcp_calls", "unexpected_hooks"):
-        val = raw.get(key, 0)
+        val = raw[key]
         _require_nonneg_int(val, f"results.preflight.{key}")
         counts[key] = int(val)
-    snap = raw.get("snapshot_mutated", False)
+    snap = raw["snapshot_mutated"]
     if type(snap) is not bool:
         raise ValueError("results.preflight.snapshot_mutated must be a boolean")
     harness = raw.get("harness")

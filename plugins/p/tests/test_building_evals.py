@@ -4516,16 +4516,35 @@ class BuildingEvalsTests(unittest.TestCase):
         self.assertIn("Clean-Room Preflight", html)
         self.assertIn("native search absent &lt;shell-only&gt;", html)
 
-        # Invalid schemas raise ValueError.
+        # Invalid schemas raise ValueError (including empty/partial preflight dicts).
         for bad_pf in (
             "not-an-object",
+            {},
+            {
+                "arm_a_search_denials": 0,
+                "arm_b_search_denials": 0,
+                "unexpected_mcp_calls": 0,
+                "unexpected_hooks": 0,
+            },
+            {
+                "arm_a_search_denials": 0,
+                "arm_b_search_denials": 0,
+                "snapshot_mutated": False,
+                "unexpected_mcp_calls": 0,
+            },
+            {
+                "arm_b_search_denials": 0,
+                "snapshot_mutated": False,
+                "unexpected_mcp_calls": 0,
+                "unexpected_hooks": 0,
+            },
             {"unknown_field": 1},
-            {"arm_a_search_denials": -1},
-            {"arm_b_search_denials": True},
-            {"snapshot_mutated": "yes"},
-            {"unexpected_mcp_calls": 1.5},
-            {"harness": "bad\nline"},
-            {"tool_asymmetry": 42},
+            {"arm_a_search_denials": -1, "arm_b_search_denials": 0, "snapshot_mutated": False, "unexpected_mcp_calls": 0, "unexpected_hooks": 0},
+            {"arm_a_search_denials": 0, "arm_b_search_denials": True, "snapshot_mutated": False, "unexpected_mcp_calls": 0, "unexpected_hooks": 0},
+            {"arm_a_search_denials": 0, "arm_b_search_denials": 0, "snapshot_mutated": "yes", "unexpected_mcp_calls": 0, "unexpected_hooks": 0},
+            {"arm_a_search_denials": 0, "arm_b_search_denials": 0, "snapshot_mutated": False, "unexpected_mcp_calls": 1.5, "unexpected_hooks": 0},
+            {"arm_a_search_denials": 0, "arm_b_search_denials": 0, "snapshot_mutated": False, "unexpected_mcp_calls": 0, "unexpected_hooks": 0, "harness": "bad\nline"},
+            {"arm_a_search_denials": 0, "arm_b_search_denials": 0, "snapshot_mutated": False, "unexpected_mcp_calls": 0, "unexpected_hooks": 0, "tool_asymmetry": 42},
         ):
             invalid = json.loads(json.dumps(base_payload))
             invalid["preflight"] = bad_pf
