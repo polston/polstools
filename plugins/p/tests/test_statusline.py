@@ -1208,6 +1208,23 @@ class StatuslineCliTests(unittest.TestCase):
                 self.assertEqual(self.ctl.main(["restore"]), 0)
             self.assertEqual(claude_path.read_bytes(), original)
 
+    def test_codex_status_escapes_del_and_preserves_mixed_eol_multiline_array(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "codex_status_mod", PLUGIN_ROOT / "lib" / "codex_status.py"
+        )
+        codex_status = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(codex_status)
+
+        updated, _ = codex_status.set_codex_status("[tui]\n", ["a\x7fb"])
+        self.assertEqual(codex_status.read_codex_status(updated), ("a\x7fb",))
+        self.assertIn("\\u007f", updated)
+
+        original = '[other]\r\nk = 1\r\n[tui]\nstatus_line = [\n  "a",\n  "b",\n]\n'
+        edited, previous = codex_status.set_codex_status(original, ["x"])
+        restored = codex_status.restore_codex_status(edited, previous)
+        self.assertEqual(restored, original)
+
 
 class PackagingTests(unittest.TestCase):
     def test_consolidated_marketplace_and_manifest_publish_statusline(self):

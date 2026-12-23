@@ -149,11 +149,14 @@ def reporting_session_ids(env=None):
 
 def default_roots():
     home = Path.home()
+    claude = (os.environ.get('CLAUDE_CONFIG_DIR') or '').strip()
+    codex = (os.environ.get('CODEX_HOME') or '').strip()
+    antigravity = (os.environ.get('RETRO_ANTIGRAVITY_HOME') or '').strip()
     return {
-        'claude': Path(os.environ.get('CLAUDE_CONFIG_DIR', home / '.claude')) / 'projects',
-        'codex': Path(os.environ.get('CODEX_HOME', home / '.codex')) / 'sessions',
-        'antigravity': Path(os.environ.get('RETRO_ANTIGRAVITY_HOME',
-                                         home / '.gemini' / 'antigravity-cli')) / 'brain',
+        'claude': (Path(claude) if claude else home / '.claude') / 'projects',
+        'codex': (Path(codex) if codex else home / '.codex') / 'sessions',
+        'antigravity': (Path(antigravity) if antigravity else
+                        home / '.gemini' / 'antigravity-cli') / 'brain',
     }
 
 

@@ -308,6 +308,42 @@ class PlanningTests(unittest.TestCase):
         exc.winerror = 123
         self.assertEqual(planning._error_sample(exc, Path(tempfile.gettempdir()))['errno'], 22)
 
+    def test_aliased_source_paths_are_deduplicated_per_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = root / 'rollout-real.jsonl'
+            alias = root / 'rollout-alias.jsonl'
+            target.write_text('{}\n')
+            alias.write_text('{}\n')
+            original = planning.resolve_source_path
+
+            def resolve_alias(path):
+                candidate = Path(path)
+                if candidate.name == 'rollout-alias.jsonl':
+                    return original(target)
+                return original(candidate)
+
+            with patch.object(planning, 'resolve_source_path', side_effect=resolve_alias):
+                inventory = inventory_sources({'codex': root}, b'authored-salt')
+            self.assertTrue(inventory['population_complete'])
+            self.assertEqual([f['relative_path'] for f in inventory['files']], ['rollout-real.jsonl'])
+            self.assertEqual(inventory['sources'][0]['enumerated'], 1)
+
+    def test_real_symlink_alias_is_deduplicated_when_supported(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = root / 'rollout-real.jsonl'
+            alias = root / 'rollout-alias.jsonl'
+            target.write_text('{}\n')
+            try:
+                alias.symlink_to(target)
+            except (OSError, NotImplementedError):
+                self.skipTest('symlink creation unavailable in this environment')
+            inventory = inventory_sources({'codex': root}, b'authored-salt')
+            self.assertTrue(inventory['population_complete'])
+            self.assertEqual([f['relative_path'] for f in inventory['files']], ['rollout-real.jsonl'])
+            self.assertEqual(inventory['sources'][0]['enumerated'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()
