@@ -4,6 +4,12 @@ Notable changes to the `p` plugin. Each version heading matches the `version`
 field of the plugin manifests; changes made before this file existed are in the
 git history.
 
+## [1.45.2] (2026-12-23)
+
+### Bug Fixes
+
+- **retro-eval**: dedupe aliases, ignore blank homes, fix Codex status (#99)
+
 ## [1.45.1] (2026-12-18)
 
 ### Documentation
